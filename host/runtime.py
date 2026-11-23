@@ -347,7 +347,7 @@ class GamehubRuntime:
         logger.debug("gamehub: outbound reply on %s is attributed by its hook", sid)
 
     async def record_agent_line(
-        self, sid: str, text: str, *, match_id: str = "", speech_source: str = "coach_reply",
+        self, sid: str, text: str, *, match_id: str = "", speech_source: str = "",
     ) -> None:
         """Write one agent line to a match's window read model + WS.
 
@@ -357,9 +357,9 @@ class GamehubRuntime:
 
         The frame carries the stored line's id/ts when available: the page keys
         WS rows and reconnect backfills by the same id, so a refresh after a
-        reconnect can never duplicate a reply. The speech source distinguishes
-        a conversational reply from a mirror of match chat. Persistence failure
-        is cosmetic; the WS broadcast still goes out with the speech source.
+        reconnect can never duplicate a reply. An explicit speech source
+        distinguishes a conversational reply from a mirror of match chat and
+        is included in the frame even if persistence fails.
         """
         text = str(text or "").strip()
         target = str(match_id or "").strip()
@@ -381,13 +381,15 @@ class GamehubRuntime:
             "type": "agent_message",
             "sid": sid,
             "text": text,
-            "speech_source": speech_source,
+            **({"speech_source": speech_source} if speech_source else {}),
             **({"id": scoped["id"], "ts": scoped["ts"]} if scoped else {}),
         })
 
     async def record_window_reply(self, chain: Any, *, match_id: str) -> None:
         """Mirror the text of an attributed delivery from the game session."""
-        await self.record_agent_line(GAME_SID, self._chain_text(chain), match_id=match_id)
+        await self.record_agent_line(
+            GAME_SID, self._chain_text(chain), match_id=match_id, speech_source="coach_reply",
+        )
 
     @staticmethod
     def _chain_text(chain: Any) -> str:

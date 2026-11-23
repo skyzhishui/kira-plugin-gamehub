@@ -329,6 +329,25 @@ async def test_ended_room_replies_stay_in_their_room_after_new_room_opens(world)
         _unsubscribe(b.match.id, ws_b)
 
 
+async def test_agent_line_without_source_stays_unlabeled(world):
+    room = await _open_room(world)
+    match_id = room.match.id
+    ws = _subscribe(match_id)
+    try:
+        await world.runtime.record_agent_line(GAME_SID, "unlabeled line", match_id=match_id)
+
+        [frame] = ws.frames
+        [row] = (await world.api.chat_history(match_id=match_id))["data"]["messages"]
+        assert frame["type"] == "agent_message"
+        assert row["role"] == "agent"
+        assert row["text"] == frame["text"] == "unlabeled line"
+        assert row["id"] == frame["id"]
+        assert "speech_source" not in frame
+        assert "speech_source" not in row
+    finally:
+        _unsubscribe(match_id, ws)
+
+
 @pytest.mark.parametrize("store_fails", [False, True])
 async def test_chat_sources_survive_identical_text_and_storage_failure(
     world, monkeypatch, store_fails,

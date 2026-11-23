@@ -647,19 +647,25 @@ test("面板：WS 帧带库内 id/ts（权威身份）→ 按 id 归并；refres
   }
 });
 
-test("refresh returns normalized persisted rows even when already rendered, without an extra request", async () => {
+test("refresh returns normalized persisted rows and the server clock even when already rendered, without an extra request", async () => {
   const host = new FakeEl("div");
   const text = "Same reply";
   const row = { ...msg(42, 1_700_000_008, "agent", "Host", ` ${text} `), speech_source: "coach_reply" };
   const mirror = { ...row, id: 41, ts: 1_700_000_007_900, speech_source: "match_say" };
-  const env = mountPanel({ panelHost: host, handler: () => ok({ enabled: true, messages: [row, mirror] }) });
+  const serverNowMs = 1_700_000_008_100;
+  const env = mountPanel({
+    panelHost: host,
+    handler: () => ok({ enabled: true, messages: [row, mirror], server_now_ms: serverNowMs }),
+  });
   try {
     assert.equal(await env.panel.load(), undefined, "initial history is not passed to the feed");
-    const rows = await env.panel.refresh();
-    assert.deepEqual(rows, [
-      { ...mirror, id: "41", text },
-      { ...row, id: "42", ts: 1_700_000_008_000, text },
-    ]);
+    assert.deepEqual(await env.panel.refresh(), {
+      rows: [
+        { ...mirror, id: "41", text },
+        { ...row, id: "42", ts: 1_700_000_008_000, text },
+      ],
+      serverNowMs,
+    });
     assert.equal(env.net.calls.length, 2, "one initial fetch and one reconnect fetch");
     assert.equal(byClass(host, "chat-win-msg").length, 2);
 
@@ -706,7 +712,7 @@ test("面板：refresh 无新行不重绘；请求失败静默（不打扰用户
   try {
     await env.panel.load();
     const rowsBefore = byClass(host, "chat-win-msg").length;
-    await env.panel.refresh();
+    assert.equal((await env.panel.refresh()).serverNowMs, undefined, "old backends provide no replay clock");
     assert.equal(byClass(host, "chat-win-msg").length, rowsBefore, "无新行不重绘");
     messages = [...messages, msg("8", 1_700_000_002_000, "agent", "汐祈", "下一手 B6")];
     await env.panel.refresh();

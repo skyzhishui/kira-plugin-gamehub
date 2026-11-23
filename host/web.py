@@ -690,7 +690,7 @@ class GamehubApi:
     async def chat_history(
         self, limit: int = 100, match_id: str | None = None, *, spectator_uid: str | None = None,
     ) -> dict[str, Any]:
-        """Recent chat-window lines (oldest first) + the enabled flag."""
+        """Recent chat-window lines (oldest first), the enabled flag, and server time."""
         store = await self.chat_store()
         return envelope(
             {
@@ -699,6 +699,7 @@ class GamehubApi:
                     project_chat_line(line, spectator_uid=spectator_uid)
                     for line in await store.chat_recent(limit, match_id=match_id)
                 ],
+                "server_now_ms": int(time.time() * 1000),
             }
         )
 

@@ -182,11 +182,13 @@ const COACH_REPLY = { id: "42", ts: PAGE_START + 100, text: "Same line", speech_
 const MATCH_SAY = { seat: 0, by: "host", text: "Same line", t: PAGE_START + 100, at: 1 };
 const MIRROR = { ...COACH_REPLY, id: "15", speech_source: "match_say" };
 
-function speechHarness() {
+function speechHarness(serverStartedAt = PAGE_START) {
   const seats = new Map();
-  let now = PAGE_START;
+  const pageStartedAt = 250;
+  let now = pageStartedAt;
   const feed = createSpeechBubbleFeed({
     now: () => now,
+    pageStartedAt,
     enqueue(seat, text, key) {
       if (!seats.has(seat)) seats.set(seat, memoryQueue());
       seats.get(seat).q.enqueue({ key, text });
@@ -201,7 +203,10 @@ function speechHarness() {
     advance: (ms) => { now += ms; },
     snapshot: (chat = [], match = PRACTICE) => feed.applyMatch({ ...match, chat }),
     frame: (row = COACH_REPLY) => feed.applyFrame({ type: "agent_message", ...row }),
-    refill: (...rows) => feed.applyBackfill(rows.map((row) => ({ role: "agent", ...row }))),
+    refill: (...rows) => feed.applyBackfill({
+      rows: rows.map((row) => ({ role: "agent", ...row })),
+      serverNowMs: serverStartedAt + (now - pageStartedAt),
+    }),
     keys: (seat = COACH_SEAT) => {
       const state = seats.get(seat);
       return state ? [...state.shown, ...state.q.pendingKeys()] : [];
@@ -273,21 +278,36 @@ test("non-coach, player, game_agent, and legacy conversation traffic do not bubb
   assert.deepEqual(h.keys(1), [matchSayKey(opponent)], "game_agent's actual Match.chat say stays on its own seat");
 });
 
-for (const wsFirst of [true, false]) {
-  test(`recent persisted replies recover once (${wsFirst ? "WS first" : "backfill first"})`, () => {
-    const h = speechHarness();
+for (const { skewMs, wsFirst } of [{ skewMs: 60_000, wsFirst: true }, { skewMs: -60_000, wsFirst: false }]) {
+  test(`recent persisted replies recover once with the server clock ${skewMs > 0 ? "ahead of" : "behind"} the browser (${wsFirst ? "WS first" : "backfill first"})`, () => {
+    const serverStartedAt = Date.now() + skewMs;
+    const h = speechHarness(serverStartedAt);
     h.snapshot();
     h.advance(15_000);
-    const latest = { ...COACH_REPLY, ts: PAGE_START + 14_900 };
-    const boundary = { ...latest, id: "boundary", ts: PAGE_START + 5_000 };
+    const latest = { ...COACH_REPLY, ts: serverStartedAt + 14_900 };
+    const boundary = { ...latest, id: "boundary", ts: serverStartedAt + 5_000 };
     if (wsFirst) h.frame(latest);
-    h.refill(COACH_REPLY, { ...latest, id: "older", ts: PAGE_START + 4_999 }, boundary, latest,
-      { ...latest, id: "future", ts: PAGE_START + 15_001 }, { ...latest, id: undefined });
+    h.refill({ ...latest, id: "older", ts: serverStartedAt + 4_999 }, boundary, latest,
+      { ...latest, id: "future", ts: serverStartedAt + 15_001 }, { ...latest, id: undefined });
     h.frame(latest);
     h.refill(latest, boundary);
     assert.deepEqual(h.keys(), wsFirst ? ["coach:42", "coach:boundary"] : ["coach:boundary", "coach:42"]);
   });
 }
+
+test("missing or invalid server timestamps prevent replay but not live replies", () => {
+  const h = speechHarness();
+  h.snapshot();
+  h.advance(1_000);
+  const rows = [{ ...COACH_REPLY, role: "agent" }];
+  h.applyBackfill({ rows });
+  for (const serverNowMs of [null, NaN, Infinity, 0, -1, PAGE_START + 1_000.5, String(PAGE_START + 1_000)]) {
+    h.applyBackfill({ rows, serverNowMs });
+  }
+  assert.deepEqual(h.keys(), []);
+  h.frame();
+  assert.deepEqual(h.keys(), ["coach:42"]);
+});
 
 test("a page never replays pre-navigation replies and ignores late work after disposal", () => {
   const h = speechHarness();
@@ -319,7 +339,8 @@ test("match.js wires mounted seat bubbles, WS frames, and the existing onLive re
   assert.match(matchSrc, /renderMateZone\(match\);\s+speechFeed\.applyMatch\(match\)/);
   assert.match(matchSrc, /enqueue: showSeatSays, reset: hideAllSeatBubbles/);
   assert.match(matchSrc, /onAgentMessage: \(frame\) => \{[\s\S]*?speechFeed\.applyFrame\(frame\)/);
-  assert.match(matchSrc, /onLive: async \(\) => \{[\s\S]*?await panel\.refresh\(\);\s+if \(chatWin === panel\) speechFeed\.applyBackfill\(rows\)/);
+  assert.match(matchSrc, /const pageStartedAt = performance\.now\(\);/);
+  assert.match(matchSrc, /onLive: async \(\) => \{[\s\S]*?const backfill = await panel\.refresh\(\);\s+if \(chatWin === panel\) speechFeed\.applyBackfill\(backfill\)/);
   assert.match(matchSrc, /function disposeChat\(\) \{[\s\S]*?speechFeed\.dispose\(\)/);
   assert.match(matchSrc, /addEventListener\("pagehide", disposeChat\)/);
 });

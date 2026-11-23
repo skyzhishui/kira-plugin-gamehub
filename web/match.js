@@ -82,7 +82,7 @@ const LOG_SHOW = 12;
 /* ---------------- 状态 ---------------- */
 
 const params = new URLSearchParams(location.search);
-const pageStartedAt = Date.now();
+const pageStartedAt = performance.now();
 const matchId = (params.get("id") || params.get("game") || "").trim();
 const urlToken = params.get("t") || "";
 let seatToken = spectatorMode() ? "" : urlToken || (matchId ? readSessionToken(matchId) : "");
@@ -1239,8 +1239,8 @@ async function bootstrap() {
     onLive: async () => {
       const panel = chatWin;
       if (!panel) return;
-      const rows = await panel.refresh();
-      if (chatWin === panel) speechFeed.applyBackfill(rows);
+      const backfill = await panel.refresh();
+      if (chatWin === panel) speechFeed.applyBackfill(backfill);
     },
   });
   conn.start();

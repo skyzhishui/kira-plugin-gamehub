@@ -135,7 +135,7 @@ const COACH_BACKFILL_MAX_AGE_MS = 10_000;
 export function createSpeechBubbleFeed({
   enqueue,
   reset = () => {},
-  now = () => Date.now(),
+  now = () => performance.now(),
   pageStartedAt = now(),
 } = {}) {
   let match = null;
@@ -166,16 +166,15 @@ export function createSpeechBubbleFeed({
     }
   }
 
-  function enqueueCoachReply(row, { persisted = false, receivedAt = 0 } = {}) {
+  function enqueueCoachReply(row, { persisted = false, serverNowMs, maxAgeMs } = {}) {
     if (disposed || !isCoachMatch(match) || row?.speech_source !== "coach_reply") return;
     const text = String(row.text ?? "").trim();
     const id = String(row.id ?? "").trim();
     if (!text) return;
     if (persisted) {
-      // The store exposes UTC epoch milliseconds, the same unit as Date.now().
-      const ts = Number(row.ts);
-      if (row.role !== "agent" || !id || !Number.isFinite(ts)
-        || ts < Math.max(pageStartedAt, receivedAt - COACH_BACKFILL_MAX_AGE_MS) || ts > receivedAt) return;
+      if (row.role !== "agent" || !id || !Number.isFinite(row.ts) || row.ts <= 0) return;
+      const ageMs = serverNowMs - row.ts;
+      if (!(ageMs >= 0 && ageMs <= maxAgeMs)) return;
     }
     enqueue(COACH_SEAT, text, id ? `coach:${id}` : `coach-anon:${++anonymous}`);
   }
@@ -185,10 +184,11 @@ export function createSpeechBubbleFeed({
     applyFrame(frame) {
       if (frame?.type === "agent_message") enqueueCoachReply(frame);
     },
-    applyBackfill(rows) {
-      if (disposed || !Array.isArray(rows)) return;
-      const receivedAt = now();
-      for (const row of rows) enqueueCoachReply(row, { persisted: true, receivedAt });
+    applyBackfill({ rows, serverNowMs } = {}) {
+      if (disposed || !Array.isArray(rows) || !Number.isSafeInteger(serverNowMs) || serverNowMs <= 0) return;
+      // Compare timestamps on the server clock; the visit clock only caps the age.
+      const maxAgeMs = Math.min(COACH_BACKFILL_MAX_AGE_MS, now() - pageStartedAt);
+      for (const row of rows) enqueueCoachReply(row, { persisted: true, serverNowMs, maxAgeMs });
     },
     dispose() {
       disposed = true;

@@ -662,8 +662,11 @@ export function createChatPanel({
       ingest(rows, { backfill: true });
       // Return the persisted rows independently of what the panel added. A load
       // or WS frame may already have ingested the row before this refresh.
-      return rows.filter((row) => row?.id != null && String(row.id).trim())
-        .map(normalizeMessage).filter(Boolean).sort((a, b) => a.ts - b.ts);
+      return {
+        rows: rows.filter((row) => row?.id != null && String(row.id).trim())
+          .map(normalizeMessage).filter(Boolean).sort((a, b) => a.ts - b.ts),
+        serverNowMs: data.server_now_ms,
+      };
     } catch {
       /* 补拉失败不打扰用户：漏掉的帧在下一次建连/刷新时回填 */
     }
