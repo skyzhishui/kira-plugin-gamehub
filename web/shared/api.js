@@ -241,7 +241,7 @@ export class MatchConnection {
     } else if (frame.type === "error") {
       this.onError(new ApiError(frame.message || "服务器返回错误", 0, frame.code || ""));
     } else if (frame.type === "agent_message" || frame.type === "chat_message") {
-      // 对局聊天窗口的 agent 回复：与座位气泡（match.chat）互不影响
+      // 对局聊天窗口的 agent 回复；队友/教练局的 agent_message 同时补队友区气泡
       this.onAgentMessage(frame);
     }
     // 其余帧类型忽略（向前兼容）

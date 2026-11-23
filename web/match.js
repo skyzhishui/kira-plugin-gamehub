@@ -6,7 +6,8 @@
  * - 所有服务端文本一律 textContent 渲染
  * - 聊天：本插件没有宿主 webchat 面板（牌桌旁白走插件 notice 通道），页面只
  *   渲染 match 视图 / WS 帧里的气泡：人设座位气泡 + 陪练/进阶对手座位气泡
- *   （match.chat 增量，初载只记水位，历史不重播）
+ *   （match.chat 增量，初载只记水位，历史不重播）；队友/教练局里主 AI 不占座，
+ *   其会话面回复（WS agent_message）补到队友区头像气泡（与落子/代下 say 去重）
  * - Seat bubbles are text-only (match.chat carries text); the image/voice rich
  *   media layer is not wired up, so the .seat-bubble-media container stays empty
  *   and collapsed via CSS :empty
@@ -27,6 +28,7 @@ import {
   chatStatusText,
   matchSayKey,
   pickNewMatchSays,
+  coachBubbleSeatOf,
   CHAT_READ_ONLY_HINT,
 } from "./shared/chat.js";
 import {
@@ -1015,17 +1017,24 @@ function ensureModule(match) {
   return moduleReady;
 }
 
-/* ---------------- 座位发言气泡（match.chat） ----------------
- * 后端的牌桌发言只有一条真相链：match.chat = [{seat,text,t,at,by}]。人设本人
- * 的 say（行动回合工具）、代下宿主的 say（by="host"）与陪练/进阶对手的 say
- * 都以各自座位号落在这里，所以前端按「发言归属」维护独立单例气泡 + 独立排队器：
- * - 首帧（本局第一条快照/WS 帧）只播种水位，历史旧发言绝不自动弹；
- * - 之后仅比水位新的条目按到达顺序逐条展示：非人类座位弹在其座位卡上
- *   （人类手打 say 不弹）；代下宿主发言（by="host"）弹在队友区的宿主头像上；
+/* ---------------- 座位发言气泡（match.chat + 队友局 agent_message） ----------------
+ * 后端的两条发言链都汇入同一组座位单例气泡 + 排队器：
+ * 1) match.chat = [{seat,text,t,at,by}]：人设本人的落子 say、代下宿主的 say
+ *    （by="host"）与陪练/进阶对手的 say，按发言归属弹在各自座位/队友区头像上；
+ *    首帧只播种水位，历史旧发言绝不自动弹。
+ * 2) WS agent_message：队友/教练局里宿主主 agent 不占座，它的桌边发言只走
+ *    会话面（对局聊天窗口），不会进 match.chat——这里把它补成队友区头像的
+ *    教练位气泡（与 nori 原版「宿主会话历史喂气泡」同口径）。
+ * 两条链对同一句「座位 + 文本」做短窗去重：落子/代下的 say 已原子落库并弹过，
+ * agent_message 镜像同一句时绝不双弹。
  * - 每条至少 1s、最多 3s 收起（ui-config bubble_hold_s 只能在该区间内收紧）。
- * 本插件没有宿主 webchat 面板（旁白走插件 notice 通道），因此这里不再有
+ * 本插件没有宿主 webchat 面板（旁白走插件 notice 通道），因此这里没有
  * SSE / 历史拉取 / 发送入口，只保留只读渲染。
  */
+
+/** 跨链同句去重窗口：落子/代下 say 与 agent_message 镜像通常前后脚到达。 */
+const BUBBLE_TEXT_DUP_MS = 10000;
+const BUBBLE_TEXT_DUP_MAX = 64;
 
 const chat = {
   holdMs: 3000,
@@ -1034,11 +1043,39 @@ const chat = {
   seatQueues: new Map(), // 座位号 → 排队器
   saySeen: null, // match.chat 已见签名集合：首帧只播种不弹，增量才弹
   sayMatchId: "",
+  matchSayTexts: new Map(), // `${seat}|${text}` → 过期时刻：match.chat 已弹过的同句
+  agentSayTexts: new Map(), // `${seat}|${text}` → 过期时刻：agent_message 已弹过的同句
   readOnly: false, // chat_read_only=true（目标为非 web 会话）：只读提示
   statusError: "", // notice_target_error：目标诊断提示
   externalNotice: false, // external_not_mirrored: proactive AI lines go elsewhere (non-blocking)
   chatEnabled: true, // chat_enabled: gates the "you can still talk here" promise
 };
+
+function bubbleTextKey(seat, text) {
+  return `${seat}|${String(text == null ? "" : text).trim()}`;
+}
+
+function recentBubbleText(map, seat, text, now) {
+  const key = bubbleTextKey(seat, text);
+  const until = map.get(key);
+  if (until == null) return false;
+  if (until <= now) {
+    map.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function markBubbleText(map, seat, text, now) {
+  map.set(bubbleTextKey(seat, text), now + BUBBLE_TEXT_DUP_MS);
+  if (map.size <= BUBBLE_TEXT_DUP_MAX) return;
+  for (const [key, until] of map) {
+    if (until <= now) map.delete(key);
+  }
+  while (map.size > BUBBLE_TEXT_DUP_MAX) {
+    map.delete(map.keys().next().value);
+  }
+}
 
 function seatBubbleEl(seatIndex) {
   const idx = Number.isFinite(+seatIndex) ? +seatIndex : 0;
@@ -1104,6 +1141,8 @@ function hideAllSeatBubbles() {
   chat.seatQueues.forEach((q) => q.dispose());
   chat.seatQueues.clear();
   chat.seatBubbles.forEach((b, idx) => hideSeatBubbleAt(idx));
+  chat.matchSayTexts.clear();
+  chat.agentSayTexts.clear();
 }
 
 /** 该条 say 是否需要气泡：代下宿主发言（后端 by="host"，按人类座位落库）
@@ -1137,7 +1176,42 @@ function applyMatchChat(match, first) {
     allowSeat: (seatIndex, seat, entry) => isTalkSeat(match, seatIndex, seat, entry),
   });
   chat.saySeen = nextSeen;
-  entries.forEach((e) => showSeatSays(talkSeatKey(match, e), e.text, matchSayKey(e)));
+  const now = Date.now();
+  entries.forEach((e) => {
+    const seat = talkSeatKey(match, e);
+    const text = String(e.text == null ? "" : e.text).trim();
+    if (!text) return;
+    // 同一句已由 agent_message 镜像先弹过（落子/代下 say 的双链）：不重复弹。
+    if (recentBubbleText(chat.agentSayTexts, seat, text, now)) return;
+    markBubbleText(chat.matchSayTexts, seat, text, now);
+    showSeatSays(seat, text, matchSayKey(e));
+  });
+}
+
+/** WS agent_message（宿主主 agent 在游戏会话里的回复）→ 队友区教练位气泡。
+ *
+ * 队友/教练局里主 AI 不占座，桌边发言只走会话面（对局聊天窗口的
+ * agent_message 帧），match.chat 里没有这条 say，所以原先只有聊天窗口有字、
+ * 头像旁不弹泡。这里按 nori 原版「宿主会话历史喂气泡」的口径补上：
+ * - 仅队友/教练局（coachBubbleSeatOf），主 AI 参战局不重复弹本人座位；
+ * - 与 match.chat 已弹的同句（落子/代下 say 的镜像）按「座位 + 文本」短窗去重；
+ * - 锚点未挂载时静默丢弃，绝不把发言冒充到别的座位。 */
+function applyAgentBubble(frame) {
+  if (!frame || frame.type !== "agent_message") return;
+  if (!view) return;
+  const text = String(frame.text == null ? "" : frame.text).trim();
+  if (!text) return;
+  const seat = coachBubbleSeatOf(view, COACH_SEAT);
+  if (seat == null || !chat.seatBubbles.has(seat)) return;
+  const now = Date.now();
+  if (recentBubbleText(chat.matchSayTexts, seat, text, now)) return;
+  markBubbleText(chat.agentSayTexts, seat, text, now);
+  const id = frame.id == null ? "" : String(frame.id);
+  const ts = frame.ts == null ? "" : String(frame.ts);
+  const key = id
+    ? `agent:${id}`
+    : `agent:${frame.sid == null ? "" : frame.sid}:${ts}:${text}`;
+  showSeatSays(seat, text, key);
 }
 
 /* Hints: ui-config's chat_read_only, notice_target_error and external_not_mirrored.
@@ -1279,9 +1353,10 @@ async function bootstrap() {
       toast(msg, "info");
       if (spectatorMode() && chatWin) chatWin.applyUiConfig({ chat_enabled: false });
     },
-    // 对局聊天的 agent 回复帧：交给聊天窗口追加（座位气泡不受影响）
+    // 对局聊天的 agent 回复帧：交给聊天窗口追加；队友/教练局同时补队友区气泡
     onAgentMessage: (frame) => {
       if (chatWin) chatWin.onAgentMessage(frame);
+      applyAgentBubble(frame);
     },
     // WS 每次建连成功（含断线重连）后补拉聊天窗口：治愈断线期间漏掉的
     // agent_message 帧（座位气泡走快照增量，本来就免疫断线）。

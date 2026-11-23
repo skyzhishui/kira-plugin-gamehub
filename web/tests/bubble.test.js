@@ -17,7 +17,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { pickNewMatchSays, matchSayKey } from "../shared/chat.js";
+import { pickNewMatchSays, matchSayKey, coachBubbleSeatOf } from "../shared/chat.js";
 import { createBubbleQueue } from "../shared/bubble-queue.js";
 
 /* ---------------- queue watermark (seed / dedupe / order) ----------------
@@ -72,6 +72,22 @@ const PRACTICE = {
   ],
   me: 0,
 };
+
+test("agent_message 气泡归属：队友/教练局挂教练位，主 AI 参战局不弹", () => {
+  assert.equal(coachBubbleSeatOf(PRACTICE), -1, "陪练局主 AI 不占座 → 队友区教练位气泡");
+  const nori = {
+    id: "mn",
+    mode_options: { mode: "nori", role: "opponent" },
+    seats: [
+      { kind: "human", name: "阿空" },
+      { kind: "ai", name: "诺里" },
+    ],
+    me: 0,
+  };
+  assert.equal(coachBubbleSeatOf(nori), null, "主 AI 参战局走本人座位 say，不重复弹");
+  assert.equal(coachBubbleSeatOf(null), null);
+  assert.equal(coachBubbleSeatOf({}), null);
+});
 
 test("match.chat 首帧旧 speech：只播种水位，pickNewMatchSays 不返回", () => {
   const oldChat = [{ seat: 1, text: "历史旧发言", t: 10, at: 1 }];
@@ -199,6 +215,17 @@ test("match.js：座位 say 增量按到达顺序入各自座位队列（不覆�
   const apply = matchSrc.match(/function applyMatchChat\([\s\S]*?\n\}/);
   assert.match(apply[0], /matchSayKey\(e\)\)/, "签名作为去重键（同 t 不同 at 不丢）");
   assert.match(apply[0], /chat\.saySeen = new Set\(arr\.map\(matchSayKey\)/, "首帧只播种水位");
+});
+
+test("match.js：队友局 agent_message 补队友区气泡，并与 match.chat 同句去重", () => {
+  const bubble = matchSrc.match(/function applyAgentBubble\([\s\S]*?\n\}/);
+  assert.ok(bubble, "缺少 applyAgentBubble");
+  assert.match(bubble[0], /coachBubbleSeatOf\(view, COACH_SEAT\)/, "只给队友/教练局补泡");
+  assert.match(bubble[0], /recentBubbleText\(chat\.matchSayTexts/, "落子/代下 say 已弹的同句不重复");
+  assert.match(bubble[0], /markBubbleText\(chat\.agentSayTexts/, "记下 agent_message 已弹水位");
+  assert.match(matchSrc, /onAgentMessage: \(frame\) => \{[\s\S]*?applyAgentBubble\(frame\)/, "WS 帧接线");
+  const apply = matchSrc.match(/function applyMatchChat\([\s\S]*?\n\}/);
+  assert.match(apply[0], /recentBubbleText\(chat\.agentSayTexts/, "match.chat 反向去重 agent_message 先到");
 });
 
 test("match.js：离页清理销毁全部座位气泡排队器（清计时器与排队）", () => {

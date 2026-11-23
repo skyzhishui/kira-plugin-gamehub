@@ -14,6 +14,7 @@
  */
 
 import { api } from "./api.js";
+import { isCoachMatch } from "./mode.js";
 
 /* ---------------- 身份（插件 REST） ---------------- */
 
@@ -123,4 +124,15 @@ export function pickNewMatchSays(chatArr, seen, { practice = false, seats = [], 
     entries.push(e);
   }
   return { nextSeen, entries };
+}
+
+/** 宿主主 agent（队友/教练）发言的气泡归属座位。
+ *
+ * 队友/教练局里主 AI 不占座：它的桌边发言只走会话面（对局聊天窗口的
+ * agent_message 帧），不会进 match.chat。这里把该帧归到队友区头像的教练位
+ * 气泡（``coachSeat``，默认 -1）。非队友局（主 AI 参战）返回 null：其落子
+ * say 已由 match.chat 原子落库并在本人座位弹泡，会话面回复不重复弹。 */
+export function coachBubbleSeatOf(match, coachSeat = -1) {
+  if (!match || typeof match !== "object") return null;
+  return isCoachMatch(match) ? coachSeat : null;
 }
