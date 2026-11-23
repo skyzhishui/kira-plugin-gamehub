@@ -24,9 +24,13 @@ test("spectator transport does not forward host JWT or seat tokens", () => {
   }
 });
 
-test("spectator messages preserve their native role, nickname and UID", () => {
-  const line = normalizeMessage({ id: "1", role: "spectator", uid: "m1:abc", sender: "Alice", text: "hello", ts: 1700000000000 });
+test("spectator messages keep their role, nickname and boolean ownership, not UIDs", () => {
+  const raw = { id: "1", role: "spectator", uid: "m1:abc", sender: "Alice", text: "hello", ts: 1700000000000 };
+  const line = normalizeMessage({ ...raw, mine: true });
   assert.equal(line.role, "spectator");
-  assert.equal(line.uid, "m1:abc");
   assert.equal(line.sender, "Alice");
+  assert.equal(line.mine, true);
+  assert.equal("uid" in line, false);
+  assert.equal(normalizeMessage({ ...raw, mine: false }).mine, false);
+  assert.equal("mine" in normalizeMessage({ ...raw, mine: "true" }), false);
 });

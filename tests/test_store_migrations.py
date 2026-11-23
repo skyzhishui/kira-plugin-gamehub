@@ -273,3 +273,18 @@ def test_explicit_resigned_column_wins_over_the_log():
     assert restored is not None
     assert restored.resigned is None
     assert json.loads(active["winner_seats"] or "null") is None
+
+
+def test_bad_legacy_resignation_values_are_not_coerced_to_real_seats():
+    match = _new_match(now=1_700_000_000_000)
+    row = _row(match, resigned_seat=None)
+    row["log_json"] = json.dumps([{"seat": True, "move": "resign", "t": 10}])
+    restored = row_to_match(row)
+    assert restored is not None
+    assert status_of(restored).outcome.winners == []
+
+    row["log_json"] = "[]"
+    row["resigned_seat"] = "invalid"
+    restored = row_to_match(row)
+    assert restored is not None
+    assert status_of(restored).outcome.winners == []

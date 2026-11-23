@@ -1,0 +1,146 @@
+{
+  "kind": "doudizhu",
+  "seed": 12,
+  "options": {},
+  "initial_digest": "8a30e276fd99131235b1095a3dad48c1e657471310aab53747c2179cf2d75e6d",
+  "steps": [
+    [0, "bid 3", "78327a8f956d3e096e106b4f32a520149d84d75367717dcec0a8f72ea5a5a5bc"],
+    [0, "S7 H7 C7 D7", "8272d46cda3cfc48ca6faa46932f6baf68c4655f0fca23980197733c21aa014b"],
+    [1, "pass", "7d6f9e70b0e7c70bf028494226104b09b60db09ed26238f09425db8ebb2f8b05"],
+    [2, "pass", "b79454265bad9705940960143566fa835a6c8d01bab1819c092c528f37a8623a"],
+    [0, "BJ RJ", "695c9670fbc168687da2d7bc8ec8bb5ea538ecf359c0d9b8b86deed3bb4bcee9"],
+    [1, "pass", "50df37cbeb7f783b9831f8ea202c94e6d501f0ffe7e8997de13516bd34d37508"],
+    [2, "pass", "4d7bcbc8afe999f1c82fcf5b4ecde24b874fa8d2272178fca5ee80410fc3d170"],
+    [0, "C6 D6", "fd3d4c2efc9d9313f36bd277b38187e6e81a201a027b19added0528ef5160468"],
+    [1, "pass", "882301f57831f8fa5263d4e32eee22d3f41f01cb3a7d4fd9b439c96c4dbdbe8a"],
+    [2, "pass", "3f9b4c5841571195b9c4891b6b8c28c1430ca27d9d243332e5a99f6b9d76367b"],
+    [0, "C8 D8", "6e3826f18765d947ea35d1cbacb2265faa76b856d830984a7049193cbeee54cc"],
+    [1, "pass", "88b87475cb9dce629d706654e334db67157c88f96f7779028f3c0728d70e8668"],
+    [2, "pass", "a50dfbfe4e975540a855af9281ceef51e0565b19d44e9057429d446caf344cdf"],
+    [0, "C9 D9", "b86bcce375649b74ddca8d92f51db390aa5a9fc2f0bd3fe6b639d46b3aca2d1b"],
+    [1, "pass", "e5eca94426c42c211e19bcd98c5fbe2d4d9e46202957851000eb2f81e18b1692"],
+    [2, "pass", "3f4dd2d5e37ac9b51746dc02d1e477095ee0bf4c60b6e32fe6a8f7455341df51"],
+    [0, "C10", "01a45fa9bfc7c0ba536b6e967a50cd5e2ef3ff5d486d3e559f96766b456bad90"],
+    [1, "pass", "708de148da64bbac23a910cd1a9d9ff51a28c2f70b15fe05c22641f9b02aa739"],
+    [2, "pass", "10f3ad542c94fcb76b726c133da8ee3b966fbb05e49f8fc86ae16223858c3107"],
+    [0, "CJ", "369c2c2a922f47acb71746573a979f504f8c6e70fc576fff510e59f65527e575"],
+    [1, "pass", "6fda893e07046b5e26882d73041bc90bf0208a0afeaa32088b9adbeebc514e76"],
+    [2, "pass", "af6ab8343e62b77dfaa70a821139e48ccd44d6b2500c6e86bf886effa0b34118"],
+    [0, "HQ", "ad9cfeb8381771a04bd5f6614d9911eba622348d4cc76746a03190480287093d"],
+    [1, "pass", "d22a3efd7f49885c7c16457b1aea09b25dc10c56684b1afed8a0913055dd55f9"],
+    [2, "pass", "aaba89265b4d47055b045a4b00ab2b32cafd228e4a9b3248a546084cc3fbff28"],
+    [0, "SK", "b8024a697e17f6068a3a7d6251bc74d32ddc2eac04168b8dbe02862cff36d2d0"],
+    [1, "pass", "d8a30d0476d8d5b76250d1a0032c898772537e9f2f4ae1309cfb4655041f14b4"],
+    [2, "pass", "39805a5cf3dee65015e8ff22f797141a9938d5b081eea4b8a8640f6a378e4bf1"],
+    [0, "C3", "4f17c2d2b44cd9d7e332442c5af9647551e64670ac0908d328500922a88ee925"],
+    [1, "pass", "73ac6d8107566e9db35cc691026e5fac500bdfd5c5aa41dc4309a32ae820e362"],
+    [2, "pass", "abda5ea3aeca0d57dbbb4a967e689a248e138d991a21708bd9388f89c4b17ac8"],
+    [0, "S4", "9397f09242799a811426d6c7b7232fb4fefe1f06b4d23e5ce4a9249d0ffcdbb6"],
+    [1, "pass", "89e90fce0b276dfbb2a1cf97a630483dc4db70bdf5d3961e9ee5241a7eb0d819"],
+    [2, "pass", "28b57b0c9925aee295cca5d2a7aec491b3e5c5ac2ea87dc1bc97483b2f7bd4ce"],
+    [0, "H5", "5ff4864d559dfaa84b8118541cf22227cc03f4984f8a3a3b5cd71ed04819e310"],
+    [1, "pass", "1a2d976f861422b7542ece4ef33df4d60042c697a885a6b441c5adf80c1ed4a4"],
+    [2, "pass", "498c2f488ab7dfcc7618cf265ec91e6c84c4d599eedf500af4cd80a8e4b63543"],
+    [0, "C2", "a16f079da36aa768c426b99c9d740749b0e624b8ed6ac3603002b1a6ee255706"]
+  ],
+  "expect": {
+    "waiting_on": [],
+    "outcome": {
+      "winners": [
+        0
+      ],
+      "text": "积分 +48 · -24 · -24"
+    },
+    "state": {
+      "phase": "over",
+      "handNo": 1,
+      "scores": [
+        48,
+        -24,
+        -24
+      ],
+      "playsBy": [
+        13,
+        0,
+        0
+      ],
+      "results": [
+        {
+          "hand": 1,
+          "landlord": 0,
+          "winner": 0,
+          "landlordWon": true,
+          "bid": 3,
+          "bombs": 2,
+          "spring": true,
+          "antiSpring": false,
+          "score": 24,
+          "deltas": [
+            48,
+            -24,
+            -24
+          ]
+        }
+      ]
+    }
+  },
+  "checkpoints": {
+    "1": {
+      "waiting_on": [
+        0
+      ],
+      "state": {
+        "phase": "play",
+        "bid": 3,
+        "landlord": 0
+      }
+    },
+    "2": {
+      "waiting_on": [
+        1
+      ],
+      "state": {
+        "bombs": 1
+      },
+      "log": {
+        "cards": [
+          "S7",
+          "H7",
+          "C7",
+          "D7"
+        ]
+      }
+    },
+    "3": {
+      "waiting_on": [
+        2
+      ],
+      "state": {
+        "passes": 1
+      }
+    },
+    "4": {
+      "waiting_on": [
+        0
+      ],
+      "state": {
+        "trick": null,
+        "passes": 0
+      }
+    },
+    "5": {
+      "waiting_on": [
+        1
+      ],
+      "state": {
+        "bombs": 2
+      },
+      "log": {
+        "cards": [
+          "BJ",
+          "RJ"
+        ]
+      }
+    }
+  }
+}

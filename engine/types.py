@@ -17,6 +17,7 @@ from typing import Any, Literal
 Seat = int
 SeatKind = Literal["human", "ai", "bot"]
 Tempo = Literal["turn", "real_time"]
+DAMAGED_RESULT = "对局数据损坏"
 
 
 @dataclass(frozen=True)
@@ -193,32 +194,20 @@ class GameModule(ABC):
         return True
 
     def validate_state(self, state: Any) -> str:
-        """Optional: minimal state shape validation (for deserialisation and
-        bad-data entry points).
+        """Optional shape probe for persisted state, not a rules-legality check.
 
-        Returns an empty string on success, or a short human-readable reason
-        on failure (the caller rejects the whole snapshot based on it). This
-        only probes the **shape** (required keys present, container types and
-        lengths consistent with the seat count); it does not check rule
-        legality and makes no move decisions. The default implementation
-        accepts any dict state; concrete games should override it so that a
-        bad row cannot reach view/state derivation, fail with a 500, and never
-        get archived.
+        Return an empty string to accept the state, or a short reason to reject
+        the entire snapshot. Concrete games should check required keys and the
+        types and lengths their reads and moves rely on.
         """
         return ""
 
     def outcome_for_resign(self, state: Any, seat: Seat) -> Outcome | None:
-        """Optional: the verdict when seat ``seat`` resigns (by game faction
-        semantics).
+        """Override for faction-aware resignation verdicts.
 
-        The default ``None`` means the match layer applies the generic rule
-        (everyone except the resigning seat is a winner), which suits two-seat
-        zero-sum board games. Multi-faction games (e.g. dou-dizhu: landlord vs
-        two farmers) must override it: teammates are on the losing side and
-        must not be judged a winner merely because they did not resign.
-        An override returning ``None``, an invalid type, or raising fails closed
-        to a terminal outcome without winners. A returned ``Outcome`` is used
-        as-is; only inheriting this default selects the generic rule.
+        Without an override, the other seat wins in a two-seat game. An
+        override that raises or does not return a valid Outcome leaves the
+        match terminal without declaring any winner.
         """
         return None
 

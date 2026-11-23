@@ -300,32 +300,6 @@ def match_to_row(match: Match, status: MatchStatus | str) -> dict[str, Any]:
     }
 
 
-def _resigned_from_log(log: list[Any]) -> int | None:
-    """Back-fill the resigned seat from the move log (old rows lack the column)."""
-    for entry in reversed(log):
-        if not isinstance(entry, dict):
-            continue
-        if str(entry.get("move") or "") != "resign":
-            continue
-        try:
-            seat = int(entry.get("seat"))
-        except (TypeError, ValueError):
-            return None
-        return seat
-    return None
-
-
-def _resigned_of(row: Any, log: list[Any]) -> int | None:
-    """Resigned seat: explicit column first, legacy snapshots from the log."""
-    value = _get(row, "resigned_seat")
-    if value is not None:
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-    return _resigned_from_log(log)
-
-
 def row_to_match(row: Any) -> Match | None:
     """Row (ORM instance or dict) -> Match; bad JSON / deserialization -> None."""
     match_id = str(_get(row, "match_id") or "")
@@ -349,9 +323,8 @@ def row_to_match(row: Any) -> Match | None:
         "version": _get(row, "version"),
         "seats": seats,
         "state": state,
-        # Explicit column first; old rows fall back to the log's resign entry so
-        # a resigned match is not revived as active after a restart.
-        "resigned": _resigned_of(row, log),
+        # Let the engine resolve the raw column and the legacy log together.
+        "resigned": _get(row, "resigned_seat"),
         "mode_options": mode_options if isinstance(mode_options, dict) else {},
         "log": log,
         "chat": chat,

@@ -113,6 +113,8 @@ def _table_options(raw: Any, *, seats: Any = None, strict: bool = True) -> dict[
         # read path and never accept it silently (one warning per bad value).
         lineage = f"{lineup!r}->{fallback}"
         if lineage not in _warned_lineups:
+            if len(_warned_lineups) >= 256:
+                _warned_lineups.clear()
             _warned_lineups.add(lineage)
             logger.warning("斗地主阵容 %r 非法，按 %s 读取", lineup, fallback)
         lineup = fallback

@@ -1,16 +1,17 @@
 """Real HTTP/WS boundary tests for the independent spectator application."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
-from aiohttp import CookieJar
+from aiohttp import ClientSession, CookieJar
 from aiohttp.test_utils import TestClient, TestServer
 
 from host.settings import Settings
 from host.spectator import SpectatorServer, listener_port
-from host.web import ApiError, GamehubApi
-from test_web_api import make_plugin
+from host.web import ApiError, GamehubApi, serve_ws, ws_hub
+from test_web_api import FakeWS, make_plugin, wait_for
 
 
 @pytest.fixture
@@ -32,8 +33,8 @@ async def spectator(tmp_path, monkeypatch):
             await plugin.api._own_store.close()
 
 
-async def enter(client, match_id, token, name="观众甲"):
-    response = await client.post("/spectator/join", json={"match_id": match_id, "token": token, "name": name})
+async def enter(client, match_id, token, name="观众甲", *, path="/spectator/join"):
+    response = await client.post(path, json={"match_id": match_id, "token": token, "name": name})
     assert response.status == 200
     return (await response.json())["data"]
 
@@ -98,7 +99,8 @@ async def test_temporary_identity_scoped_history_chat_and_expiry(spectator, monk
     monkeypatch.setattr("host.group_chat.publish_chat", publish)
     identity = await enter(client, match_id, token)
     repeated = await enter(client, match_id, token)
-    assert identity["uid"] == repeated["uid"]
+    uid = server.visitors[identity["credential"]]["uid"]
+    assert uid == server.visitors[repeated["credential"]]["uid"]
     headers = {"Authorization": "Bearer " + identity["credential"]}
     base = "/api/plugin/kira-plugin-gamehub"
     store = await plugin.api.chat_store()
@@ -107,7 +109,7 @@ async def test_temporary_identity_scoped_history_chat_and_expiry(spectator, monk
     assert response.status == 200
     message = (await response.json())["data"]["message"]
     assert message["role"] == "spectator" and message["sender"] == "观众甲"
-    assert calls[-1][0] == identity["uid"] and calls[-1][3]["role"] == "spectator"
+    assert calls[-1][0] == uid and calls[-1][3]["role"] == "spectator"
     history = await client.get(f"{base}/chat?match_id={match_id}", headers=headers)
     assert "other match secret" not in await history.text()
     assert (await client.post(f"{base}/chat?match_id={match_id}", headers=headers, json={"text": "again"})).status == 429
@@ -122,6 +124,102 @@ async def test_temporary_identity_scoped_history_chat_and_expiry(spectator, monk
     assert ws.closed or frame.type.name == "CLOSE"
     assert (await client.get(f"{base}/matches/{match_id}", headers=headers)).status == 410
     assert (await client.post("/spectator/join", json={"match_id": match_id, "token": token, "name": "x"})).status in {403, 410}
+
+
+async def test_chat_projects_ownership_across_response_history_and_sockets(spectator, monkeypatch):
+    plugin, server, client, match_id, token, seat = spectator
+
+    async def publish(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr("host.group_chat.publish_chat", publish)
+    join_url = client.make_url("/spectator/join")
+    chat_url = client.make_url(f"/api/plugin/kira-plugin-gamehub/chat?match_id={match_id}")
+    ws_url = client.make_url(f"/ws/plugin/kira-plugin-gamehub/matches/{match_id}/ws")
+
+    def auth(identity):
+        return {"Authorization": f"Bearer {identity['credential']}"}
+
+    async def read(response):
+        assert response.status == 200
+        return (await response.json())["data"]
+
+    async with ClientSession(cookie_jar=CookieJar(unsafe=True)) as other:
+        first = await enter(client, match_id, token)
+        renewed = await enter(client, match_id, token)
+        second = await enter(other, match_id, token, path=join_url)
+        first_uid, second_uid = (server.visitors[i["credential"]]["uid"] for i in (first, second))
+        assert first_uid != second_uid
+
+        def private(data):
+            assert first_uid not in json.dumps(data)
+            assert second_uid not in json.dumps(data)
+
+        for identity in (first, renewed, second):
+            private(identity)
+            assert "uid" not in identity
+
+        host = FakeWS()
+        host_task = asyncio.create_task(serve_ws(plugin, host, match_id, seat))
+        try:
+            async with (
+                client.session.ws_connect(ws_url.with_query(access=first["credential"])) as first_ws,
+                other.ws_connect(ws_url.with_query(access=second["credential"])) as second_ws,
+            ):
+                assert (await first_ws.receive_json(timeout=2))["type"] == "match"
+                assert (await second_ws.receive_json(timeout=2))["type"] == "match"
+                await wait_for(lambda: ws_hub.subscriber_count(match_id) == 3)
+
+                # A new credential in the same cookie still owns the same rows.
+                first_post = await read(await client.session.post(
+                    chat_url, headers=auth(renewed), json={"text": "same text", "uid": second_uid, "mine": False},
+                ))
+                second_post = await read(await other.post(
+                    chat_url, headers=auth(second), json={"text": "same text", "uid": first_uid, "mine": True},
+                ))
+                host_post = (await plugin.api.chat_send({"text": "host line", "match_id": match_id}))["data"]
+                assert host_post["message"]["uid"] == "admin"
+                ids = [post["message"]["id"] for post in (first_post, second_post, host_post)]
+                assert len(set(ids)) == 3
+
+                def check(rows, ownership):
+                    private(rows)
+                    assert [row["id"] for row in rows] == ids
+                    for row, mine in zip(rows, ownership):
+                        if row["role"] == "spectator":
+                            assert "uid" not in row
+                            assert row["sender"] == "观众甲" and row["text"] == "same text"
+                        elif mine is False:
+                            assert row["role"] == "player" and "uid" not in row
+                        assert row.get("mine") is mine
+
+                for post in (first_post, second_post):
+                    assert post["enabled"] is True
+                    assert post["message"]["mine"] is True
+                    assert "uid" not in post["message"]
+                    private(post)
+
+                for socket, session, identity, own_post, own_index, ownership in (
+                    (first_ws, client.session, renewed, first_post, 0, (True, False, False)),
+                    (second_ws, other, second, second_post, 1, (False, True, False)),
+                ):
+                    frames = [await socket.receive_json(timeout=2) for _ in ids]
+                    assert {frame["type"] for frame in frames} == {"chat_message"}
+                    check(frames, ownership)
+                    history = await read(await session.get(chat_url, headers=auth(identity)))
+                    check(history["messages"], ownership)
+                    assert history["messages"][own_index] == own_post["message"]
+                    assert [{k: v for k, v in frame.items() if k != "type"} for frame in frames] == history["messages"]
+
+                check([frame for frame in host.sent if frame["type"] == "chat_message"], (False, False, None))
+                for scope in (match_id, None):
+                    history = (await plugin.api.chat_history(match_id=scope))["data"]
+                    check(history["messages"], (False, False, None))
+                raw = await (await plugin.api.chat_store()).chat_recent(match_id=match_id)
+                assert [row["uid"] for row in raw] == [first_uid, second_uid, "admin"]
+        finally:
+            await host.queue.put(None)
+            await asyncio.wait_for(host_task, timeout=2)
 
 
 @pytest.mark.parametrize(

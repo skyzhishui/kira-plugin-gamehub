@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
-from .bridge import ws_hub
+from .bridge import project_chat_line, ws_hub
 from .web import ApiError, envelope
 
 COOKIE = "gamehub_spectator"
@@ -246,7 +246,7 @@ class SpectatorServer:
         uid = match_id + ":" + hmac.new(self.secret, (match_id + cookie).encode(), "sha256").hexdigest()[:32]
         credential = secrets.token_urlsafe(32)
         self.visitors[credential] = dict(match_id=match_id, invite=token, cookie=cookie, uid=uid, name=name, expires=now + 86400)
-        response = web.json_response(envelope({"credential": credential, "uid": uid, "name": name}))
+        response = web.json_response(envelope({"credential": credential, "name": name}))
         response.set_cookie(COOKIE, cookie, httponly=True, secure=request.secure, samesite="Strict", max_age=86400)
         return response
 
@@ -255,8 +255,8 @@ class SpectatorServer:
         return web.json_response(envelope({"match": room.view(None)}))
 
     async def history(self, request):
-        room, _ = await self.authorize(request)
-        data = await self.plugin.api.chat_history(match_id=room.match.id)
+        room, visitor = await self.authorize(request)
+        data = await self.plugin.api.chat_history(match_id=room.match.id, spectator_uid=visitor["uid"])
         return web.json_response(data)
 
     async def config(self, request):
@@ -282,7 +282,8 @@ class SpectatorServer:
         store = await self.plugin.api.chat_store()
         line = await store.chat_append("spectator", visitor["name"], text, match_id=room.match.id, uid=visitor["uid"])
         await ws_hub.broadcast(room.match.id, {"type": "chat_message", **line})
-        return web.json_response(envelope({"message": line, "enabled": True}))
+        message = project_chat_line(line, spectator_uid=visitor["uid"])
+        return web.json_response(envelope({"message": message, "enabled": True}))
 
     async def websocket(self, request):
         room, visitor = await self.authorize(request)
@@ -307,7 +308,7 @@ class SpectatorServer:
                 await ws.send_json(payload)
 
         public = PublicSocket()
-        ws_hub.subscribe(room.match.id, public)
+        ws_hub.subscribe(room.match.id, public, spectator_uid=visitor["uid"])
         await room.attach(public, None)
         try:
             while not ws.closed:

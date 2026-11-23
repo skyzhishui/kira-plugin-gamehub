@@ -1,12 +1,14 @@
 # Host adapter contract (KiraAI)
 
-This plugin keeps the nori layout for ported game logic and isolates every
-KiraAI-specific dependency in `host/`.
+The [shared engine](../README.md#shared-engine-maintenance) does not depend on
+KiraAI at runtime. KiraAI integration lives chiefly in `main.py`, `host/` and
+`adapter/`; orchestration modules such as `director.py` and `game_agent.py`
+also use host interfaces.
 
 ```
 kira-plugin-gamehub/
-├── main.py                 # BasePlugin + @register.* wiring only
-├── engine/                 # host-independent (verbatim + optional host-module shim)
+├── main.py                 # lifecycle, tools, hooks, adapter and route registration
+├── engine/                 # shared rules, snapshots and view projections
 ├── room.py                 # in-memory authoritative match state
 ├── modes.py                # pure mode/role/driver helpers
 ├── assistance.py           # difficulty + ranked moves
@@ -15,7 +17,7 @@ kira-plugin-gamehub/
 ├── agent_history.py        # per-(match, seat) transcript
 ├── targets.py              # sid parsing / session routing
 ├── talk.py                 # table talk notices
-├── notice_judge.py         # LOCAL key-event rules only (System1 removed)
+├── notice_judge.py         # local rules for key events
 ├── context.py              # board context text for prompts
 ├── tools.py                # 4 chat tools (plain functions)
 ├── tools_turn.py           # turn-scoped tools play_<match>/state_<match>
@@ -23,14 +25,16 @@ kira-plugin-gamehub/
 ├── game_agent.py           # plugin-owned LLM move loop (KiraAI client adapter)
 ├── host/
 │   ├── bridge.py           # outbound sink + match WS hub
-│   ├── session.py          # dedicated game session + adapter provisioning
+│   ├── session.py          # adapter metadata and dedicated session row
 │   ├── store.py            # private SQLite persistence (aiosqlite)
+│   ├── group_chat.py       # native group events and match-scoped routing
 │   ├── notices.py          # notice publishing (match-scoped for the game session)
 │   ├── prompt.py           # @on.llm_request board-context injection
 │   ├── avatar.py           # game_agent avatar (bundled default + upload)
 │   ├── llm.py              # LLMRequest/tool_set adapter for game_agent
 │   ├── runtime.py          # wires room/talk/director/agent/store
-│   └── web.py              # REST + WS routes (P3)
+│   ├── spectator.py        # separate invite-only listener
+│   └── web.py              # authenticated WebUI REST + WS handlers
 └── adapter/                # plugin-owned lightweight IM adapter "gamehub"
     ├── manifest.json
     └── adapter.py
@@ -39,30 +43,36 @@ kira-plugin-gamehub/
 Import conventions:
 - Plugin-root modules import engine as `from .engine ...` (production package).
 - `host/*` imports plugin-root modules as `from ..room ...`.
-- Engine's `_host_module("modes"|"assistance")` resolves plugin-root siblings in
-  production and falls back to `None` for standalone engine tests.
-- Logging: `from core.plugin import logger` everywhere; root modules keep a
-  plain `logging.getLogger` fallback only for host-less standalone test runs.
+- Engine's `_host_module` resolves the shared `modes` and `assistance` siblings
+  as package or top-level modules. It returns `None` only if neither import
+  is available. Tests normally have the plugin root on `sys.path`.
+- Host-aware modules use `core.plugin.logger`; some, including the engine,
+  fall back to standard-library logging for standalone use.
 
 ## Session & adapter
 
-A dedicated session keeps game notices out of the user's real WebChat session.
+By default, WebUI-origin matches use a dedicated session to keep game notices
+out of the user's regular WebChat session. An external notice target can be
+configured; chat-origin matches route notices back to their starting session.
 
 - Adapter platform/name: `gamehub`; manifest `{"name": "gamehub", ...}`.
 - Session sid: `gamehub:gm:room` (one shared group, not one session per match).
 - `main.py::GamehubPlugin._provision_adapter()`:
-  1. drops a stale adapter class of the same platform (reload safety);
+  1. best-effort stops instances of a stale adapter class and unregisters the
+     old type (reload safety);
   2. `await ctx.register_adapter("./adapter")` (registers the platform type);
   3. `await ctx.adapter_mgr.register_adapter(adapter_info())`;
   4. `await ensure_game_session(ctx)` →
      `ctx.db.save_chat_session("gamehub:gm:room", kind="im", title="游戏中心", data={"gamehub": True})`.
-- Adapter registration resolves the calling module through the call stack, so it
-  must stay in `main.py` (never in `host/`).
-- `terminate()` unregisters the adapter and stops it.
+- `ctx.register_adapter` and `ctx.unregister_adapter` resolve plugin ownership
+  from the calling module; the lifecycle calls are made from `main.py`.
+- `terminate()` stops the spectator listener and game runtime, then calls
+  `ctx.unregister_adapter("gamehub")`; the host stops adapter instances before
+  unregistering the type.
 - The adapter's `IMCapability.send_direct_message(user_id, chain)` /
   `send_group_message` forwards to `host.bridge.emit_outbound(sid, chain)`;
-  `receive_message` is unused (the plugin injects inbound notices via
-  `send_notice`).
+  it advertises text only and does not receive from an external platform.
+  `host/group_chat.py` publishes native inbound events for the match window.
 - The outbound sink (`GamehubRuntime._on_outbound`) is kept as the adapter
   bridge but **never writes a chat-window line**. The adapter cannot tell which
   match a reply belongs to. Window attribution happens in the
@@ -94,8 +104,9 @@ trigger itself:
 - `POST /notice-test` accepts an optional `match_id` to diagnose that room's
   effective target. Without an id it uses the active page match, if any. A
   diagnostic with no room does not write to a match window.
-- Spectator context lines (`publish_agent_say`, `gamehub_role = "spectator"`)
-  never trigger a reply and never pick a target.
+- Guest chat and buffered `game_agent` speech (`publish_agent_say`) carry
+  `gamehub_role = "spectator"` in host context. Neither triggers a reply or
+  selects a target.
 - Routing (`host/group_chat.route_group_message`): the trigger flushes through
   `ctx.flush_session_messages(GAME_SID, filter_fn=...)` with one owner per
   batch:
@@ -114,18 +125,12 @@ trigger itself:
   - on any other session (external notice targets, chat-origin seats), the
     scope is `None` and the pre-existing session-wide lookups are kept
     unchanged (`director.active_grant_for(sid)`, `tools_for(sid)`, session run
-    marks). Those notices carry no `match_id`, and the external turn play path
-    depends on it.
+    marks). External notices do not carry a `match_id`.
   - **Known limitation (external sessions, not isolated):** when several
     grants share one external notice target, the session-wide paths still pick
     the first live grant (`tools_for` offers one grant's surface, and
     `active_grant_for` returns the first match). Only that grant can be
-    nudged, and session run marks are shared. This pre-dates the GAME_SID
-    change and is intentionally not altered here; fixing it needs an explicit
-    per-notice match design for external targets.
-  - Only the game session carries a match id on its notices. External notices
-    are published through the stock `ctx.publish_notice` and do not convey a
-    `match_id`.
+    nudged, and session run marks are shared.
 - Delivery (`main.py::record_window_reply`, `@on.message_sent`): the hook runs
   after each delivered text reply with `(batch_event, action, result)`.
   `host/group_chat.trigger_match_id(batch)` returns the match only when every
@@ -134,11 +139,10 @@ trigger itself:
 - Explicit attribution: the turn-tag terminal move calls
   `runtime.record_agent_line(sid, say, match_id=grant.match_id)` directly,
   because the reply tail is skipped after `event.stop()`.
-- `runtime.record_agent_line(sid, text, *, match_id)` writes one
-  `role="agent"` row plus one `agent_message` WS frame to that match only. It
-  refuses an empty match id and any session other than `GAME_SID`. No
-  sole-room fallback, no broadcast to every active room, and no global
-  sid→match map exists.
+- `runtime.record_agent_line(sid, text, *, match_id)` attempts to save one
+  `role="agent"` row and broadcasts one `agent_message` WS frame to that match
+  even if the save fails. It refuses an empty match id and any session other
+  than `GAME_SID`; there is no sole-room fallback or global sid→match map.
 
 ## Notices
 
@@ -152,8 +156,9 @@ game session with a `match_id`, the event is built by
 reply it triggers is attributed to that match (see "Reply attribution").
 Every other case calls
 `ctx.publish_notice(session, MessageChain([Text(text)]), is_mentioned=True)`
-unchanged. A notice triggers the Game Hub group router → per-match flush → full
-IM pipeline. Callers that know the match (`director`, `talk`) pass `match_id`.
+unchanged. On the shared game session, the group router flushes the matching
+buffer scope into the IM pipeline. Callers that know the match (`director`,
+`talk`) pass `match_id`.
 
 ### Notice body contract (short public event + context pointer)
 
@@ -180,8 +185,7 @@ speech guidance — all of that rides the ephemeral block (persist=False).
 - Retry notices (`build_nudge_notice`, `note_tag_rejected`): status only +
   pointer. Errors, the move, tag syntax and examples are recorded on the
   grant (`TurnGrant.last_rejection`) and rendered by the block's requirement
-  section; the "系统会替你随手一手"-style threat wording is gone (bounded
-  retries + context feedback replaced it).
+  section. Retries are bounded.
 - Start/end stage notices (`build_stage_notice`): short event (title,
   seats, result) + pointer, **never an action authorization** at endgame.
   The event is recorded per `(session, match_id, version)` slot through
@@ -199,9 +203,7 @@ speech guidance — all of that rides the ephemeral block (persist=False).
   template the notice is one short public event line + context pointer;
   board/plan/tone guidance rides the block. A user-customised
   `table_talk_prompt_template` (identity-compared with the shipped default)
-  still renders exactly as configured — its richness is a user-owned
-  choice; that is the deliberate compatibility boundary. Tier gates,
-  cooldowns and dedup are unchanged.
+  still renders as configured. Tier gates, cooldowns and dedup apply.
 
 ### Tag submission contract and explicit format rejections
 
@@ -220,65 +222,84 @@ paths without touching core:
   bounded **format rejection** through `director.note_tag_rejected` (same
   budget as the text nudges) and records the specifics on
   `grant.last_rejection` for the context block;
-- `director.note_response` no longer suppresses the F1 corrective based on
-  the reply substring — a substring proves nothing. The authoritative
-  stand-down signals are parse-level: `note_tool_progress` reported by the
+- The first corrective retry relies on parse-level progress, not a substring
+  in the reply. The stand-down signals are `note_tool_progress` reported by the
   submission path (with the arming instant captured at `note_response`
   time, so the race is deterministic) and the grant resolving on success.
 
 ## Invitation-only spectator listener
 
-Only the spectator surface runs on a separate aiohttp listener. The lobby and
-player controls remain on the authenticated host WebUI. The listener exposes no
-host administration, control-token, move, delegation, identity or new-game API.
+KiraAI Game Hub serves the spectator surface on a separate aiohttp listener.
+The lobby and player controls use the host WebUI. The listener exposes no host
+administration, control-token, move, delegation, host identity or new-game API.
+These settings and defaults are for KiraAI Game Hub:
 
 - `spectator_enabled`: defaults to true.
 - `spectator_host`: defaults to `0.0.0.0`; use `127.0.0.1` behind a local proxy.
 - `spectator_port`: `0` derives the host's `data/webui.json` port + 10000
   (normally 15267). Invalid/occupied ports disable the spectator service with an
   error log, without taking the game runtime down.
-- `spectator_public_url`: optional public origin. Used for invite links, and
-  as the **Origin whitelist** when a TLS-terminating reverse proxy rewrites
-  the Host header (see below). Empty uses the browser hostname and spectator
-  port over HTTP (trusted LAN).
+- `spectator_public_url`: optional public base URL for invite links. Its
+  scheme and authority also configure an allowed Origin for a reverse proxy
+  (see below). Empty uses the browser hostname and spectator port over HTTP
+  (trusted LAN). Reload the plugin after changing listener settings.
 - Origin check (CSRF boundary): requests carrying an `Origin` header must
   match this listener's `Host` **authority** (host:port) — `X-Forwarded-*`
   headers are never trusted. Behind a TLS-terminating proxy the browser sends
-  an `https://` Origin while the listener is plain HTTP, so scheme equality is
-  impossible; authority equality is the boundary, and a proxy that rewrites
-  Host must additionally configure `spectator_public_url` to whitelist the
-   public origin. When the Origin authority matches the configured public
-   authority, its configured scheme is authoritative even if Host also matches:
-   an `http://` Origin cannot bypass an explicitly pinned `https://` origin.
-   Malformed/foreign origins get 403.
+  an `https://` Origin while the listener is plain HTTP, so the direct `Host`
+  check compares authority, not scheme. If the proxy rewrites `Host`, set
+  `spectator_public_url` to allow the public Origin. For that configured
+  authority, the scheme must also match, even if `Host` matches. Malformed or
+  foreign origins receive 403.
 
-The player uses **Copy spectator link** to obtain a per-match random invitation.
-The invitation is carried in the fragment and removed from the address bar on
-entry. A guest chooses a temporary nickname and exchanges the invitation for a
-cookie-bound bearer credential. UID = match id + HMAC of a random visitor cookie;
-no host login cookie, browser fingerprint, JWT or player seat token is used.
-Do not log query strings at a WS reverse proxy: the WS handshake uses a short-lived
-spectator credential in `access`, not the invitation or host token.
+The player uses **复制观战链接** (Copy spectator link) to obtain a per-match
+random invitation. The invitation is carried in the fragment and removed from
+the address bar on entry. `POST /spectator/join` exchanges `{match_id, token, name}` for
+`{credential, name}` in the response's `data` and sets an HttpOnly visitor
+cookie. Subsequent requests require both that cookie and the match-specific
+credential: the browser uses `Authorization: Bearer <credential>` for REST
+and `?access=<credential>` for WebSockets. The browser stores the credential
+in match-specific session storage. No host login cookie, JWT or player seat
+token is used for spectator authentication. Avoid logging query strings at
+a WebSocket reverse proxy because they carry the spectator credential.
+
+Under `/api/plugin/kira-plugin-gamehub` on the spectator listener,
+`GET /matches/{match_id}` returns a seatless view, `GET /ui-config` returns
+limited display settings, and `GET /chat` and `POST /chat` read or send chat.
+The config and chat routes take `match_id` in the query; chat sends take
+`{"text": "..."}` and require `page_chat_enabled`. WebSockets at
+`/ws/plugin/kira-plugin-gamehub/matches/{match_id}/ws` stream match and chat
+updates; moves and chat sends are not accepted over this socket.
+
+The match-scoped visitor UID is derived from the visitor cookie using a
+server-side HMAC. It stays server-side (including in stored chat rows) and is
+not sent in join data, guest chat rows or browser chat frames. The server
+projects chat rows per viewer:
+
+| Surface | Chat history and `chat_message` WebSocket frames |
+| --- | --- |
+| Spectator listener (also the chat POST response) | No `uid`; `mine: true` only for a guest row authored by the authenticated visitor, otherwise `false`. |
+| Authenticated host WebUI | Guest rows omit `uid` and have `mine: false`; non-guest rows keep their existing shape. |
+
+The separate `agent_message` frame for host replies is unchanged. Display names
+are not used to determine ownership.
 
 Invitations and guest credentials are memory-only: they expire on match end or
 plugin restart. Existing WS connections close on match end (at most one second
 for an idle connection). Refreshing after a restart requires a newly copied
 invitation. An individual guest credential also expires after 24 hours.
 
-`host/group_chat.py` publishes native sender/group events. The priority-99 group
-hook stops further inbound chat scoring: guests only enter a bounded buffer;
-players and trusted server notices flush it. Every authenticated player message
-is an unconditional strong signal, even without a mention or wake word: no
-reply probability, activity score or chat-gate threshold applies. Wake words and mentions from guests
-therefore cannot arm NoriEngineChat reply tasks. Host tools/capabilities remain
-under normal host session permissions. The new group has its own session key:
-review/copy the old `gamehub:dm:admin` tool permission settings as appropriate;
-the old private-session history is retained, not deleted or silently migrated.
+The priority-99 game group hook buffers guest messages without triggering a
+host reply, even if the message contains a wake word or mention. Player lines
+and trusted server notices flush only the buffer entries with their own match
+scope, without applying a wake-word or reply-probability gate. Host tools and
+capabilities still follow the host session's permissions.
 
-The AI context is intentionally shared across matches. Spectator REST history is
-filtered by match id and never exposes previous matches' chat. AI replies are
-written only to the window of the match they answer (see "Reply attribution"). Guests are trusted invitees, and
-invitation links can be forwarded; this is not an account or anti-Sybil system.
+Spectators read only their match's chat window, not the host's conversation
+history. Matches share the underlying `gamehub:gm:room` host session, but the
+trigger batch, current game context and window replies are scoped as described
+under [reply attribution](#reply-attribution-and-the-match-chat-window).
+Invitation links can be forwarded; they are not an account system.
 
 ## Persistence
 
@@ -287,13 +308,30 @@ invitation links can be forwarded; this is not an account or anti-Sybil system.
 class MatchStore:
     def __init__(self, data_dir: Path)      # <plugin_data>/gamehub.sqlite3
     async def init(self) -> None            # create_all + column migrations
-    async def upsert(self, match) -> None   # snapshot row, last-write-wins
-    async def load_active(self, limit: int) -> list[Match]
+    async def upsert(self, match, status=None) -> None  # snapshot row, last-write-wins
+    async def load_active(self, limit: int = 200) -> list[Match]
     async def archive_stale(self, days: int) -> int
     async def close(self) -> None
 ```
-Use `sqlalchemy.ext.asyncio.create_async_engine("sqlite+aiosqlite:///...")` with a
-plugin-private `DeclarativeBase` (same `gamehub_matches` columns as nori).
+KiraAI uses a plugin-private SQLAlchemy `DeclarativeBase` and SQLite database.
+`gamehub_matches` stores one snapshot row per match, not an event stream.
+`gamehub_chat_lines` is a separate, bounded read model for the match-page chat
+window, not the host's message archive or the engine's `Match.chat`.
+
+The shared `Match.to_dict()` / `Match.from_dict()` format is an internal
+snapshot, not a public view. It includes state, seat tokens, and seat plans.
+The runtime-only `Match.plan` is not serialized. KiraAI maps the snapshot to
+its own SQL columns; it does not store or use `Match.group_session_id`, which
+is an optional host extension in the shared format. `gamehub:gm:room` is
+selected by the KiraAI integration, not by that field.
+
+The shared reader validates snapshot structure and the rule state for known
+games. It recognizes legacy resignation log entries and normalizes old
+Doudizhu mode options on load. KiraAI skips unreadable match rows and checks
+engine-derived status when restoring active matches, so a legacy `active`
+row with terminal engine status does not resume. Public views are projected
+separately; seat plans are visible only to the owning seat, and spectators
+do not see private hands or seat tokens.
 
 ## Turn-scoped tools
 
@@ -311,8 +349,9 @@ KiraAI has no `ctx.session_tools`; grants are request-scoped:
   calls `req.tool_set.add(*tools)` and registers
   `PlayTurnTag` on the per-request `tag_set`; the host re-derives
   `request.tools` from `request.tool_set` afterwards, so the tools reach the model.
-- Revocation = not adding them on the next request. The watchdog (90 s) still
-  lives in `director.py` and fills with the rule bot when no legal move arrives.
+- Revocation means not adding them on the next request. The watchdog in
+  `director.py` falls back to the rule bot if no legal move arrives; the
+  default `turn_play_timeout_s` is 90 seconds.
 - `BaseTool.execute(self, event, **args)` receives the `KiraMessageBatchEvent`
   first; return a string. To end the turn after a successful move, call
   `event.stop()` (FinalizeStage still saves memory).
@@ -338,7 +377,7 @@ so the move lands as a separate version bump + WS broadcast.
 
 ## Prompt injection
 
-`host/prompt.py` builds the per-session board block (nori `context.py` logic) and
+`host/prompt.py` builds the per-request board block using `context.py` and
 appends a `Prompt(name="gamehub_context", source="user", persist=False, content=...)`
 to `req.user_prompt`, so the system-prompt cache prefix stays stable.
 
@@ -363,13 +402,18 @@ appended after it.
 
 ## Game agent
 
-`host/llm.py` adapts the host LLM client to the nori `run_replyer_stream` shape:
-- build `LLMRequest(messages=..., tool_set=ToolSet([PlayTool(...)]))`
-- `client = ctx.get_llm_client(model_uuid)` with ordered failover over config
-  `ai_models` (values are `provider:model_id`)
-- use `client.chat(request)` for a complete response (`LLMResponse.tool_calls`);
-  streaming is optional and only needed for perceived latency.
-- `game_agent.py` keeps nori's rounds/timeout/concurrency/fallback semantics.
+`host/llm.py` adapts the KiraAI provider to the `run_replyer_stream` event
+contract consumed by `game_agent.py`:
+
+- Builds an `LLMRequest` with schema-only tools; the game agent interprets
+  the returned `play` tool call rather than executing a host chat tool.
+- Resolves configured `provider:model_id` entries through `ctx.get_llm_client`
+  for ordered failover. An empty list uses `ctx.get_default_llm_client()`.
+- The game agent requests streaming through `client.chat_stream`. If that
+  fails before any event is emitted, the adapter retries that model through
+  `client.chat`. It does not replay a partially emitted provider response.
+- `game_agent.py` owns decision rounds, timeout, concurrency and rule-bot
+  fallback.
 
 ## Identity split (KiraAI)
 
@@ -389,9 +433,8 @@ Consequences: turn notices and talk prompts self-reference the host agent;
 ## i18n
 
 - Menus, manifest and the whole config schema are bilingual (zh + en).
-- The page body is Chinese (recorded exception).
-- REST/WS failures carry a stable `code`; the WebUI maps it to zh/en through
-  `web/shared/i18n.js` (`localStorage["language"]` selects the language).
+- The lobby and match pages are primarily Chinese. Known REST/WS error codes
+  and spectator join prompts are localized using `localStorage["language"]`.
 
 ## WebUI contract
 
@@ -399,8 +442,9 @@ Consequences: turn notices and talk prompts self-reference the host agent;
   `PluginPage.from_folder("./web")`. The host serves it at
   `/page/plugin/kira-plugin-gamehub/hub/` (StaticFiles, `html=True`).
 - REST: `main.py` registers thin `@register.api` wrappers that delegate to
-  `host/web.py::GamehubApi`; the envelope is `{"ok": bool, "data": ..., "error": str}`
-  and failures carry an HTTP-like status (`ApiError.status`).
+  `host/web.py::GamehubApi` for most routes. JSON API responses use
+  `{"ok": bool, "data": ..., "error": str}`; `ApiError` supplies the HTTP status
+  and error `code`. The avatar GETs return image files or HTTP 404.
   Routes: `/ping`, `/page-session`, `/identity` (GET/POST), `/ui-config`,
   `/notice-test`, `/games`, `/matches` (POST), `/matches/{id}` (GET),
   `/matches/{id}/control`, `/matches/{id}/actions` (POST),
@@ -412,25 +456,31 @@ Consequences: turn notices and talk prompts self-reference the host agent;
   The host calls the handler with the socket only, so the match id is read from
   `ws.path_params` and the seat token from `?t=`; the host JWT is read by the
   host's own `require_ws_auth` dependency (`?token=` or `Authorization`).
-- Auth: the front end reads the host JWT from `localStorage["jwt_token"]` and
-  sends `Authorization: Bearer <jwt>`; `<img>`/`<audio>`/WS fall back to the
-  `kira_token` cookie or the `?token=` query.
+- Auth: the front end reads the host JWT from `localStorage["jwt_token"]`.
+  It sends `Authorization: Bearer <jwt>` for REST and `?token=` for WebSocket
+  connections. Host HTTP auth also accepts the `kira_token` cookie for
+  requests without a bearer header, including avatar images. The host WS
+  dependency does not use that cookie.
 
 ## Game agent avatar
 
-`host/avatar.py` owns the only character image of the plugin:
+`host/avatar.py` resolves the plugin-owned game agent avatar and the host
+persona image separately:
 
-- default: the bundled `web/assets/agent-avatar.png` (nori's avatar);
+- Game agent default: the bundled `web/assets/agent-avatar.png`;
 - override: an upload stored at `<plugin_data>/agent_avatar.<ext>`, served by
   `GET /api/plugin/kira-plugin-gamehub/agent-avatar`;
 - `POST /agent-avatar` takes `{"data": "data:image/png;base64,..."}` to upload
   or `{"reset": true}` to fall back to the bundled default.
+- `GET /host-avatar` serves the active KiraAI persona's selfie reference if
+  available; otherwise the player page uses a name initial for that seat.
 
 ## Naming
 
-- Match ids: nori `match_id` format is preserved (`g-...`, etc.).
+- Match ids: new KiraAI matches use 16-character hexadecimal ids generated by
+  `RoomManager`.
 - Tool names: `play_<match_id>`, `state_<match_id>`, plus global
   `game_list` / `game_new` / `game_state` / `game_resign`.
-- Table-talk tiers: `judge` = local key-event rules only (no System1),
+- Table-talk tiers: `judge` = local key-event rules only,
   `moves` = every move with cooldown, `key` = every N moves + start/end,
   `off` = silent.
