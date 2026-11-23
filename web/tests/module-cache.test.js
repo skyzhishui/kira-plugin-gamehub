@@ -2,14 +2,15 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-test("both entry pages load the same fresh API and spectator module URLs", () => {
+test("both entry pages load the same fresh chat, API and spectator module URLs", () => {
   const edges = {
     "index.html": ["./hub.js"],
     "match.html": ["./match.js"],
-    "hub.js": ["./shared/api.js"],
-    "match.js": ["./chat-panel.js", "./shared/api.js", "./shared/spectator.js"],
+    "hub.js": ["./shared/api.js", "./shared/chat.js"],
+    "match.js": ["./chat-panel.js", "./shared/api.js", "./shared/chat.js", "./shared/spectator.js"],
     "chat-panel.js": ["./shared/api.js", "./shared/spectator.js"],
     "shared/api.js": ["./spectator.js"],
+    "shared/chat.js": ["./api.js"],
   };
   let revision;
 
@@ -25,7 +26,7 @@ test("both entry pages load the same fresh API and spectator module URLs", () =>
       const matches = specifiers.filter((specifier) => specifier.split("?")[0] === child);
       assert.equal(matches.length, 1, edge);
       const version = matches[0].match(/\?v=k(\d+)$/)?.[1];
-      assert.ok(Number(version) > 3, `${edge} must bypass cached unversioned/k2/k3 modules`);
+      assert.ok(Number(version) >= 5, `${edge} must bypass cached unversioned and pre-k5 modules`);
       revision ??= version;
       assert.equal(matches[0], `${child}?v=k${revision}`, edge);
     }

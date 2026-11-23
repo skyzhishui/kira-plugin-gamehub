@@ -346,7 +346,9 @@ class GamehubRuntime:
         """
         logger.debug("gamehub: outbound reply on %s is attributed by its hook", sid)
 
-    async def record_agent_line(self, sid: str, text: str, *, match_id: str = "") -> None:
+    async def record_agent_line(
+        self, sid: str, text: str, *, match_id: str = "", speech_source: str = "coach_reply",
+    ) -> None:
         """Write one agent line to a match's window read model + WS.
 
         ``match_id`` is required: a line with no origin match is never written,
@@ -355,8 +357,9 @@ class GamehubRuntime:
 
         The frame carries the stored line's id/ts when available: the page keys
         WS rows and reconnect backfills by the same id, so a refresh after a
-        reconnect can never duplicate a reply. Persistence failure is cosmetic;
-        the WS broadcast still goes out.
+        reconnect can never duplicate a reply. The speech source distinguishes
+        a conversational reply from a mirror of match chat. Persistence failure
+        is cosmetic; the WS broadcast still goes out with the speech source.
         """
         text = str(text or "").strip()
         target = str(match_id or "").strip()
@@ -370,7 +373,7 @@ class GamehubRuntime:
             try:
                 scoped = await self.store.chat_append(
                     "agent", self.plugin.host_agent_name or "AI", text,
-                    match_id=target,
+                    match_id=target, speech_source=speech_source,
                 )
             except Exception:
                 logger.debug("gamehub: chat record failed", exc_info=True)
@@ -378,6 +381,7 @@ class GamehubRuntime:
             "type": "agent_message",
             "sid": sid,
             "text": text,
+            "speech_source": speech_source,
             **({"id": scoped["id"], "ts": scoped["ts"]} if scoped else {}),
         })
 

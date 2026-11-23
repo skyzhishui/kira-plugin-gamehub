@@ -13,7 +13,7 @@
  *   and unit-tested.
  */
 
-import { api } from "./api.js";
+import { api } from "./api.js?v=k5";
 import { isCoachMatch } from "./mode.js";
 
 /* ---------------- 身份（插件 REST） ---------------- */
@@ -126,13 +126,75 @@ export function pickNewMatchSays(chatArr, seen, { practice = false, seats = [], 
   return { nextSeen, entries };
 }
 
-/** 宿主主 agent（队友/教练）发言的气泡归属座位。
- *
- * 队友/教练局里主 AI 不占座：它的桌边发言只走会话面（对局聊天窗口的
- * agent_message 帧），不会进 match.chat。这里把该帧归到队友区头像的教练位
- * 气泡（``coachSeat``，默认 -1）。非队友局（主 AI 参战）返回 null：其落子
- * say 已由 match.chat 原子落库并在本人座位弹泡，会话面回复不重复弹。 */
-export function coachBubbleSeatOf(match, coachSeat = -1) {
-  if (!match || typeof match !== "object") return null;
-  return isCoachMatch(match) ? coachSeat : null;
+export const COACH_SEAT = -1;
+const COACH_BACKFILL_MAX_AGE_MS = 10_000;
+
+/** Feed seat queues from authoritative sources, never from matching text.
+ * The first snapshot only seeds the Match.chat watermark. Chat-window mirrors
+ * are never bubble inputs, even if the authoritative say has been truncated. */
+export function createSpeechBubbleFeed({
+  enqueue,
+  reset = () => {},
+  now = () => Date.now(),
+  pageStartedAt = now(),
+} = {}) {
+  let match = null;
+  let seen = new Set();
+  let anonymous = 0;
+  let disposed = false;
+
+  function applyMatch(nextMatch) {
+    if (disposed || !nextMatch?.id) return;
+    const first = match?.id !== nextMatch.id;
+    match = nextMatch;
+    const rows = Array.isArray(match.chat) ? match.chat : [];
+    if (first) {
+      seen = new Set(rows.map(matchSayKey).filter(Boolean));
+      reset();
+      return;
+    }
+    const delta = pickNewMatchSays(rows, seen, {
+      seats: match.seats,
+      allowSeat: (index, seat, entry) => entry.by === "host"
+        || (!!seat && seat.kind !== "human" && index !== match.me),
+    });
+    seen = delta.nextSeen;
+    for (const row of delta.entries) {
+      const text = String(row.text ?? "").trim();
+      const seat = row.by === "host" ? COACH_SEAT : Number(row.seat);
+      if (text && Number.isInteger(seat)) enqueue(seat, text, matchSayKey(row));
+    }
+  }
+
+  function enqueueCoachReply(row, { persisted = false, receivedAt = 0 } = {}) {
+    if (disposed || !isCoachMatch(match) || row?.speech_source !== "coach_reply") return;
+    const text = String(row.text ?? "").trim();
+    const id = String(row.id ?? "").trim();
+    if (!text) return;
+    if (persisted) {
+      // The store exposes UTC epoch milliseconds, the same unit as Date.now().
+      const ts = Number(row.ts);
+      if (row.role !== "agent" || !id || !Number.isFinite(ts)
+        || ts < Math.max(pageStartedAt, receivedAt - COACH_BACKFILL_MAX_AGE_MS) || ts > receivedAt) return;
+    }
+    enqueue(COACH_SEAT, text, id ? `coach:${id}` : `coach-anon:${++anonymous}`);
+  }
+
+  return {
+    applyMatch,
+    applyFrame(frame) {
+      if (frame?.type === "agent_message") enqueueCoachReply(frame);
+    },
+    applyBackfill(rows) {
+      if (disposed || !Array.isArray(rows)) return;
+      const receivedAt = now();
+      for (const row of rows) enqueueCoachReply(row, { persisted: true, receivedAt });
+    },
+    dispose() {
+      disposed = true;
+      match = null;
+      seen.clear();
+      reset();
+    },
+  };
 }

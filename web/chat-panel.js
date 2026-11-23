@@ -17,9 +17,9 @@
  *   入口，打开后是贴底抽屉，从不全屏。
  */
 
-import { api } from "./shared/api.js?v=k4";
+import { api } from "./shared/api.js?v=k5";
 import { errorText } from "./shared/i18n.js";
-import { spectatorMode } from "./shared/spectator.js?v=k4";
+import { spectatorMode } from "./shared/spectator.js?v=k5";
 
 /* ---------------- 常量 ---------------- */
 
@@ -85,6 +85,7 @@ export function normalizeMessage(raw) {
     ts,
     role,
     ...(typeof raw.mine === "boolean" ? { mine: raw.mine } : {}),
+    ...(typeof raw.speech_source === "string" ? { speech_source: raw.speech_source } : {}),
     sender: String(raw.sender == null ? "" : raw.sender).trim(),
     text,
   };
@@ -93,8 +94,8 @@ export function normalizeMessage(raw) {
 /**
  * 合并进现有列表：按 id 去重（重复 id 用新内容覆盖）、按 ts 升序、裁剪到
  * CHAT_KEEP_MAX。返回 { list, added }，added 只含真正新增的条目。
- * agent 行额外做「同文本 2s 内」去重：WS 帧用的合成 id 与库里 id 不同，
- * 回填时不能把同一条回复显示两次。
+ * Unclassified legacy agent rows retain the short text fallback for synthetic
+ * WS ids. Explicit speech sources are deduplicated only by identity.
  */
 export function mergeMessages(list, incoming) {
   const out = Array.isArray(list) ? list.slice() : [];
@@ -109,7 +110,7 @@ export function mergeMessages(list, incoming) {
       out[at] = { ...out[at], ...msg };
       continue;
     }
-    if (msg.role === "agent" && isDuplicateText(out, msg.text, msg.ts)) continue;
+    if (msg.role === "agent" && !msg.speech_source && isDuplicateText(out, msg.text, msg.ts)) continue;
     index.set(msg.id, out.length);
     out.push(msg);
     added.push(msg);
@@ -258,6 +259,8 @@ export function createChatPanel({
   let nearBottom = true;
   let hintError = "";
   let loaded = false;
+  let destroyed = false;
+  let anonymousSpeech = 0;
 
   const isEnabled = () => resolveEnabled(cfgEnabled, apiEnabled);
 
@@ -474,8 +477,10 @@ export function createChatPanel({
   /* ---- 网络 ---- */
 
   async function load() {
+    if (destroyed) return;
     try {
       const data = await api(`/chat?limit=${CHAT_PAGE_LIMIT}${matchId ? `&match_id=${encodeURIComponent(matchId)}` : ""}`);
+      if (destroyed) return;
       if (data && typeof data === "object") {
         apiEnabled = data.enabled === false ? false : data.enabled === true ? true : apiEnabled;
         renderInput();
@@ -483,18 +488,22 @@ export function createChatPanel({
       }
       hintError = "";
     } catch (err) {
+      if (destroyed) return;
       if (err && err.code === "chat_disabled") {
         apiEnabled = false;
       } else {
         hintError = errorText(err, CHAT_TEXT.loadFailed);
       }
     } finally {
-      loaded = true;
-      renderInput();
+      if (!destroyed) {
+        loaded = true;
+        renderInput();
+      }
     }
   }
 
   async function submit() {
+    if (destroyed) return;
     const text = clampChatText(input.value).trim();
     if (!canSend({ enabled: isEnabled(), text, sending })) {
       if (!text && isEnabled() && !sending) {
@@ -511,12 +520,14 @@ export function createChatPanel({
     renderInput();
     try {
       const data = await api(`/chat${matchId ? `?match_id=${encodeURIComponent(matchId)}` : ""}`, { method: "POST", body: { text, ...(matchId ? { match_id: matchId } : {}) } });
+      if (destroyed) return;
       const msg = data && data.message ? data.message : null;
       // 只清掉已提交的文本（提交期间用户可能又打了字）
       if (clampChatText(input.value).trim() === text) input.value = "";
       if (msg) ingest([msg]); // 服务端回包即为唯一真相，按 id 去重后追加
       scrollToLatest();
     } catch (err) {
+      if (destroyed) return;
       const textOut = errorText(err, CHAT_TEXT.sendFailed);
       if (err && err.code === "chat_disabled") apiEnabled = false;
       hintError = textOut;
@@ -524,7 +535,7 @@ export function createChatPanel({
       if (typeof onError === "function" && collapsed) onError(err, textOut);
     } finally {
       sending = false;
-      renderInput();
+      if (!destroyed) renderInput();
     }
   }
 
@@ -610,22 +621,23 @@ export function createChatPanel({
     }
   }
 
-  /** WS agent_message 帧 → agent 行。帧带库内 id/ts 时（权威身份）直接按 id
-   * 归并——重连补拉同一条回复不会重复；无 id 的旧帧保持合成键 + 同文本 2s 去重。 */
+  /** Use persisted ids where possible. Only unclassified legacy frames use the
+   * existing text fallback: separate explicit replies can say the same thing. */
   function onAgentMessage(frame) {
-    if (!frame || typeof frame !== "object") return false;
+    if (destroyed || !frame || typeof frame !== "object") return false;
     if (frame.type === "chat_message") return ingest([frame]) > 0;
     const text = String(frame.text == null ? "" : frame.text).trim();
     if (!text) return false;
     const sender = String(getAgentName() || CHAT_TEXT.agent);
     const frameId = frame.id == null ? "" : String(frame.id);
-    if (frameId) {
+    if (frameId || frame.speech_source) {
       return ingest([{
-        id: frameId,
+        id: frameId || `ws:speech:${++anonymousSpeech}`,
         ts: toMs(frame.ts) || now(),
         role: "agent",
         sender,
         text,
+        speech_source: frame.speech_source,
       }]) > 0;
     }
     const ts = now();
@@ -640,18 +652,25 @@ export function createChatPanel({
    * deliver several rows at once, and repainting the table directly would skip the
    * unread counter and the "jump to latest" button updates. */
   async function refresh() {
+    if (destroyed) return;
     try {
       const data = await api(`/chat?limit=${CHAT_PAGE_LIMIT}${matchId ? `&match_id=${encodeURIComponent(matchId)}` : ""}`);
-      if (!data || typeof data !== "object") return;
+      if (destroyed || !data || typeof data !== "object") return;
       apiEnabled = data.enabled === false ? false : data.enabled === true ? true : apiEnabled;
       renderInput();
-      ingest(Array.isArray(data.messages) ? data.messages : [], { backfill: true });
+      const rows = Array.isArray(data.messages) ? data.messages : [];
+      ingest(rows, { backfill: true });
+      // Return the persisted rows independently of what the panel added. A load
+      // or WS frame may already have ingested the row before this refresh.
+      return rows.filter((row) => row?.id != null && String(row.id).trim())
+        .map(normalizeMessage).filter(Boolean).sort((a, b) => a.ts - b.ts);
     } catch {
       /* 补拉失败不打扰用户：漏掉的帧在下一次建连/刷新时回填 */
     }
   }
 
   function destroy() {
+    destroyed = true;
     if (root.parentElement) root.remove();
     if (chip && chip.parentElement) chip.remove();
     list = [];

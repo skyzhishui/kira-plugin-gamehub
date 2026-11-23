@@ -149,6 +149,9 @@ class GamehubChatLine(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     match_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     uid: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    speech_source: Mapped[str] = mapped_column(
+        Text, nullable=False, default="", server_default="",
+    )
     role: Mapped[str] = mapped_column(
         String(16), nullable=False, comment="player | agent | spectator"
     )
@@ -165,6 +168,19 @@ class GamehubChatLine(Base):
     )
 
 
+def _chat_line_dict(line: GamehubChatLine) -> dict[str, Any]:
+    return {
+        "id": str(line.id),
+        "ts": datetime_to_epoch(line.created_at),
+        "role": line.role,
+        "match_id": line.match_id,
+        "uid": line.uid,
+        "sender": line.sender,
+        "text": line.text,
+        **({"speech_source": line.speech_source} if line.speech_source else {}),
+    }
+
+
 def _ensure_columns(sync_conn: Any) -> None:
     """Add columns missing from an old table (idempotent)."""
     from sqlalchemy import inspect, text
@@ -177,7 +193,7 @@ def _ensure_columns(sync_conn: Any) -> None:
         if column.name not in existing:
             sync_conn.execute(text(column.ddl))
     chat_columns = {c["name"] for c in inspector.get_columns(GamehubChatLine.__tablename__)}
-    for name in ("match_id", "uid"):
+    for name in ("match_id", "uid", "speech_source"):
         if name not in chat_columns:
             sync_conn.execute(text(f"ALTER TABLE gamehub_chat_lines ADD COLUMN {name} TEXT NOT NULL DEFAULT ''"))
 
@@ -494,11 +510,11 @@ class MatchStore:
 
     async def chat_append(
         self, role: str, sender: str, text: str, *, ts_ms: int | None = None,
-        match_id: str = "", uid: str = "",
+        match_id: str = "", uid: str = "", speech_source: str = "",
     ) -> dict[str, Any]:
         """Append one chat line; returns the public line dict."""
         line = GamehubChatLine(
-            match_id=match_id, uid=uid,
+            match_id=match_id, uid=uid, speech_source=speech_source,
             role=str(role or "player")[:16],
             sender=str(sender or "")[:64],
             text=str(text or ""),
@@ -512,7 +528,6 @@ class MatchStore:
             session.add(line)
             await session.commit()
             row_id = int(line.id)
-            created = line.created_at
         # Hygiene: the chat window is a read model, not an archive — keep the
         # most recent lines only (cheap PK-range delete, runs per append).
         try:
@@ -526,15 +541,7 @@ class MatchStore:
                 _ = result.rowcount
         except Exception:  # noqa: BLE001 - pruning must never break a send
             logger.debug("gamehub: chat prune failed", exc_info=True)
-        return {
-            "id": str(row_id),
-            "ts": datetime_to_epoch(created),
-            "role": line.role,
-            "match_id": line.match_id,
-            "uid": line.uid,
-            "sender": line.sender,
-            "text": line.text,
-        }
+        return _chat_line_dict(line)
 
     async def chat_recent(self, limit: int = 100, *, match_id: str | None = None) -> list[dict[str, Any]]:
         """Most recent chat lines, oldest first (page render order)."""
@@ -549,15 +556,4 @@ class MatchStore:
         async with self.session() as session:
             rows = list((await session.execute(stmt)).scalars().all())
         rows.reverse()
-        return [
-            {
-                "id": str(row.id),
-                "ts": datetime_to_epoch(row.created_at),
-                "role": row.role,
-                "uid": row.uid,
-                "match_id": row.match_id,
-                "sender": row.sender,
-                "text": row.text,
-            }
-            for row in rows
-        ]
+        return [_chat_line_dict(row) for row in rows]

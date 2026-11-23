@@ -17,19 +17,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { pickNewMatchSays, matchSayKey, coachBubbleSeatOf } from "../shared/chat.js";
+import { pickNewMatchSays, matchSayKey, COACH_SEAT, createSpeechBubbleFeed } from "../shared/chat.js";
 import { createBubbleQueue } from "../shared/bubble-queue.js";
 
-/* ---------------- queue watermark (seed / dedupe / order) ----------------
- * The match page has no "refetch host chat history" path: bubbles are driven only by
- * match.chat snapshot deltas (watermark signature = matchSayKey). These tests lock the
- * queue's own seed/dedupe semantics instead of modelling the removed host-history API.
- */
+/* ---------------- Queue watermark (seed / dedupe / order) ---------------- */
 
 /** 不触发任何计时的气泡队列：只观察是否入队/是否被去重。 */
 function memoryQueue() {
   const shown = [];
   const q = createBubbleQueue({
+    now: () => 0,
     setTimer: () => 1,
     clearTimer: () => {},
     onShow: (item) => shown.push(item.key),
@@ -72,22 +69,6 @@ const PRACTICE = {
   ],
   me: 0,
 };
-
-test("agent_message 气泡归属：队友/教练局挂教练位，主 AI 参战局不弹", () => {
-  assert.equal(coachBubbleSeatOf(PRACTICE), -1, "陪练局主 AI 不占座 → 队友区教练位气泡");
-  const nori = {
-    id: "mn",
-    mode_options: { mode: "nori", role: "opponent" },
-    seats: [
-      { kind: "human", name: "阿空" },
-      { kind: "ai", name: "诺里" },
-    ],
-    me: 0,
-  };
-  assert.equal(coachBubbleSeatOf(nori), null, "主 AI 参战局走本人座位 say，不重复弹");
-  assert.equal(coachBubbleSeatOf(null), null);
-  assert.equal(coachBubbleSeatOf({}), null);
-});
 
 test("match.chat 首帧旧 speech：只播种水位，pickNewMatchSays 不返回", () => {
   const oldChat = [{ seat: 1, text: "历史旧发言", t: 10, at: 1 }];
@@ -196,6 +177,132 @@ test("match.chat allowSeat 拥有完整裁决权（收整条 say）：可按 by 
 
 /* ---------------- match.js wiring: one bubble per seat queue ---------------- */
 
+const PAGE_START = 1_776_000_000_000;
+const COACH_REPLY = { id: "42", ts: PAGE_START + 100, text: "Same line", speech_source: "coach_reply" };
+const MATCH_SAY = { seat: 0, by: "host", text: "Same line", t: PAGE_START + 100, at: 1 };
+const MIRROR = { ...COACH_REPLY, id: "15", speech_source: "match_say" };
+
+function speechHarness() {
+  const seats = new Map();
+  let now = PAGE_START;
+  const feed = createSpeechBubbleFeed({
+    now: () => now,
+    enqueue(seat, text, key) {
+      if (!seats.has(seat)) seats.set(seat, memoryQueue());
+      seats.get(seat).q.enqueue({ key, text });
+    },
+    reset() {
+      seats.forEach(({ q }) => q.dispose());
+      seats.clear();
+    },
+  });
+  return {
+    ...feed,
+    advance: (ms) => { now += ms; },
+    snapshot: (chat = [], match = PRACTICE) => feed.applyMatch({ ...match, chat }),
+    frame: (row = COACH_REPLY) => feed.applyFrame({ type: "agent_message", ...row }),
+    refill: (...rows) => feed.applyBackfill(rows.map((row) => ({ role: "agent", ...row }))),
+    keys: (seat = COACH_SEAT) => {
+      const state = seats.get(seat);
+      return state ? [...state.shown, ...state.q.pendingKeys()] : [];
+    },
+  };
+}
+
+for (const mirrorFirst of [true, false]) {
+  test(`Match.chat owns the bubble even after truncation (${mirrorFirst ? "mirror first" : "say first"})`, () => {
+    const h = speechHarness();
+    const fullTextMirror = { ...MIRROR, text: "x".repeat(300) };
+    const truncatedSay = { ...MATCH_SAY, text: fullTextMirror.text.slice(0, 280) };
+    h.snapshot();
+    h.advance(1_000);
+    if (mirrorFirst) {
+      h.frame(fullTextMirror);
+      h.refill(fullTextMirror);
+      assert.deepEqual(h.keys(), [], "no authoritative say has arrived yet");
+    }
+    h.snapshot([truncatedSay]);
+    h.snapshot([]);
+    h.frame(fullTextMirror);
+    h.refill(fullTextMirror);
+    assert.deepEqual(h.keys(), [matchSayKey(truncatedSay)]);
+  });
+}
+
+test("truncated or historical Match.chat says never play via a mirror", () => {
+  const h = speechHarness();
+  h.snapshot([MATCH_SAY]);
+  h.snapshot([]);
+  h.snapshot([MATCH_SAY]);
+  h.advance(1_000);
+  h.frame(MIRROR);
+  h.refill(MIRROR);
+  assert.deepEqual(h.keys(), []);
+});
+
+test("independent identical replies and Match.chat says each get a queue slot", () => {
+  const h = speechHarness();
+  h.snapshot();
+  h.frame();
+  h.snapshot([MATCH_SAY, { ...MATCH_SAY, at: 2 }]);
+  h.frame({ ...COACH_REPLY, id: "43" });
+  h.frame({ ...COACH_REPLY, id: undefined });
+  h.frame({ ...COACH_REPLY, id: undefined });
+  assert.deepEqual(h.keys(), ["coach:42", matchSayKey(MATCH_SAY), matchSayKey({ ...MATCH_SAY, at: 2 }),
+    "coach:43", "coach-anon:1", "coach-anon:2"]);
+});
+
+test("non-coach, player, game_agent, and legacy conversation traffic do not bubble on the coach seat", () => {
+  const h = speechHarness();
+  const player = { ...PRACTICE, id: "player-mode", mode_options: { nori_role: "player" } };
+  h.advance(1_000);
+  h.frame();
+  h.snapshot([], player);
+  h.frame();
+  h.refill(COACH_REPLY);
+  assert.deepEqual(h.keys(), []);
+  h.snapshot();
+  h.frame({ ...COACH_REPLY, type: "chat_message", role: "player" });
+  h.frame({ ...MIRROR, type: "chat_message", role: "agent", uid: "game_agent" });
+  h.frame({ ...COACH_REPLY, speech_source: undefined });
+  h.refill({ ...COACH_REPLY, role: "player" }, { ...COACH_REPLY, speech_source: "", uid: "game_agent" });
+  h.snapshot([{ ...MATCH_SAY, by: undefined, seat: 0 }]);
+  const opponent = { ...MATCH_SAY, by: undefined, seat: 1 };
+  h.snapshot([opponent]);
+  assert.deepEqual(h.keys(), []);
+  assert.deepEqual(h.keys(1), [matchSayKey(opponent)], "game_agent's actual Match.chat say stays on its own seat");
+});
+
+for (const wsFirst of [true, false]) {
+  test(`recent persisted replies recover once (${wsFirst ? "WS first" : "backfill first"})`, () => {
+    const h = speechHarness();
+    h.snapshot();
+    h.advance(15_000);
+    const latest = { ...COACH_REPLY, ts: PAGE_START + 14_900 };
+    const boundary = { ...latest, id: "boundary", ts: PAGE_START + 5_000 };
+    if (wsFirst) h.frame(latest);
+    h.refill(COACH_REPLY, { ...latest, id: "older", ts: PAGE_START + 4_999 }, boundary, latest,
+      { ...latest, id: "future", ts: PAGE_START + 15_001 }, { ...latest, id: undefined });
+    h.frame(latest);
+    h.refill(latest, boundary);
+    assert.deepEqual(h.keys(), wsFirst ? ["coach:42", "coach:boundary"] : ["coach:boundary", "coach:42"]);
+  });
+}
+
+test("a page never replays pre-navigation replies and ignores late work after disposal", () => {
+  const h = speechHarness();
+  h.snapshot();
+  h.advance(1_000);
+  h.refill({ ...COACH_REPLY, id: "before", ts: PAGE_START - 1 }, { ...COACH_REPLY, ts: PAGE_START });
+  assert.deepEqual(h.keys(), ["coach:42"], "the exact page-start timestamp is eligible");
+  h.dispose();
+  h.snapshot();
+  h.snapshot([MATCH_SAY]);
+  h.frame();
+  h.refill(COACH_REPLY);
+  assert.deepEqual(h.keys(), []);
+});
+
 /* Normalise line endings before source-text assertions: multi-line regexes must not
  * depend on LF, or a CRLF checkout fails spuriously. */
 const matchSrc = fs
@@ -208,33 +315,13 @@ test("match.js：没有宿主聊天输入/SSE（旁白走插件 notice 通道，
   assert.match(matchSrc, /initUiConfig\(\)/, "ui-config 仍按局拉取（气泡上限/只读/人设名）");
 });
 
-test("match.js：座位 say 增量按到达顺序入各自座位队列（不覆盖成最新一条）", () => {
-  const fn = matchSrc.match(/function showSeatSays\([\s\S]*?\n\}/);
-  assert.ok(fn, "缺少 showSeatSays");
-  assert.match(fn[0], /seatQueue\(idx\)\.enqueue\(\{ key, text: t \}\)/, "对手 say 入各自座位队列");
-  const apply = matchSrc.match(/function applyMatchChat\([\s\S]*?\n\}/);
-  assert.match(apply[0], /matchSayKey\(e\)\)/, "签名作为去重键（同 t 不同 at 不丢）");
-  assert.match(apply[0], /chat\.saySeen = new Set\(arr\.map\(matchSayKey\)/, "首帧只播种水位");
-});
-
-test("match.js：队友局 agent_message 补队友区气泡，并与 match.chat 同句去重", () => {
-  const bubble = matchSrc.match(/function applyAgentBubble\([\s\S]*?\n\}/);
-  assert.ok(bubble, "缺少 applyAgentBubble");
-  assert.match(bubble[0], /coachBubbleSeatOf\(view, COACH_SEAT\)/, "只给队友/教练局补泡");
-  assert.match(bubble[0], /recentBubbleText\(chat\.matchSayTexts/, "落子/代下 say 已弹的同句不重复");
-  assert.match(bubble[0], /markBubbleText\(chat\.agentSayTexts/, "记下 agent_message 已弹水位");
-  assert.match(matchSrc, /onAgentMessage: \(frame\) => \{[\s\S]*?applyAgentBubble\(frame\)/, "WS 帧接线");
-  const apply = matchSrc.match(/function applyMatchChat\([\s\S]*?\n\}/);
-  assert.match(apply[0], /recentBubbleText\(chat\.agentSayTexts/, "match.chat 反向去重 agent_message 先到");
-});
-
-test("match.js：离页清理销毁全部座位气泡排队器（清计时器与排队）", () => {
-  const dispose = matchSrc.match(/function disposeChat\(\) \{[\s\S]*?\n\}/);
-  assert.ok(dispose, "缺少 disposeChat");
-  assert.match(dispose[0], /hideAllSeatBubbles\(\)/);
-  const hide = matchSrc.match(/function hideAllSeatBubbles\(\) \{[\s\S]*?\n\}/);
-  assert.ok(hide);
-  assert.match(hide[0], /chat\.seatQueues\.forEach\(\(q\) => q\.dispose\(\)\)/, "销毁排队器");
+test("match.js wires mounted seat bubbles, WS frames, and the existing onLive refresh into the feed", () => {
+  assert.match(matchSrc, /renderMateZone\(match\);\s+speechFeed\.applyMatch\(match\)/);
+  assert.match(matchSrc, /enqueue: showSeatSays, reset: hideAllSeatBubbles/);
+  assert.match(matchSrc, /onAgentMessage: \(frame\) => \{[\s\S]*?speechFeed\.applyFrame\(frame\)/);
+  assert.match(matchSrc, /onLive: async \(\) => \{[\s\S]*?await panel\.refresh\(\);\s+if \(chatWin === panel\) speechFeed\.applyBackfill\(rows\)/);
+  assert.match(matchSrc, /function disposeChat\(\) \{[\s\S]*?speechFeed\.dispose\(\)/);
+  assert.match(matchSrc, /addEventListener\("pagehide", disposeChat\)/);
 });
 
 /* ---------------- app.css：合法注释 + 头像锚点 / 375 边界 ---------------- */
