@@ -125,11 +125,9 @@ test("turnSeatOf: out-of-range / negative / junk input returns null", () => {
 
 /* ---------------- parseSpectatorJoin ---------------- */
 
-test("parseSpectatorJoin: accepts only { ok:true, data:{credential,uid} } with both non-empty strings", () => {
-  assert.deepEqual(parseSpectatorJoin({ ok: true, data: { credential: " c ", uid: " m1:ab " } }), {
-    credential: "c",
-    uid: "m1:ab",
-  }, "both sides are trimmed");
+test("parseSpectatorJoin: requires a non-empty credential, ignoring any legacy UID", () => {
+  assert.deepEqual(parseSpectatorJoin({ ok: true, data: { credential: " c " } }), { credential: "c" });
+  assert.deepEqual(parseSpectatorJoin({ ok: true, data: { credential: " c ", uid: "m1:ab" } }), { credential: "c" });
 
   const badEnvelopes = [
     null,
@@ -140,13 +138,10 @@ test("parseSpectatorJoin: accepts only { ok:true, data:{credential,uid} } with b
     { ok: true },
     { ok: true, data: null },
     { ok: true, data: {} },
-    { ok: true, data: { credential: "c" } },
     { ok: true, data: { uid: "u" } },
-    { ok: true, data: { credential: "  ", uid: "u" } },
-    { ok: true, data: { credential: "c", uid: "   " } },
-    { ok: true, data: { credential: 12, uid: "u" } },
-    { ok: true, data: { credential: "c", uid: 5 } },
-    { data: { credential: "c", uid: "u" } },
+    { ok: true, data: { credential: "  " } },
+    { ok: true, data: { credential: 12 } },
+    { data: { credential: "c" } },
   ];
   for (const bad of badEnvelopes) {
     assert.throws(() => parseSpectatorJoin(bad), /邀请|Invitation/, `must reject: ${JSON.stringify(bad)}`);

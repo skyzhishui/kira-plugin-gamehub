@@ -101,9 +101,10 @@ def test_corrupt_resigned_is_logged_and_not_echoed_in_the_view(caplog) -> None:
     match = replace(_gomoku(match_id="m-status-warn"), resigned=99)
     with caplog.at_level(logging.WARNING, logger="engine.match"):
         view = view_match(match, None)
+        view_match(match, None)
     assert view["status"]["outcome"] is not None  # page view stays renderable
     assert view["resigned"] is None  # the garbage seat is not echoed back
-    assert any("认输座位无法解析" in r.getMessage() for r in caplog.records)
+    assert sum("认输座位无法解析" in r.getMessage() for r in caplog.records) == 1
 
 
 def test_legacy_none_resigned_with_log_entry_stays_terminal() -> None:
@@ -308,6 +309,7 @@ def _three_seat_resignation():
             id="raises",
         ),
         pytest.param(lambda state, seat: "not-an-outcome", id="wrong-type"),
+        pytest.param(lambda state, seat: Outcome(winners=[True], text="bad"), id="bool-winner"),
     ],
 )
 def test_failed_override_hook_is_terminal_without_winners(monkeypatch, hook) -> None:
@@ -417,23 +419,29 @@ def test_from_dict_rejects_a_malformed_seat_instead_of_filtering() -> None:
         lambda d: d["log"].append({"seat": None, "move": "H8", "t": 1}),
         lambda d: d["log"].append({"seat": 0, "move": "H8", "t": "later"}),
         lambda d: d["log"].append({"seat": {}, "move": "H8", "t": 1}),
+        lambda d: d["log"].append({"seat": True, "move": "H8", "t": 1}),
+        lambda d: d["log"].append({"seat": 9, "move": "H8", "t": 1}),
         lambda d: d["chat"].append({"seat": None, "text": "hi", "t": 1, "at": 1}),
         lambda d: d["chat"].append({"seat": 0, "text": "hi", "t": [], "at": 1}),
         lambda d: d["chat"].append({"seat": 0, "text": "hi", "t": 1, "at": "now"}),
         lambda d: d.__setitem__("created_at", {"bad": 1}),
         lambda d: d.__setitem__("updated_at", "yesterday"),
         lambda d: d.__setitem__("version", ["v1"]),
+        lambda d: d.__setitem__("version", 1.5),
     ],
     ids=[
         "log-seat-null",
         "log-t-text",
         "log-seat-object",
+        "log-seat-bool",
+        "log-seat-out-of-range",
         "chat-seat-null",
         "chat-t-list",
         "chat-at-text",
         "created-at-object",
         "updated-at-text",
         "version-list",
+        "version-float",
     ],
 )
 def test_from_dict_rejects_malformed_numbers_with_value_error(mutate) -> None:
@@ -510,7 +518,10 @@ def test_clean_and_unknown_kind_snapshots_round_trip_unchanged() -> None:
     # Unknown kinds stay loadable (module contract unknown) but keep the shape.
     data = match.to_dict()
     data["kind"] = "future-game"
-    assert Match.from_dict(data).kind == "future-game"
+    restored = Match.from_dict(data)
+    assert restored.kind == "future-game"
+    assert restored.to_dict() == data
+    _assert_terminal(restored)
 
 
 def test_from_dict_normalizes_garbage_resigned_to_terminal_marker(caplog) -> None:
@@ -534,6 +545,19 @@ def test_from_dict_normalizes_garbage_resigned_to_terminal_marker(caplog) -> Non
     assert status_of(again).outcome is not None
 
 
+def test_snapshot_lineup_recovery_does_not_relax_new_match_validation():
+    snapshot = _doudizhu().to_dict()
+    snapshot["mode_options"] = {"lineup": "invalid-lineup"}
+    restored = Match.from_dict(snapshot)
+    assert restored.mode_options["lineup"] == "nori_bot"
+    with pytest.raises(ValueError, match="阵容"):
+        create_match(NewMatchOptions(
+            id="new-bad-lineup", kind="doudizhu", seed=1, now=1000,
+            seats=[NewSeat("human", "t"), NewSeat("ai", ""), NewSeat("bot", "")],
+            mode_options=snapshot["mode_options"],
+        ))
+
+
 # ----------------------------------------------------------------------
 #  D-25: bump() keeps every field via dataclasses.replace
 # ----------------------------------------------------------------------
@@ -542,9 +566,10 @@ def test_from_dict_normalizes_garbage_resigned_to_terminal_marker(caplog) -> Non
 def test_bump_preserves_runtime_side_fields() -> None:
     """``plan`` is a runtime-only side field; a hand-written field list would
     drop it silently. ``replace`` keeps it (and future fields) automatically."""
-    match = replace(_gomoku(), plan={"text": "先稳后攻"})
+    match = replace(_gomoku(), plan={"text": "先稳后攻"}, group_session_id="host-extension")
     said = apply_match_action(match, 0, {"type": "say", "text": "你好"}, 2_000)
     assert said.ok
     assert said.match.plan == {"text": "先稳后攻"}
+    assert Match.from_dict(said.match.to_dict()).group_session_id == "host-extension"
     assert said.match.version == match.version + 1
     assert said.match.created_at == match.created_at

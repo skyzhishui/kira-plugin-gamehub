@@ -49,7 +49,7 @@ except ImportError:  # standalone tests import plugin-root modules as top-level
     from talk import _bot_nickname
     from targets import platform_of_session_id
 
-from .bridge import ws_hub
+from .bridge import project_chat_line, ws_hub
 from .notices import send_notice
 from .avatar import avatar_url, clear_avatar, host_avatar_url, save_avatar
 
@@ -687,13 +687,18 @@ class GamehubApi:
             except Exception:  # noqa: BLE001 - teardown must not raise
                 logger.debug("gamehub: lazy chat store dispose failed", exc_info=True)
 
-    async def chat_history(self, limit: int = 100, match_id: str | None = None) -> dict[str, Any]:
+    async def chat_history(
+        self, limit: int = 100, match_id: str | None = None, *, spectator_uid: str | None = None,
+    ) -> dict[str, Any]:
         """Recent chat-window lines (oldest first) + the enabled flag."""
         store = await self.chat_store()
         return envelope(
             {
                 "enabled": self._chat_enabled(),
-                "messages": await store.chat_recent(limit, match_id=match_id),
+                "messages": [
+                    project_chat_line(line, spectator_uid=spectator_uid)
+                    for line in await store.chat_recent(limit, match_id=match_id)
+                ],
             }
         )
 

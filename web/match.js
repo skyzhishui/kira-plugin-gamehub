@@ -12,13 +12,13 @@
  *   and collapsed via CSS :empty
  */
 
-import { api, ApiError, MatchConnection, readSessionToken, writeSessionToken } from "./shared/api.js";
-import { spectatorMode, enterSpectator } from "./shared/spectator.js";
+import { api, ApiError, MatchConnection, readSessionToken, writeSessionToken } from "./shared/api.js?v=k4";
+import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k4";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
 import { confettiBurst } from "./shared/confetti.js";
 import { loadGameModule } from "./games/registry.js";
-import { createChatPanel } from "./chat-panel.js";
+import { createChatPanel } from "./chat-panel.js?v=k4";
 import {
   fetchUiConfig,
   isChatReadOnly,

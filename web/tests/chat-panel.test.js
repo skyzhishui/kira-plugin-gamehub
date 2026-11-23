@@ -555,6 +555,38 @@ test("面板：POST 成功 → 乐观追加服务端回包（含发送者/时间
   }
 });
 
+test("spectator panel aligns only its own rows and deduplicates POST, live and replay by id", async () => {
+  const host = new FakeEl("div");
+  const player = { ...msg("1", 1_700_000_000_000, "player", "Host", "hi"), mine: false };
+  const other = { ...msg("2", 1_700_000_001_000, "spectator", "Guest", "hello"), mine: false };
+  const own = { ...msg("3", 1_700_000_002_000, "spectator", "Guest", "hello"), mine: true };
+  const env = mountPanel({
+    panelHost: host,
+    handler: (call) => call.method === "POST"
+      ? ok({ message: own })
+      : ok({ enabled: true, messages: [player, other, own] }),
+  });
+  try {
+    globalThis.document.body = { dataset: { spectator: "true" } };
+    assert.equal(env.panel.onAgentMessage({ type: "chat_message", ...own }), true);
+    const input = byClass(host, "chat-win-text")[0];
+    input.value = own.text;
+    input.dispatch("input");
+    byClass(host, "chat-win-input")[0].dispatch("submit");
+    await flush();
+    assert.equal(env.net.calls.at(-1).method, "POST");
+    assert.equal(byClass(host, "chat-win-msg").length, 1);
+    await env.panel.refresh();
+    const rows = byClass(host, "chat-win-msg");
+    assert.deepEqual(rows.map((row) => row.classList.contains("mine")), [false, false, true]);
+    assert.deepEqual(rows.map((row) => byClass(row, "chat-win-who")[0].textContent), ["Host", "Guest", "Guest"]);
+    assert.equal(env.panel.onAgentMessage({ type: "chat_message", ...own }), false);
+    assert.equal(byClass(host, "chat-win-msg").length, 3);
+  } finally {
+    env.restore();
+  }
+});
+
 test("面板：WS agent_message → agent 行，sender 用宿主主 agent 名，同文 2s 内去重", async () => {
   const host = new FakeEl("div");
   const env = mountPanel({
@@ -900,7 +932,7 @@ const readSrc = (name) => fs.readFileSync(path.resolve(here, "..", name), "utf8"
 
 test("match.js：只做接线（构造面板 / 喂 ui-config / 分发 agent_message），不内联聊天逻辑", () => {
   const src = readSrc("match.js");
-  assert.match(src, /import \{ createChatPanel \} from "\.\/chat-panel\.js"/, "引入独立模块");
+  assert.match(src, /import \{ createChatPanel \} from "\.\/chat-panel\.js(?:\?v=[^\"]+)?"/, "引入独立模块");
   assert.match(src, /createChatPanel\(\{/, "构造面板");
   assert.match(src, /chatWin\.applyUiConfig\(cfg\)/, "ui-config 喂给面板");
   assert.match(src, /onAgentMessage: \(frame\) =>/, "WS agent_message 分发");

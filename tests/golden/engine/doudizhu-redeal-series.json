@@ -1,0 +1,278 @@
+{
+  "kind": "doudizhu",
+  "seed": 7,
+  "options": {
+    "hands": "3"
+  },
+  "initial_digest": "c87151355e59db06941066dc2ba7bd3a50a53ed2c952f71984e92622eef515b9",
+  "steps": [
+    [0, "pass", "bf5e81a525146c8763818bfc8b3ae951081f7d6ac2d3916d782c8eb97b54a219"],
+    [1, "pass", "f21e308f1832545e8ae761a5bbafa9fea14fc1a1cb6ee47075e8d71e77e7a72e"],
+    [2, "pass", "68d3680ca5db326b24133e06bbbbff568d11de2d2b67d83e1620c866abf0c1bd"],
+    [1, "bid 1", "ff3fb8574eedc85bb16326e3ab8091863a1ebc7a2d4189f3a69413b623a2991f"],
+    [2, "pass", "6a6adc8524c0aabe7651e53e4ced08c6b94cb6e8d53ebb5cee42cb7bd530aab0"],
+    [0, "bid 2", "ec6011b63869e13aa4fe963cc112cee0083807e3371d2c6a6573fd0f4f09d48a"],
+    [0, "3 3 4 4 4 5 5 5 6 6", "71c6c2012206434832dde0543c4ffae251d220ad49bdc87c695e45a10b790949"],
+    [1, "pass", "af4f2b7a5454cd7e29c0c73bd5b5b629520ffa67b5576be4e88875b2728c7a83"],
+    [2, "8 8 9 9 10 10 10 J J J", "01c627629c9bcbcc7355eb6553bf431b7cec5f26cdb7db969de7808aa0f98a47"],
+    [0, "pass", "fa49be30a466b66fdfc3bb15a231c310bd207401cdb2ae5f531b82352f1d4b52"],
+    [1, "pass", "7e804b8b0786c5d71104ede8f9504e130b0aeae985f5687cb22903db1677d636"],
+    [2, "3", "7b768d001d942d5fb84626916c324cd66e3d8339be4116ea6f485eabfc4d6fc0"],
+    [0, "7", "7734c5f25dd8b1e2f6e3e1b4372d14ccad993fba4e28458e6c98ab9b191813ba"],
+    [1, "8", "aa552a3c5738ab936d8259556af4853acb4bc085bce1a39e46ba51eb1fba4fe3"],
+    [2, "pass", "f44b1f188a46adf8e6ec6963320e7eab0d8839bfd4fe1a258faaaad0dafbf81d"],
+    [0, "9", "03c74b0185becd089663e342b1cc9e68c8286e7fde61e23dfb90a25a009a9135"],
+    [1, "J", "6c6678513ce2a4374f41f2dcbfa292ceeceff65713e16fb22abc6dcca6438d94"],
+    [2, "pass", "b13fc432c4b227b19a30722417293d7ae752c91ed693fc7468136c1dbe4a11b6"],
+    [0, "Q", "c7a951f20d47a97cc4dc0dcb751381ce14e6a28f88170bab3dd8280bbd0c14a2"],
+    [1, "K", "c2ab91ec3a029f2fbf9884dc968beedfa5a83bfb04d216c79bda99bced247744"],
+    [2, "pass", "2f5f7d57c0e9baa9afc9b86b0c9986a3600f726a68caaabbeb1bbb35d739d5a1"],
+    [0, "A", "8b971ac474e2c2b8f0cfbed1f6ba1694f2759d71ccd00b508f0eee8e57f3f0a2"],
+    [1, "2", "e3e60cac161fff7200b49be84658c4bfbac71ceee43a8af236af4e25f065ed42"],
+    [2, "pass", "3e01353402ce8968ac92f50df4b9788ce43f96c25cf3e5939e523f6dda1a6313"],
+    [0, "BJ", "843fcfcf4cc5135f216620e7612559b97bd3a9258c6d1fd4b9fa00185dbd7f7e"],
+    [1, "pass", "ecd5ead5de63135e8a0b7dd930f015ea36ac8c55d7a87e7c596a4303e2d5c9e2"],
+    [2, "pass", "544a59bb5093868cff0b2fa1eac023c2c494391276edc9d831988103578157fe"],
+    [0, "10", "6a56a976b9091622c73f685d36a7a6285a07a0ac75b33e5537d7198830f6ca56"],
+    [1, "K", "a5346c5f06bb2ff5c5f2fa58f5d490b92db499acc9f27651dff7542604e21046"],
+    [2, "pass", "0cc87b7f6d5e955b0aa187ac23f29ad989466fa8dccd3568b628fa23d506a069"],
+    [0, "2", "77e9dceb35e39e84e4a9c044748d1260bf8d1030ea9301fc271dd19ee76099b9"],
+    [1, "pass", "de2b3cf9fd6adfbcf73120d8c36d189a6e84ee28e9bdb477d9581f3485b7baac"],
+    [2, "pass", "7f1a69388fa0fbac15155bdff36db6766ae30b5b857d912c47ed2f0d8c07df29"],
+    [0, "Q", "9b62feab5f1ac3d512aaa6c47750709b3006339ad02733a999fccea97834de80"],
+    [1, "2", "54ecb97f6aadd12bf8176862e48d0029cd6dda6f69bc35a98eb1de7eb565a576"],
+    [2, "pass", "341740e247d628701c8c5293702f618a1771150b723ca89906dccd79addfd84b"],
+    [0, "RJ", "e49c95a939e2c18015953edd905de4a8eb53b493d15931a182196642192ce122"],
+    [1, "pass", "086189215b20cddb9b92f7baf6113180a66d7a553248524bcc13af662f81926d"],
+    [2, "pass", "9d691250895c3d7fd6356ea2c4da6b8853c7d971950021d4330d9a84f0d3c077"],
+    [0, "K", "c649390038d138e8b2ecc816261284b880533bc1e0e6a79e45f187e8cee71e66"],
+    [2, "bid 2", "aed6716254ff38d0520b3218264c6ffb920c7cd81c800d9032a258823c8e2a83"],
+    [0, "bid 3", "d1a42ae9ddb5958251ac3784b42b158793cd3da504869a5b00018ca2edf54f8a"],
+    [0, "3 4 5 6 7 8 9 10 J Q K A", "17f28127c7565bbe727f8e84fcaa89b04e630374e4682e225c8b6cfd452dff9b"],
+    [1, "pass", "705939d764a9b59b203d6b5bfad5b5e5290829aa58b0e5453f22f8735b073323"],
+    [2, "pass", "618fcb13b66666b5a62918a248ace660be7dbcf0a082525a0b1d85817df0f25d"],
+    [0, "6 J J J", "7431397365e81b929f3ae044588dc893a3e1c95800d345a92ba2b3efe62f51ad"],
+    [1, "pass", "2512152d13d44702c9e161e2c2dbfc542876152c3bc2d0e188a1e29eab336d5f"],
+    [2, "5 2 2 2", "896fabc3005d2cf500c47964c086d89b465acd8fa32f8d4b903128bdd391f3e6"],
+    [0, "pass", "1fce0aaadd9e0153fc358f6ff64aa08972d5102d99d261e7c7b424a107624b4b"],
+    [1, "pass", "c692ce70805f6cc4c8b7090aaa37a7276b440047c6eac5e4b619d67b71646bb0"],
+    [2, "9 9 9 10 10", "920929aced4fba8eb2572ad600098d65399f3638ee828232408c67b15c3b2c90"],
+    [0, "pass", "aa99acbf61cd0add897394fcb50e4e880a31b6a5ea50cc14557167a8e43c9966"],
+    [1, "pass", "5a41258ad5b7ef0a49ab5af06317cfa172d926a546ccfebdc70d1b0d03fc8fcf"],
+    [2, "5", "e86f42101e9a37f71abc3c5d50d971887c55572c9c74915344df23208db76451"],
+    [0, "8", "a04e7ee5fa4e577b5fe76868172c0ea7950f337714fe9fa648b13530429b9905"],
+    [1, "10", "d478c9b23b0c6f3746fca4147b3a02fcf00f0bb71c3bd4bb0470c09a2966dd05"],
+    [2, "pass", "d7075efc31dc9e1cf771de8e70fa9fda6463ee855aa19c6fa0236a3cca4ad489"],
+    [0, "A", "c333471f61818445f916156339fa22981dd329b9392ea56b2147a67ad45aa563"],
+    [1, "2", "5c9143e7196eb2435c12550fb7afe639f8b30d24cdcfc363b449cd46a59d1108"],
+    [2, "pass", "e1da15284a68bc69fb07e92319ef552d64464933bdb69fabd855d40cf9aea7db"],
+    [0, "BJ RJ", "a019d7c838f9a7493b231023d2df44930ab22e4e2e783d7a58166d46562e6bd1"],
+    [0, "bid 2", "15e410a348ed2dfa701e9d1b2fa8972d446871c40ed1b7e1cce1393fb013d18b"],
+    [1, "pass", "c65f20167024cf24264c7fa4b58547381bf027090494ae4e3a24f991230d68b0"],
+    [2, "pass", "620d31dae31c59c9aad045858dd38bfe734bf3ed8a4b36cafe1574e650228391"],
+    [0, "3 3 3 4 4", "2978fedf6bf44458aed32d487873f04744b757e6ec250332c78579e1e91ca31f"],
+    [1, "4 4 10 10 10", "62131a57414bfa011f61e6f2e2f4cd58dc27744603c0721b67ecc3c0ed9def06"],
+    [2, "pass", "39aa5ee0736939914f448e90c64988f234d934add8fc2767ef250ffc52a31878"],
+    [0, "pass", "d8222329647eaa6131388e4fa7836f3ba20b9b5f891e4e919abaaeda6d0189c9"],
+    [1, "9 10 J Q K", "833b9b5a257eea47c494daa7290209ff51364be0364265879f675eb492cbe44c"],
+    [2, "pass", "2d5d9dcc9a0ef9323286e95cc1d149ee1b7336e004c679ae69b97295235ca2c0"],
+    [0, "pass", "17d3b1bdfa5e6b7b19ed9e715f87b2d591f5eca5bb76c85799ee0af0782679ae"],
+    [1, "3", "e994df04428de263250d64573997490ffa7563b32728515cab0eed4b172e829b"],
+    [2, "pass", "7f3a0a90e0fb5cd16856276553224cf369120c676acf6f6f64af2f4a2b9e2a94"],
+    [0, "5", "202a83409971d958549201e9e98fb43812f3d49833c6299462140f3d21ea0523"],
+    [1, "6", "1b2466a2eae6a815a4062a1636de1134229ebac5ba61cc3451c267adf8015d06"],
+    [2, "pass", "a74ddc0cfc9a49ca47f0ab551c08ce41826c5ad19609aca08a5add35c03225b5"],
+    [0, "8", "a42d2a8459c10bd8c7a70bd0dd6cf01d283ad00379439d074e462ae329802d6a"],
+    [1, "9", "3670bd5f082a550989f0bf1f675be5ef5e4f62d63ceb26be12c588c4fc995dca"],
+    [2, "pass", "9dc9e93864e5173888e2b94e301cb684b21d268a3adfc7bfd36d036f5102e90b"],
+    [0, "J", "53c6647a50dc7e59f76bba43df867fdf6c1bfb06a76effdcd2851832f115c10b"],
+    [1, "2", "b192ccb5a550fe459b4238345053eb78cc14945bdf109b805912222e163e3df1"],
+    [2, "pass", "3215fcc9deab489ca55c7a067e5a284415a2114615e22d69b761fa68e2779ab0"],
+    [0, "BJ", "df809aa333e290bed58482552f253555db9ee2ae94967ff8aaad048f201126a4"],
+    [1, "pass", "6fcd29b95236d7810cf5451c53278b9a6d972dad95bcc5cc142d27074dac0ca3"],
+    [2, "RJ", "6e3564ad06c72da66ad56094ecf1876f2831267f3329f9c2d0be7051f56507d0"],
+    [0, "pass", "3e89e2903e3429f44c7689e42adedaa38957fb53937841138227e86670ecbbd6"],
+    [1, "pass", "7e7866c4d68cb717e2599a045192d3fd8d06012c773b49f88863f6a14e21779e"],
+    [2, "5 5 6 6 7 7 8 8", "8142874bb159fd6909ebd1b300d7ad14dd676a2fca564ff884ac26c9f3cb2815"],
+    [0, "pass", "b7e2db9673bbde0e15373291c45823d2aa7f31a95aebf1f7746f7e1fefece370"],
+    [1, "pass", "d103ab0f577dc2479ffe8a69b0417d4afdb5b57ca81a3e5bfc508fbf7dd56777"],
+    [2, "Q Q K K A A", "0b7fda432ff7bf79521f0f1b67ce2ec21f6050064dcb88ddd5a0294a7073faf2"],
+    [0, "pass", "2ea777d36910601e35e4de233c4861927b3682bbed268ef21a2daf1747ea9d4a"],
+    [1, "pass", "2cfec62bbac8c3da43f9187449d1f32a98f0d550f4a5308208f4f914faa8e9a6"],
+    [2, "J", "f91ce7f20122b250406f9901045127a10d2afa140871ba0688e2d625cdf83691"],
+    [0, "2", "db046b9052bf995bd3e28252b1f079136f32b7e3f6f85c2de0e1adfb89e343b5"],
+    [1, "pass", "b15a21cff4d4ecf3b4b04020d6dc2e002ddcd01aa6ab5c95a2a7b9d1bb9c5df0"],
+    [2, "pass", "52c97625f6edfb84776278dd46b3b7a5e71317f0b9c975515d15278e76de3daf"],
+    [0, "9 9", "e4d09189609f11d218bcbd7f80c0de20256f63d80c918b545e1adbb3a858fa32"],
+    [1, "pass", "bcbe072524cc47140cd3f1b1261b2bd45472d6d7e82c7556a0ee6f44d55be0b2"],
+    [2, "pass", "b452e40a87cdd8686e1c0493f1eac3956ee55cc0182b9362d0d0b2ae507de872"],
+    [0, "A A", "c092a7a29ecbae5f1fdf36cbd71508c34006cb7d2f139547cf879f0aaaf15abc"],
+    [1, "pass", "7bdddb7697e372faeea885b11b19ce70c04b04ec7c8ccfe216797494819208c7"],
+    [2, "pass", "adb57c861c50070146b034dffdf02eedc359a15da7ef9a91b57b13489e695e99"],
+    [0, "2", "9391ecdc89496bd0fd32d730681f3ac8b8ac3a4123d5c961c4d3b728c385c24d"],
+    [1, "pass", "3eb4b4ae9f2e776f9b1f91d97edaf524d74090157faed00c72e9461375045587"],
+    [2, "pass", "6373174c14d95412350fefa6995608a446032a90be8818f53f8e10ed499f0869"],
+    [0, "K", "9a715c8e92f1201eea27089a311b31981588bb31b4bbf546d6f3f4b63e333d4a"],
+    [1, "pass", "1936b9a7b7959ecedfd4275357f2871573e62f5d459abab3eaa88c34def11c4f"],
+    [2, "2", "e6f5780b5b9139d898725476db920abe0b2c8988d271354c9ce21c04aca062b6"]
+  ],
+  "expect": {
+    "waiting_on": [],
+    "outcome": {
+      "winners": [
+        0
+      ],
+      "text": "积分 +12 · -6 · -6"
+    },
+    "state": {
+      "phase": "over",
+      "handNo": 3,
+      "scores": [
+        12,
+        -6,
+        -6
+      ],
+      "results": [
+        {
+          "hand": 1,
+          "landlord": 0,
+          "winner": 0,
+          "landlordWon": true,
+          "bid": 2,
+          "bombs": 0,
+          "spring": false,
+          "antiSpring": false,
+          "score": 2,
+          "deltas": [
+            4,
+            -2,
+            -2
+          ]
+        },
+        {
+          "hand": 2,
+          "landlord": 0,
+          "winner": 0,
+          "landlordWon": true,
+          "bid": 3,
+          "bombs": 1,
+          "spring": false,
+          "antiSpring": false,
+          "score": 6,
+          "deltas": [
+            12,
+            -6,
+            -6
+          ]
+        },
+        {
+          "hand": 3,
+          "landlord": 0,
+          "winner": 2,
+          "landlordWon": false,
+          "bid": 2,
+          "bombs": 0,
+          "spring": false,
+          "antiSpring": false,
+          "score": 2,
+          "deltas": [
+            -4,
+            2,
+            2
+          ]
+        }
+      ]
+    }
+  },
+  "checkpoints": {
+    "3": {
+      "waiting_on": [
+        1
+      ],
+      "state": {
+        "phase": "bid",
+        "handNo": 1,
+        "redeals": 1,
+        "firstBidder": 1,
+        "bids": [],
+        "bid": 0,
+        "landlord": null
+      },
+      "log": {
+        "move": "不叫 · 都不叫，重新发牌"
+      }
+    },
+    "4": {
+      "waiting_on": [
+        2
+      ],
+      "state": {
+        "bid": 1,
+        "bidder": 1,
+        "phase": "bid"
+      }
+    },
+    "6": {
+      "waiting_on": [
+        0
+      ],
+      "state": {
+        "bid": 2,
+        "landlord": 0,
+        "phase": "play"
+      }
+    },
+    "40": {
+      "waiting_on": [
+        2
+      ],
+      "state": {
+        "phase": "bid",
+        "handNo": 2,
+        "redeals": 0,
+        "firstBidder": 2,
+        "scores": [
+          4,
+          -2,
+          -2
+        ]
+      },
+      "log": {
+        "cards": [
+          "SK"
+        ]
+      }
+    },
+    "42": {
+      "waiting_on": [
+        0
+      ],
+      "state": {
+        "phase": "play",
+        "bid": 3,
+        "landlord": 0
+      }
+    },
+    "61": {
+      "waiting_on": [
+        0
+      ],
+      "state": {
+        "phase": "bid",
+        "handNo": 3,
+        "firstBidder": 0,
+        "scores": [
+          16,
+          -8,
+          -8
+        ]
+      },
+      "log": {
+        "cards": [
+          "BJ",
+          "RJ"
+        ]
+      }
+    }
+  }
+}

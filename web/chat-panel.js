@@ -17,8 +17,9 @@
  *   入口，打开后是贴底抽屉，从不全屏。
  */
 
-import { api } from "./shared/api.js";
+import { api } from "./shared/api.js?v=k4";
 import { errorText } from "./shared/i18n.js";
+import { spectatorMode } from "./shared/spectator.js?v=k4";
 
 /* ---------------- 常量 ---------------- */
 
@@ -71,7 +72,7 @@ export function isDuplicateText(list, text, now = Date.now(), { windowMs = CHAT_
   return false;
 }
 
-/** 归一一条消息：role 只认 player/agent，ts 转毫秒，缺 id 合成稳定键。 */
+/** Normalize chat roles, timestamps, and viewer-specific ownership. */
 export function normalizeMessage(raw) {
   if (!raw || typeof raw !== "object") return null;
   const text = String(raw.text == null ? "" : raw.text).trim();
@@ -83,7 +84,7 @@ export function normalizeMessage(raw) {
     id,
     ts,
     role,
-    ...(raw.uid ? { uid: String(raw.uid) } : {}),
+    ...(typeof raw.mine === "boolean" ? { mine: raw.mine } : {}),
     sender: String(raw.sender == null ? "" : raw.sender).trim(),
     text,
   };
@@ -361,7 +362,7 @@ export function createChatPanel({
   }
 
   function messageRow(m, { fresh = false } = {}) {
-    const mine = m.role === "player";
+    const mine = m.mine ?? (!spectatorMode() && m.role === "player");
     const row = el("div", `chat-win-msg ${mine ? "mine" : "theirs"}${fresh ? " is-new" : ""}`);
     const main = el("div", "chat-win-msg-main");
     const meta = el("div", "chat-win-meta");

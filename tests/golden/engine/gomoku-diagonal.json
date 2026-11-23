@@ -1,0 +1,41 @@
+{
+  "kind": "gomoku",
+  "seed": 7,
+  "options": {},
+  "initial_digest": "510123ab810d262cafd315d88f230ac5dfddd9b9b155575aa7ffda54dc0c4e3a",
+  "steps": [
+    [0, "A1", "61aa3174e7ae0e5bfd21c92aba75cd21a28cccc5b52c8f558f7f2b0516a91974"],
+    [1, "P15", "d0bcabe102c85d03bdd75697d08731a18b9417eff56ffb67e65ab9e19a358313"],
+    [0, "B2", "4c02f4bf77aad7b94e841a5b4cf00e91d7e2cdd615eb1ebc22ce7fa2544a8330"],
+    [1, "N15", "8b15cb4357bf17b14b0ec7a36895b4199e2aedad99b70436164992082767537d"],
+    [0, "C3", "c61c2b72f25a2ecc090ff42bf10db4e92eaec75caff819416fe06866cddb1513"],
+    [1, "L15", "5c938471913158d77834dd33e1d38f04855c4e31ffc64e52ca7d3b721eb81278"],
+    [0, "D4", "6531f3490c89974ba704b59f68b512e67ad4b22c7b90c85a5bb7bc0bd157de39"],
+    [1, "J15", "64a0830f90fa967093210f246c37e933de31c94731c39a12033ff1e94c34cfed"],
+    [0, "E5", "01a890d95e6dfa83a1e86c6ae1d85d8e8529cc9e35e76952e200adcd06b06e19"]
+  ],
+  "expect": {
+    "waiting_on": [],
+    "outcome": {
+      "winners": [
+        0
+      ],
+      "text": "黑连五"
+    },
+    "state": {
+      "winLine": [
+        154,
+        168,
+        182,
+        196,
+        210
+      ],
+      "moves": 9
+    },
+    "cells": {
+      "0": 216,
+      "1": 5,
+      "2": 4
+    }
+  }
+}

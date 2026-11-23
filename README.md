@@ -4,6 +4,8 @@ KiraAI game center plugin: gomoku (五子棋), reversi (黑白棋), doudizhu (�
 
 - Chat-side: play against the host AI, ask for the board, resign.
 - WebUI: lobby + live match page (gomoku / reversi / doudizhu).
+- Invite-only spectators can watch an active match and, if match chat is enabled,
+  join its chat without a KiraAI account or player seat.
 - Seats can be driven by the rule bot, the plugin `game_agent`, or a notice-driven turn of the host agent.
 
 Ported from `nori_plugin_gamehub`; the `engine/` package is host-independent.
@@ -23,7 +25,7 @@ The plugin then appears in the WebUI sidebar as **游戏中心 / Game Hub**.
 
 | Path | Purpose |
 |---|---|
-| `main.py` | Plugin entry: chat tools, page/API/WS registration, adapter + session provisioning |
+| `main.py` | Plugin lifecycle, chat tools and hooks, page/API/WS registration, adapter provisioning |
 | `engine/` | Host-independent game logic (gomoku / reversi / doudizhu) |
 | `room.py` | Authoritative in-memory match state |
 | `modes.py` | Pure mode / role / driver helpers (`nori` vs `bot`, `turn`/`agent`/`bot` drivers) |
@@ -31,14 +33,14 @@ The plugin then appears in the WebUI sidebar as **游戏中心 / Game Hub**.
 | `game_agent.py` + `host/llm.py` | Plugin-owned LLM move loop on the host LLM client |
 | `talk.py` / `notice_judge.py` | Table talk and the local key-event judge (no external judge) |
 | `tools.py` / `tools_turn.py` | Chat tools and request-scoped turn tools |
-| `host/` | Everything that touches the KiraAI host (store, notices, prompt, web, avatar) |
+| `host/` | KiraAI integration: runtime, store, notices, prompt, WebUI routes and spectator listener |
 | `adapter/` | The internal `gamehub` IM adapter backing the shared `gamehub:gm:room` group |
 | `web/` | The lobby and match pages (native ESM, no build step) |
 
 ## Driving the match
 
-- **Chat**: the user asks the host AI to start a game; the plugin answers with
-  `game_new` / `game_state` / `game_resign` tools.
+- **Chat**: the host AI can use `game_list`, `game_new`, `game_state` and
+  `game_resign` to list games, start a match, inspect it or resign.
 - **Opponent seat**:
   - `driver=turn` — the host agent is driven by an action notice and answers with
     the request-scoped `play_<match>` tool (the notice arrives in the session the
@@ -46,8 +48,8 @@ The plugin then appears in the WebUI sidebar as **游戏中心 / Game Hub**.
   - `driver=agent` — the plugin's `game_agent` plays with a configured LLM
     (empty `ai_models` = the host default LLM).
   - `driver=bot` — the rule bot plays.
-- **Teammate seat**: the host agent may take over the human seat (delegation) and
-  only comment on the game.
+- **Teammate mode**: the host agent can comment without moving, or play for the
+  human seat when delegated.
 
 Two identities are kept apart: the **host agent** (the persona KiraAI runs,
 e.g. Seki) plays `driver=turn` seats and speaks the table talk; the plugin's
@@ -76,12 +78,15 @@ The most relevant ones:
   are delivered (e.g. a companion/desktop-pet session). Chat-origin matches
   always deliver notices back to their own starting session and ignore this
   option.
+- `spectator_enabled` — enables the separate invitation-only listener (on by
+  default in KiraAI Game Hub). See the [listener settings and protocol](docs/HOST_ADAPTER.md#invitation-only-spectator-listener)
+  for bind address, port and reverse proxy configuration.
 
 ## i18n
 
-Menus, manifest and the config form are bilingual (zh + en); the page body is
-Chinese by decision. REST/WS errors carry a code that the WebUI renders in the
-host language (`localStorage["language"]`).
+Menus, manifest and the config form are bilingual (zh + en). The lobby and
+match pages are primarily Chinese. Known REST/WS error codes are localized
+through `localStorage["language"]`; the same setting localizes spectator join prompts.
 
 ## Tests
 
@@ -91,12 +96,34 @@ cd web && node --test         # front-end unit tests (POSIX & Windows)
 ```
 
 `tests/conftest.py` creates the plugin's untracked `data/` scratch directory
-before any host import, so a fresh clone runs out of the box.
+before host imports.
+
+## Shared engine maintenance
+
+The shared paths listed in [the sync manifest](engine/SYNCED.sha256) cover the
+Python rules engine, `assistance.py` and `modes.py`. These files are kept
+byte-identical with nori GameHub; the two plugins have separate host routing,
+storage and spectator implementations. From the KiraAI plugin root:
+
+```bash
+python scripts/engine_sync_check.py --check
+python -m pytest -q tests/test_engine_golden.py
+```
+
+For intentional shared changes, apply the same changes to both plugins, run
+`python scripts/engine_sync_check.py --update` in each plugin root, then run
+`python scripts/engine_sync_check.py --compare . /path/to/nori_plugin_gamehub`
+from this root. `--check` checks a single checkout against its manifest;
+`--compare` checks both manifests and the files they cover. See the
+[golden replay notes](tests/golden/engine/README.md) for fixture maintenance
+and the [persistence contract](docs/HOST_ADAPTER.md#persistence) for the
+boundary between shared snapshots and KiraAI's database.
 
 ## Docs
 
-`docs/HOST_ADAPTER.md` describes how the plugin binds to the KiraAI host
-(adapter provisioning, notices, request-scoped tools, REST/WS routes).
+- [KiraAI host adapter](docs/HOST_ADAPTER.md): adapter provisioning, notices,
+  request-scoped tools, REST/WS routes and spectator access.
+- [Doudizhu rules and porting notes](engine/games/doudizhu/README.md).
 
 ## License
 
