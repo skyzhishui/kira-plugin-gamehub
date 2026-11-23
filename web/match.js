@@ -4,31 +4,30 @@
  * - 连接：MatchConnection（先 GET 快照再连 WS，退避心跳，hidden 暂停）
  * - 状态以服务端 MatchView 为唯一真相：本地不做乐观落子；409 → 重拉快照 + toast
  * - 所有服务端文本一律 textContent 渲染
- * - 聊天：本插件没有宿主 webchat 面板（牌桌旁白走插件 notice 通道），页面只
- *   渲染 match 视图 / WS 帧里的气泡：人设座位气泡 + 陪练/进阶对手座位气泡
- *   （match.chat 增量，初载只记水位，历史不重播）
+ * - Seat bubbles use Match.chat deltas and explicit coach replies from the match
+ *   conversation, not its mirrors of Match.chat says.
  * - Seat bubbles are text-only (match.chat carries text); the image/voice rich
  *   media layer is not wired up, so the .seat-bubble-media container stays empty
  *   and collapsed via CSS :empty
  */
 
-import { api, ApiError, MatchConnection, readSessionToken, writeSessionToken } from "./shared/api.js?v=k4";
-import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k4";
+import { api, ApiError, MatchConnection, readSessionToken, writeSessionToken } from "./shared/api.js?v=k5";
+import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k5";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
 import { confettiBurst } from "./shared/confetti.js";
 import { loadGameModule } from "./games/registry.js";
-import { createChatPanel } from "./chat-panel.js?v=k4";
+import { createChatPanel } from "./chat-panel.js?v=k5";
 import {
   fetchUiConfig,
   isChatReadOnly,
   isExternalNotMirrored,
   noticeTargetFromConfig,
   chatStatusText,
-  matchSayKey,
-  pickNewMatchSays,
+  createSpeechBubbleFeed,
+  COACH_SEAT,
   CHAT_READ_ONLY_HINT,
-} from "./shared/chat.js";
+} from "./shared/chat.js?v=k5";
 import {
   createBubbleQueue,
   BUBBLE_MIN_SHOW_MS,
@@ -83,12 +82,14 @@ const LOG_SHOW = 12;
 /* ---------------- 状态 ---------------- */
 
 const params = new URLSearchParams(location.search);
+const pageStartedAt = performance.now();
 const matchId = (params.get("id") || params.get("game") || "").trim();
 const urlToken = params.get("t") || "";
 let seatToken = spectatorMode() ? "" : urlToken || (matchId ? readSessionToken(matchId) : "");
 if (urlToken && matchId) writeSessionToken(matchId, urlToken);
 
 let conn = null;
+let pageDisposed = false;
 let view = null; // 最新 MatchView（服务端唯一真相）
 let busy = false; // 动作在途：禁用落子与按钮
 let gameCtl = null; // 游戏模块控制器
@@ -240,7 +241,7 @@ function renderConn(state, info = {}) {
 }
 
 function applyView(match) {
-  if (!match || !match.id) return;
+  if (pageDisposed || !match || !match.id) return;
   // 防回退：version 单调
   if (view && Number.isFinite(+match.version) && Number.isFinite(+view.version) && +match.version < +view.version) {
     return;
@@ -256,7 +257,7 @@ function applyView(match) {
 
   renderSeats(match);
   renderMateZone(match);
-  applyMatchChat(match, first);
+  speechFeed.applyMatch(match);
   renderStatus(match);
   showResultSticker(match);
   maybeConfetti(match);
@@ -268,7 +269,7 @@ function applyView(match) {
 }
 
 function refreshBoard() {
-  if (!gameCtl || !view) return;
+  if (pageDisposed || !gameCtl || !view) return;
   // 代下中棋盘不归人手：人设接手本方回合，落子输入关闭（状态行有说明）
   const humanPlays = canAct(view) && !delegatedOf(view);
   gameCtl.update(view, { canAct: humanPlays, busy, over: isOver(view), delegated: delegatedOf(view) });
@@ -498,21 +499,6 @@ function renderStatus(match) {
  * 元素常驻（match.html），每次 applyView 重绘内容；观战同样可见（只读）。
  * 人设不占座（教练阵容）时没有座位号：气泡挂在队友区头像旁，按「教练座位」
  * （-1）的单例队列展示。 */
-const COACH_SEAT = -1;
-
-/** 队列键 = 发言归属座位。代下宿主发言（by="host"）归教练位气泡（队友区的
- * 宿主头像）；其余一律按发言者真实座位归各自的座位气泡——含 2 座位陪练局的
- * 对手座位（noriSeatOf 为 null 只代表宿主不占座，不代表所有发言都归教练位）。
- * 座位号缺失/越界（理论不应出现）回落教练位；教练位气泡未挂载时
- * showSeatSays 静默丢弃，绝不把发言冒充到人类座位上。 */
-function talkSeatKey(match, entry) {
-  if (entry && entry.by === "host") return COACH_SEAT;
-  const idx = Number(entry && entry.seat);
-  const seats = Array.isArray(match && match.seats) ? match.seats : [];
-  if (Number.isInteger(idx) && idx >= 0 && idx < seats.length) return idx;
-  return COACH_SEAT;
-}
-
 function renderMateZone(match) {
   const zone = $("mate-zone");
   if (!zone) return;
@@ -999,6 +985,7 @@ function ensureModule(match) {
   const kind = /^[a-z][a-z0-9_]*$/.test(String(match.kind || "")) ? match.kind : "gomoku";
   moduleReady = loadGameModule(kind)
     .then((mod) => {
+      if (pageDisposed) return;
       const skel = $("board-skel");
       if (skel) skel.remove();
       if (mod && mod.default && typeof mod.default.mount === "function") {
@@ -1008,6 +995,7 @@ function ensureModule(match) {
       }
     })
     .catch(() => {
+      if (pageDisposed) return;
       const skel = $("board-skel");
       if (skel) skel.remove();
       shell.appendChild(el("p", "board-missing", "棋盘加载失败，请刷新重试。"));
@@ -1015,25 +1003,13 @@ function ensureModule(match) {
   return moduleReady;
 }
 
-/* ---------------- 座位发言气泡（match.chat） ----------------
- * 后端的牌桌发言只有一条真相链：match.chat = [{seat,text,t,at,by}]。人设本人
- * 的 say（行动回合工具）、代下宿主的 say（by="host"）与陪练/进阶对手的 say
- * 都以各自座位号落在这里，所以前端按「发言归属」维护独立单例气泡 + 独立排队器：
- * - 首帧（本局第一条快照/WS 帧）只播种水位，历史旧发言绝不自动弹；
- * - 之后仅比水位新的条目按到达顺序逐条展示：非人类座位弹在其座位卡上
- *   （人类手打 say 不弹）；代下宿主发言（by="host"）弹在队友区的宿主头像上；
- * - 每条至少 1s、最多 3s 收起（ui-config bubble_hold_s 只能在该区间内收紧）。
- * 本插件没有宿主 webchat 面板（旁白走插件 notice 通道），因此这里不再有
- * SSE / 历史拉取 / 发送入口，只保留只读渲染。
- */
+/* ---------------- Seat bubble rendering and per-seat queues ---------------- */
 
 const chat = {
   holdMs: 3000,
   minShowMs: 1000,
   seatBubbles: new Map(), // 座位号 → 气泡元素（独立于其它座位）
   seatQueues: new Map(), // 座位号 → 排队器
-  saySeen: null, // match.chat 已见签名集合：首帧只播种不弹，增量才弹
-  sayMatchId: "",
   readOnly: false, // chat_read_only=true（目标为非 web 会话）：只读提示
   statusError: "", // notice_target_error：目标诊断提示
   externalNotice: false, // external_not_mirrored: proactive AI lines go elsewhere (non-blocking)
@@ -1093,10 +1069,8 @@ function seatQueue(seatIndex) {
 
 /** 队列化展示一条座位 say（按到达顺序，不合并、不覆盖）。 */
 function showSeatSays(seatIndex, text, key) {
-  const t = String(text == null ? "" : text).trim();
-  const idx = Number.isFinite(+seatIndex) ? +seatIndex : 0;
-  if (!t || !chat.seatBubbles.has(idx)) return;
-  seatQueue(idx).enqueue({ key, text: t });
+  if (!chat.seatBubbles.get(seatIndex)?.isConnected) return;
+  seatQueue(seatIndex).enqueue({ key, text });
 }
 
 /** 复位全部座位气泡（换局/离页）：销毁排队器、清计时与排队、收起气泡。 */
@@ -1106,39 +1080,7 @@ function hideAllSeatBubbles() {
   chat.seatBubbles.forEach((b, idx) => hideSeatBubbleAt(idx));
 }
 
-/** 该条 say 是否需要气泡：代下宿主发言（后端 by="host"，按人类座位落库）
- * 始终展示（挂教练位气泡，见 talkSeatKey）；其余仅非人类座位且非本人视角
- * （人设本人 + 陪练/进阶对手都算）。 */
-function isTalkSeat(match, seatIndex, seat, entry) {
-  if (entry && entry.by === "host") return true;
-  const seats = Array.isArray(match && match.seats) ? match.seats : [];
-  const s = seat || seats[seatIndex];
-  if (!s || s.kind === "human") return false;
-  return !(typeof match.me === "number" && match.me === seatIndex);
-}
-
-/* WS 快照/帧 → 座位 say 增量。first=true（本局首帧）只记水位，历史旧发言
- * 绝不自动弹；之后仅比水位新的条目进入 pickNewMatchSays，并按到达顺序逐条
- * 入各自归属的队列。 */
-function applyMatchChat(match, first) {
-  if (!match) return;
-  const arr = Array.isArray(match.chat) ? match.chat : [];
-  const matchKey = String(match.id || "");
-  if (first || chat.sayMatchId !== matchKey) {
-    chat.sayMatchId = matchKey;
-    chat.saySeen = new Set(arr.map(matchSayKey).filter(Boolean));
-    hideAllSeatBubbles();
-    return;
-  }
-  const { nextSeen, entries } = pickNewMatchSays(arr, chat.saySeen, {
-    practice: true,
-    seats: match.seats,
-    me: match.me,
-    allowSeat: (seatIndex, seat, entry) => isTalkSeat(match, seatIndex, seat, entry),
-  });
-  chat.saySeen = nextSeen;
-  entries.forEach((e) => showSeatSays(talkSeatKey(match, e), e.text, matchSayKey(e)));
-}
+const speechFeed = createSpeechBubbleFeed({ pageStartedAt, enqueue: showSeatSays, reset: hideAllSeatBubbles });
 
 /* Hints: ui-config's chat_read_only, notice_target_error and external_not_mirrored.
  * The match page has no chat input of its own, so the hint bar sits between the
@@ -1175,7 +1117,7 @@ async function initUiConfig() {
     console.warn("ui-config 拉取失败（按默认值继续）", err);
     return;
   }
-  if (!cfg || typeof cfg !== "object") return;
+  if (pageDisposed || !cfg || typeof cfg !== "object") return;
   if (cfg.agent_name) setPersonaName(cfg.agent_name);
   // mode "nori" 的座位是宿主 AI 本人（行动通知回合驱动），不是插件人设。
   if (cfg.host_agent_name) setHostAgentName(cfg.host_agent_name);
@@ -1245,13 +1187,19 @@ function renderMissing(msg) {
 
 /* 离页清理：销毁气泡排队器（清计时器与排队条目，避免离页后定时器继续跑） */
 function disposeChat() {
-  hideAllSeatBubbles();
+  pageDisposed = true;
+  conn?.destroy();
+  speechFeed.dispose();
   if (chatWin) {
     chatWin.destroy();
     chatWin = null;
   }
 }
 window.addEventListener("pagehide", disposeChat);
+// A bfcache restore needs a fresh connection and a new playback cutoff.
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted && pageDisposed) location.reload();
+});
 
 async function bootstrap() {
   if (!matchId) {
@@ -1263,11 +1211,13 @@ async function bootstrap() {
     try {
       await enterSpectator(matchId);
     } catch (err) {
+      if (pageDisposed) return;
       renderMissing(err.message);
       document.querySelector(".board-missing a")?.remove();
       return;
     }
   }
+  if (pageDisposed) return;
   initChatPanel();
   conn = new MatchConnection({
     matchId,
@@ -1279,14 +1229,18 @@ async function bootstrap() {
       toast(msg, "info");
       if (spectatorMode() && chatWin) chatWin.applyUiConfig({ chat_enabled: false });
     },
-    // 对局聊天的 agent 回复帧：交给聊天窗口追加（座位气泡不受影响）
     onAgentMessage: (frame) => {
-      if (chatWin) chatWin.onAgentMessage(frame);
+      if (!chatWin) return;
+      chatWin.onAgentMessage(frame);
+      speechFeed.applyFrame(frame);
     },
-    // WS 每次建连成功（含断线重连）后补拉聊天窗口：治愈断线期间漏掉的
-    // agent_message 帧（座位气泡走快照增量，本来就免疫断线）。
-    onLive: () => {
-      if (chatWin) chatWin.refresh();
+    // The connection applies its bootstrap snapshot before opening WS, so the
+    // coach anchor already exists. Reuse the panel's existing reconnect fetch.
+    onLive: async () => {
+      const panel = chatWin;
+      if (!panel) return;
+      const backfill = await panel.refresh();
+      if (chatWin === panel) speechFeed.applyBackfill(backfill);
     },
   });
   conn.start();

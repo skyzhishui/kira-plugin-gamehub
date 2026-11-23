@@ -61,6 +61,7 @@ from host.settings import Settings  # noqa: E402
 from host.store import MatchStore  # noqa: E402
 from host.web import PAGE_ACTOR, GamehubApi  # noqa: E402
 from room import RoomManager  # noqa: E402
+from tools_turn import play_tool_name, submit_play_from_actions  # noqa: E402
 
 _BATCHING_PATH = REPO_ROOT / "core" / "workflow" / "src" / "im" / "batching.py"
 _ALIAS = MAIN.__package__  # synthetic package the plugin ``main`` lives under
@@ -318,12 +319,85 @@ async def test_ended_room_replies_stay_in_their_room_after_new_room_opens(world)
         assert _texts(a_rows) == ["A 局还能继续吗？", "A 的回复"]
         assert _texts(b_rows) == ["B 的回复"]
         assert [r["role"] for r in a_rows] == ["player", "agent"]
+        assert "speech_source" not in a_rows[0]
+        assert a_rows[1]["speech_source"] == b_rows[0]["speech_source"] == "coach_reply"
 
         assert [f["text"] for f in ws_a.frames] == ["A 的回复"]
         assert [f["text"] for f in ws_b.frames] == ["B 的回复"]
     finally:
         _unsubscribe(a.match.id, ws_a)
         _unsubscribe(b.match.id, ws_b)
+
+
+async def test_agent_line_without_source_stays_unlabeled(world):
+    room = await _open_room(world)
+    match_id = room.match.id
+    ws = _subscribe(match_id)
+    try:
+        await world.runtime.record_agent_line(GAME_SID, "unlabeled line", match_id=match_id)
+
+        [frame] = ws.frames
+        [row] = (await world.api.chat_history(match_id=match_id))["data"]["messages"]
+        assert frame["type"] == "agent_message"
+        assert row["role"] == "agent"
+        assert row["text"] == frame["text"] == "unlabeled line"
+        assert row["id"] == frame["id"]
+        assert "speech_source" not in frame
+        assert "speech_source" not in row
+    finally:
+        _unsubscribe(match_id, ws)
+
+
+@pytest.mark.parametrize("store_fails", [False, True])
+async def test_chat_sources_survive_identical_text_and_storage_failure(
+    world, monkeypatch, store_fails,
+):
+    room = await _open_room(world)
+    match_id = room.match.id
+    text = "同一句话"
+    # Public input cannot label an ordinary player message as a match mirror.
+    sent = (await world.api.chat_send(
+        {"text": "问题", "match_id": match_id, "speech_source": "match_say"},
+    ))["data"]["message"]
+    assert "speech_source" not in sent
+    batch = _last_batch(world)
+
+    if store_fails:
+        async def fail_append(*args, **kwargs):
+            raise RuntimeError("store unavailable")
+
+        monkeypatch.setattr(world.store, "chat_append", fail_append)
+
+    async def submit(match, key, move, say, *, persist_say):
+        assert (match, key, move, say, persist_say) == (match_id, "grant", "H8", text, True)
+        return SimpleNamespace(ok=True)
+
+    ws = _subscribe(match_id)
+    try:
+        await _deliver_reply(world, batch, text)
+        grant = SimpleNamespace(match_id=match_id, key="grant", seat=1)
+        tag = SimpleNamespace(tag=SimpleNamespace(name=play_tool_name(match_id)), value="H8")
+        assert await submit_play_from_actions(
+            world.plugin, SimpleNamespace(submit_play=submit), grant,
+            [MessageChain([Text(text)]), tag], GAME_SID,
+        ) is True
+
+        expected_sources = ["coach_reply", "match_say"]
+        assert [f["type"] for f in ws.frames] == ["agent_message", "agent_message"]
+        assert _texts(ws.frames) == [text, text]
+        assert [f["speech_source"] for f in ws.frames] == expected_sources
+
+        rows = (await world.api.chat_history(match_id=match_id))["data"]["messages"]
+        assert rows[0] == sent
+        if store_fails:
+            assert rows[1:] == []
+            assert all("id" not in frame and "ts" not in frame for frame in ws.frames)
+        else:
+            assert [row["speech_source"] for row in rows[1:]] == expected_sources
+            for row, frame in zip(rows[1:], ws.frames, strict=True):
+                assert all(row[key] == frame[key] for key in ("id", "ts", "text", "speech_source"))
+    finally:
+        _unsubscribe(match_id, ws)
 
 
 # ----------------------------------------------------------------------

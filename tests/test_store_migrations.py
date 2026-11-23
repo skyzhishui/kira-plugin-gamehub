@@ -6,8 +6,8 @@ path users actually hit after a plugin update. One test walks the whole
 lifecycle; the rest pin the boundaries that must stay independent:
 
 - ``init()`` ALTERs ``gamehub_matches`` (adds ``mode_options_json`` /
-  ``resigned_seat``) and ``gamehub_chat_lines`` (adds ``match_id`` / ``uid``
-  back-filled with empty strings) and is idempotent across reopen;
+  ``resigned_seat``) and ``gamehub_chat_lines`` (adds ``match_id`` / ``uid`` /
+  ``speech_source``, back-filled with empty strings) and is idempotent across reopen;
 - a legacy row still loads, its resignation is preserved from the log, and a
   phantom ``status=active`` row is not resurrected by ``load_active``;
 - the chat window reads legacy lines and round-trips the new scoped columns;
@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from contextlib import closing
 
 from sqlalchemy import inspect as sa_inspect
 
@@ -41,7 +42,7 @@ from host.store import (
 )
 
 # Columns exactly as an older plugin version created them: no mode options and
-# no explicit resigned seat on matches; no match/uid scope on chat lines.
+# no explicit resigned seat on matches; no match/uid scope or source on chat lines.
 _LEGACY_MATCH_DDL = """
 CREATE TABLE gamehub_matches (
     match_id VARCHAR(64) NOT NULL,
@@ -168,7 +169,7 @@ async def test_legacy_file_upgrades_and_serves_the_full_lifecycle(tmp_path):
     _create_legacy_db(
         db_path,
         rows=[_legacy_row()],
-        chat_lines=[("player", "小白", "旧版留言", "2023-11-14 22:00:00.000000")],
+        chat_lines=[("agent", "小白", "旧版留言", "2023-11-14 22:00:00.000000")],
     )
     # Precondition: the legacy file really lacks the new columns.
     assert _legacy_columns(db_path, "gamehub_matches") == _LEGACY_MATCH_COLUMNS
@@ -181,7 +182,7 @@ async def test_legacy_file_upgrades_and_serves_the_full_lifecycle(tmp_path):
         assert {"mode_options_json", "resigned_seat"} <= await _open_columns(
             store, GamehubMatch.__tablename__
         )
-        assert {"match_id", "uid"} <= await _open_columns(
+        assert {"match_id", "uid", "speech_source"} <= await _open_columns(
             store, GamehubChatLine.__tablename__
         )
         assert _legacy_columns(db_path, "gamehub_matches") >= {
@@ -215,19 +216,22 @@ async def test_legacy_file_upgrades_and_serves_the_full_lifecycle(tmp_path):
         legacy = await store.chat_recent(10)
         assert [line["text"] for line in legacy] == ["旧版留言"]
         assert legacy[0]["match_id"] == "" and legacy[0]["uid"] == ""
+        assert set(legacy[0]) == {"id", "ts", "role", "match_id", "uid", "sender", "text"}
+        with closing(sqlite3.connect(db_path)) as conn:
+            assert conn.execute("SELECT speech_source FROM gamehub_chat_lines").fetchall() == [("",)]
 
         written = await store.chat_append(
-            "agent", "诺里", "新版回复", match_id="legacy-1", uid="qq:10001"
+            "agent", "诺里", "新版回复", match_id="legacy-1", uid="qq:10001",
+            speech_source="coach_reply",
         )
         assert written["match_id"] == "legacy-1" and written["uid"] == "qq:10001"
+        assert written["speech_source"] == "coach_reply"
 
         all_lines = await store.chat_recent(10)
         assert [line["text"] for line in all_lines] == ["旧版留言", "新版回复"]
         # Match scoping excludes the legacy unscoped line.
         scoped = await store.chat_recent(10, match_id="legacy-1")
-        assert [(line["text"], line["uid"]) for line in scoped] == [
-            ("新版回复", "qq:10001")
-        ]
+        assert scoped == [written]
     finally:
         await store.close()
 
@@ -242,9 +246,7 @@ async def test_legacy_file_upgrades_and_serves_the_full_lifecycle(tmp_path):
         )
         assert (await reopened.get("legacy-1")).resigned == 1
         assert (await reopened.get("post-migration")).version == match.version
-        assert [line["text"] for line in await reopened.chat_recent(10)] == [
-            "旧版留言", "新版回复"
-        ]
+        assert await reopened.chat_recent(10) == [legacy[0], written]
     finally:
         await reopened.close()
 

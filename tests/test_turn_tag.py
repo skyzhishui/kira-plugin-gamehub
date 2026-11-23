@@ -84,10 +84,12 @@ class _Runtime:
     """Duck-typed ``plugin._runtime`` capturing window-line writes."""
 
     def __init__(self) -> None:
-        self.lines: list[tuple[str, str]] = []
+        self.lines: list[tuple[str, str, str, str]] = []
 
-    async def record_agent_line(self, sid: str, text: str, *, match_id: str = "") -> None:
-        self.lines.append((sid, text))
+    async def record_agent_line(
+        self, sid: str, text: str, *, match_id: str, speech_source: str,
+    ) -> None:
+        self.lines.append((sid, text, match_id, speech_source))
 
 
 class _Event:
@@ -184,7 +186,7 @@ async def test_submit_extracts_tag_rides_say_stops_and_records():
     assert director.calls == [("m-tag", "grant-key", "K9", "堵你这里喵～", True)]
     assert director.notes == ["s1"]  # stands down a pending corrective nudge
     assert event.stopped is True  # A plan: the delivery tail is skipped
-    assert runtime.lines == [("s1", "堵你这里喵～")]  # window line via read model
+    assert runtime.lines == [("s1", "堵你这里喵～", "m-tag", "match_say")]
 
 
 async def test_say_is_truncated_and_persisted_with_the_move():
@@ -197,7 +199,7 @@ async def test_say_is_truncated_and_persisted_with_the_move():
     )
     assert director.calls[0][3] == "这是一句"
     assert director.calls[0][4] is True
-    assert runtime.lines == [("s1", "这是一句")]
+    assert runtime.lines == [("s1", "这是一句", "m-tag", "match_say")]
 
 
 async def test_say_limit_zero_means_unlimited_and_invalid_falls_back():

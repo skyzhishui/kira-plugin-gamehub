@@ -13,7 +13,8 @@
  *   and unit-tested.
  */
 
-import { api } from "./api.js";
+import { api } from "./api.js?v=k5";
+import { isCoachMatch } from "./mode.js";
 
 /* ---------------- 身份（插件 REST） ---------------- */
 
@@ -123,4 +124,77 @@ export function pickNewMatchSays(chatArr, seen, { practice = false, seats = [], 
     entries.push(e);
   }
   return { nextSeen, entries };
+}
+
+export const COACH_SEAT = -1;
+const COACH_BACKFILL_MAX_AGE_MS = 10_000;
+
+/** Feed seat queues from authoritative sources, never from matching text.
+ * The first snapshot only seeds the Match.chat watermark. Chat-window mirrors
+ * are never bubble inputs, even if the authoritative say has been truncated. */
+export function createSpeechBubbleFeed({
+  enqueue,
+  reset = () => {},
+  now = () => performance.now(),
+  pageStartedAt = now(),
+} = {}) {
+  let match = null;
+  let seen = new Set();
+  let anonymous = 0;
+  let disposed = false;
+
+  function applyMatch(nextMatch) {
+    if (disposed || !nextMatch?.id) return;
+    const first = match?.id !== nextMatch.id;
+    match = nextMatch;
+    const rows = Array.isArray(match.chat) ? match.chat : [];
+    if (first) {
+      seen = new Set(rows.map(matchSayKey).filter(Boolean));
+      reset();
+      return;
+    }
+    const delta = pickNewMatchSays(rows, seen, {
+      seats: match.seats,
+      allowSeat: (index, seat, entry) => entry.by === "host"
+        || (!!seat && seat.kind !== "human" && index !== match.me),
+    });
+    seen = delta.nextSeen;
+    for (const row of delta.entries) {
+      const text = String(row.text ?? "").trim();
+      const seat = row.by === "host" ? COACH_SEAT : Number(row.seat);
+      if (text && Number.isInteger(seat)) enqueue(seat, text, matchSayKey(row));
+    }
+  }
+
+  function enqueueCoachReply(row, { persisted = false, serverNowMs, maxAgeMs } = {}) {
+    if (disposed || !isCoachMatch(match) || row?.speech_source !== "coach_reply") return;
+    const text = String(row.text ?? "").trim();
+    const id = String(row.id ?? "").trim();
+    if (!text) return;
+    if (persisted) {
+      if (row.role !== "agent" || !id || !Number.isFinite(row.ts) || row.ts <= 0) return;
+      const ageMs = serverNowMs - row.ts;
+      if (!(ageMs >= 0 && ageMs <= maxAgeMs)) return;
+    }
+    enqueue(COACH_SEAT, text, id ? `coach:${id}` : `coach-anon:${++anonymous}`);
+  }
+
+  return {
+    applyMatch,
+    applyFrame(frame) {
+      if (frame?.type === "agent_message") enqueueCoachReply(frame);
+    },
+    applyBackfill({ rows, serverNowMs } = {}) {
+      if (disposed || !Array.isArray(rows) || !Number.isSafeInteger(serverNowMs) || serverNowMs <= 0) return;
+      // Compare timestamps on the server clock; the visit clock only caps the age.
+      const maxAgeMs = Math.min(COACH_BACKFILL_MAX_AGE_MS, now() - pageStartedAt);
+      for (const row of rows) enqueueCoachReply(row, { persisted: true, serverNowMs, maxAgeMs });
+    },
+    dispose() {
+      disposed = true;
+      match = null;
+      seen.clear();
+      reset();
+    },
+  };
 }

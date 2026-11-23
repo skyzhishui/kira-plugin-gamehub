@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -110,7 +111,12 @@ async def test_temporary_identity_scoped_history_chat_and_expiry(spectator, monk
     message = (await response.json())["data"]["message"]
     assert message["role"] == "spectator" and message["sender"] == "观众甲"
     assert calls[-1][0] == uid and calls[-1][3]["role"] == "spectator"
+    before_ms = int(time.time() * 1000)
     history = await client.get(f"{base}/chat?match_id={match_id}", headers=headers)
+    assert history.status == 200
+    server_now_ms = (await history.json())["data"]["server_now_ms"]
+    assert type(server_now_ms) is int
+    assert before_ms <= server_now_ms <= int(time.time() * 1000)
     assert "other match secret" not in await history.text()
     assert (await client.post(f"{base}/chat?match_id={match_id}", headers=headers, json={"text": "again"})).status == 429
     ws = await client.ws_connect(f"/ws/plugin/kira-plugin-gamehub/matches/{match_id}/ws?access={identity['credential']}")

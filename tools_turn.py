@@ -366,7 +366,7 @@ async def submit_play_from_actions(
     record = getattr(runtime, "record_agent_line", None)
     if callable(record) and say:
         try:
-            await record(str(sid or ""), say, match_id=grant.match_id)
+            await record(str(sid or ""), say, match_id=grant.match_id, speech_source="match_say")
         except Exception:  # noqa: BLE001 - the window line must not block the stop
             logger.debug("gamehub: window line record failed", exc_info=True)
     # Stop the reply: the agent loop ends, the delivery tail is skipped and

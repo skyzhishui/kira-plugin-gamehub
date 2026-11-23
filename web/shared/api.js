@@ -8,7 +8,7 @@
  *   握手只认 query（token=宿主口令，t=座位口令），浏览器 WebSocket 无法带请求头
  */
 
-import { spectatorMode, spectatorCredential } from "./spectator.js?v=k4";
+import { spectatorMode, spectatorCredential } from "./spectator.js?v=k5";
 
 export const PLUGIN_ID = "kira-plugin-gamehub";
 export const API_BASE = `/api/plugin/${PLUGIN_ID}`;
@@ -162,12 +162,14 @@ export class MatchConnection {
 
   /** 拉一次快照（不动 WS）。口令无效时降级观战重试一次。 */
   async pullSnapshot() {
+    if (this.stopped) return;
     const token = this.getToken();
     const q = token ? `?t=${encodeURIComponent(token)}` : "";
     try {
       const data = await api(`/matches/${encodeURIComponent(this.matchId)}${q}`);
-      this.onMatch(data && data.match);
+      if (!this.stopped) this.onMatch(data && data.match);
     } catch (err) {
+      if (this.stopped) return;
       if (token && (err.status === 400 || err.status === 401 || err.status === 403)) {
         this._dropToken(err.message);
         return this.pullSnapshot();
@@ -241,7 +243,6 @@ export class MatchConnection {
     } else if (frame.type === "error") {
       this.onError(new ApiError(frame.message || "服务器返回错误", 0, frame.code || ""));
     } else if (frame.type === "agent_message" || frame.type === "chat_message") {
-      // 对局聊天窗口的 agent 回复：与座位气泡（match.chat）互不影响
       this.onAgentMessage(frame);
     }
     // 其余帧类型忽略（向前兼容）
