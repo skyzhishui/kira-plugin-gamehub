@@ -17,6 +17,7 @@ import importlib.util
 import logging
 import re
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -462,8 +463,8 @@ def create_match(opts: NewMatchOptions) -> Match:
     if any(s.kind == "bot" for s in opts.seats) and not _has_bot(mod):
         raise ValueError(f"{mod.name['zh']}没有 bot 座位。")
     mode_options = dict(opts.mode_options or {})
-    if opts.kind == "doudizhu" and "lineup" in mode_options:
-        _table_mode_options(mode_options, strict=True)
+    if opts.kind == "doudizhu":
+        mode_options = _table_mode_options(mode_options, strict=True)
     seats = [
         SeatInfo(
             kind=s.kind,
@@ -573,13 +574,17 @@ def status_of(match: Match) -> MatchStatus:
         )
     try:
         outcome = mod.outcome(match.state)
-        waiting_on = [] if outcome is not None else mod.waiting_on(match.state)
+        if outcome is None:
+            waiting = mod.waiting_on(match.state)
+            if isinstance(waiting, (Mapping, str, bytes, bytearray)):
+                return _damaged_status(match, "waiting_on 席位非法")
+            waiting_on = list(waiting)
     except Exception:  # noqa: BLE001 - 坏快照（合法 JSON 缺键）不炸读取路径
         return _damaged_status(match, "状态派生失败（快照缺键/结构不符）", exc_info=True)
-    if outcome is None and not _seats_in_range(waiting_on, total):
-        return _damaged_status(match, "waiting_on 席位非法")
     if outcome is None:
-        return MatchStatus(waiting_on=list(waiting_on), outcome=None, result_text=None)
+        if not _seats_in_range(waiting_on, total):
+            return _damaged_status(match, "waiting_on 席位非法")
+        return MatchStatus(waiting_on=waiting_on, outcome=None, result_text=None)
     if not _valid_outcome(outcome, total):
         return _damaged_status(match, "胜负裁决无效")
     if outcome.text == DAMAGED_RESULT:
@@ -856,7 +861,7 @@ def view_match(match: Match, viewer: Seat | None) -> dict[str, Any]:
     status = status_of(match)
     # UI / SSE 规范模式选项（与 GET /mode 同源）；旧局按座位/kind 读时回填。
     modes = _host_module("modes")
-    mode_options = modes.options_of(match) if modes else dict(match.mode_options or {})
+    mode_options = modes.options_of(match) if modes is not None else {}
     resigned = _resignation(match)
 
     return {
@@ -1045,7 +1050,9 @@ def _merged_recent_lines(
     - 房间尾部中未被镜像覆盖的行追加在末尾，保证选中的房间行一定可见；
     - 外部名称/文本经 ``_clean_external`` 归一；总量按 ``GROUP_VIEW_LIMIT`` 截取。
     """
-    room_tail = list(match.chat[-chat_limit:]) if chat_limit > 0 else []
+    if chat_limit <= 0:
+        return []
+    room_tail = list(match.chat[-chat_limit:])
 
     def room_line(c: Any) -> str:
         who = f"{names[c.seat]} (you)" if c.seat == seat else names[c.seat]
@@ -1117,6 +1124,7 @@ def agent_view_text(
     The include flags let callers move stable rules, move syntax and player
     instructions into a reusable prefix while keeping dynamic seat labels,
     turn status, the position and public chat in the snapshot.
+    A non-positive ``chat_limit`` omits both room and group chat.
     """
     mod = _module_or_none(match.kind)
     status = status_of(match)

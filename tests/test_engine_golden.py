@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from collections import Counter
 from dataclasses import asdict, replace
 from importlib import import_module
@@ -89,12 +90,12 @@ def test_complete_replay(path):
         assert digest(match.state) == state_digest, (i, seat, move)
         assert len(match.log) == i and match.version == i + 1
 
-        # Actually resume from a JSON snapshot on every step; mode metadata can
-        # normalize on the first DDZ read and is not part of the state digest.
+        # Resume from a JSON snapshot on every step, including mode metadata.
         snapshot = match.to_dict()
         match = engine.Match.from_dict(json.loads(canonical(snapshot)))
         assert match.state == snapshot["state"]
         assert match.to_dict()["log"] == snapshot["log"]
+        assert match.mode_options == snapshot["mode_options"]
         if str(i) in checkpoints:
             checkpoint = checkpoints[str(i)]
             seen_checkpoints.add(str(i))
@@ -217,6 +218,91 @@ def test_bad_lineup_loads_from_seat_kinds_but_cannot_be_written():
     assert engine.view_match(match, None)["mode_options"] == match.mode_options
     with pytest.raises(ValueError, match="阵容"):
         new_match("doudizhu", kinds=kinds, mode_options=bad)
+
+
+@pytest.mark.parametrize("lineup,drivers,delegation", [
+    ("agent_bot", ["human", "agent", "bot"], True),
+    ("nori_bot", ["human", "turn", "bot"], False),
+    (None, ["human", "turn", "agent"], False),
+])
+def test_new_doudizhu_mode_options_use_the_snapshot_contract(lineup, drivers, delegation):
+    raw = {"delegation": True, "seat_drivers": ["invalid"], "private": "do not persist"}
+    if lineup is not None:
+        raw["lineup"] = lineup
+    kinds = ["human", *("bot" if driver == "bot" else "ai" for driver in drivers[1:])]
+    match = new_match("doudizhu", kinds=kinds, mode_options=raw)
+    snapshot = json.loads(canonical(match.to_dict()))
+    options = snapshot["mode_options"]
+    assert options["schema"] == 2
+    assert options["lineup"] == (lineup or "nori_agent")
+    assert options["seat_drivers"] == drivers
+    assert options["delegation"] is delegation
+    assert "private" not in options and raw["seat_drivers"] == ["invalid"]
+    assert engine.Match.from_dict(snapshot).mode_options == options
+    assert engine.view_match(match, None)["mode_options"] == options
+
+
+def test_malformed_board_mode_options_keep_the_view_renderable():
+    limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    if not limit:
+        pytest.skip("interpreter does not limit integer string conversion")
+    match = new_match("gomoku", kinds=["human", "ai"], mode_options={
+        "mode": 10 ** limit,
+        "difficulty": {"private": "do not expose"},
+        "driver": ["turn"],
+        "level": "advanced",
+    })
+    projection = engine.view_match(match, 0)
+    assert projection["mode_options"] == {
+        "mode": "nori", "role": "opponent", "driver": "turn", "difficulty": "",
+        "delegation": False, "level": "advanced",
+    }
+    assert projection["status"]["waitingOn"] == [0]
+
+
+def test_malformed_doudizhu_lineup_recovers_without_echoing_nested_data(caplog):
+    snapshot = new_match("doudizhu", kinds=["human", "ai", "bot"]).to_dict()
+    snapshot["mode_options"] = json.loads('{"lineup":[{"private":"do not echo"}]}')
+    match = engine.Match.from_dict(snapshot)
+    options = engine.view_match(match, None)["mode_options"]
+    assert options["lineup"] == "nori_bot"
+    assert "do not echo" not in canonical(options)
+    assert "<list>" in caplog.text and "do not echo" not in caplog.text
+
+
+def test_view_omits_raw_mode_options_when_normalization_is_unavailable(monkeypatch):
+    match = new_match("gomoku", mode_options={"private": "do not expose"})
+    match_module = import_module(f"{PREFIX}engine.match")
+    monkeypatch.setattr(match_module, "_host_module", lambda name: None)
+    assert engine.view_match(match, 0)["mode_options"] == {}
+
+
+def test_waiting_on_iterables_are_materialized_and_validated(monkeypatch):
+    match = new_match("gomoku")
+    module = engine.games.get(match.kind)
+
+    monkeypatch.setattr(module, "waiting_on", lambda state: iter([1]))
+    expect_status(match, [1], None)
+
+    def broken_waiting(state):
+        yield 0
+        raise RuntimeError("iteration failed")
+
+    for waiting in (broken_waiting, lambda state: iter([True]), lambda state: {0: "invalid"}):
+        monkeypatch.setattr(module, "waiting_on", waiting)
+        expect_status(match, [], {"winners": [], "text": "对局数据损坏"})
+
+
+@pytest.mark.parametrize("chat_limit", [0, -1, 1])
+def test_chat_limit_can_disable_room_and_group_prompt_text(chat_limit):
+    match = new_match("gomoku")
+    said = engine.apply_match_action(match, 0, {"type": "say", "text": "room line"}, 1001)
+    assert said.ok
+    prompt = engine.agent_view_text(said.match, 0, chat_limit=chat_limit, group_messages=[
+        {"role": "player", "sender": "Group player", "text": "group line"},
+    ], threat_analysis=False)
+    for text in ("Recent messages:", "room line", "group line"):
+        assert (text in prompt) == (chat_limit > 0)
 
 
 def test_doudizhu_short_anti_spring_from_validated_endgame_snapshot():

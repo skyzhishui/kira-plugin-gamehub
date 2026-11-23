@@ -110,13 +110,14 @@ def _table_options(raw: Any, *, seats: Any = None, strict: bool = True) -> dict[
         if strict:
             raise ValueError("不支持的斗地主阵容")
         # Persisted bad lineup: normalise to a playable default, never crash a
-        # read path and never accept it silently (one warning per bad value).
-        lineage = f"{lineup!r}->{fallback}"
+        # read path. Bound the diagnostic and never stringify malformed objects.
+        label = repr(lineup[:80]) if isinstance(lineup, str) else f"<{type(lineup).__name__}>"
+        lineage = f"{label}->{fallback}"
         if lineage not in _warned_lineups:
             if len(_warned_lineups) >= 256:
                 _warned_lineups.clear()
             _warned_lineups.add(lineage)
-            logger.warning("斗地主阵容 %r 非法，按 %s 读取", lineup, fallback)
+            logger.warning("斗地主阵容 %s 非法，按 %s 读取", label, fallback)
         lineup = fallback
     drivers = list(LINEUPS[lineup])
     nori = next((i for i, driver in enumerate(drivers) if driver == "turn"), None)
@@ -177,6 +178,11 @@ def _seats_of(match_or_seats: Any) -> list[Any]:
 
 def _has_kind(seats: list[Any], kind: str) -> bool:
     return any(getattr(s, "kind", "") == kind for s in seats)
+
+
+def _option_text(value: Any) -> str:
+    # Do not stringify malformed option values, which may be nested JSON.
+    return value.strip().lower() if isinstance(value, str) else ""
 
 
 def _supports_turn_driver(kind: str | None) -> bool:
@@ -243,7 +249,7 @@ def normalize_mode_options(
     # S2（turn 驱动/行动通知回合）按能力声明生效，不写死具体棋种。
     s2_kind = _supports_turn_driver(kind)
 
-    raw_mode = str((source or {}).get("mode") or "").strip().lower()
+    raw_mode = _option_text((source or {}).get("mode"))
     if raw_mode not in (MODE_NORI, MODE_BOT):
         # 旧数据回填：bot 座位局是陪练局；ai 座位局是宿主主 agent 局。
         raw_mode = MODE_BOT if (has_bot and not has_ai) else MODE_NORI
@@ -251,11 +257,11 @@ def normalize_mode_options(
 
     role = ROLE_OPPONENT if mode == MODE_NORI else ROLE_TEAMMATE
 
-    raw_diff = str((source or {}).get("difficulty") or "").strip().lower()
+    raw_diff = _option_text((source or {}).get("difficulty"))
     if raw_diff not in _DIFFS:
         raw_diff = ""
 
-    raw_driver = str((source or {}).get("driver") or "").strip().lower()
+    raw_driver = _option_text((source or {}).get("driver"))
     if raw_driver not in _DRIVERS:
         # 缺驱动：
         # - legacy（无选项行）：ai 座位局按历史行为回退——**声明
