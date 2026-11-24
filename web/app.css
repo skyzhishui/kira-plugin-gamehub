@@ -2783,6 +2783,267 @@ a.go:hover::after { transform: translateX(2px); }
   .rv-meta { padding: 0; }
 }
 
+/* ================= 国际象棋（games/chess 专属；页面只提供挂载槽） =================
+ *
+ * 棋盘：canvas 自绘 8×8 玻璃盘（浅冰蓝浅格 + 天空蓝深格），棋子用内部图像服务
+ * 生成的 12 枚套装图；图未就绪时用文字棋子占位，加载完成自动重绘。
+ * 信息条与黑白棋同纪律：两行固定高度，状态（轮到你/对手/将军/终局）切换时
+ * 棋盘绝不位移。升变选择器是棋盘内的浮层，只产出动作字符串，不实现规则。 */
+
+:root {
+  --ch-light: #f2f9ff;
+  --ch-dark: #9dc8e8;
+  --ch-frame: #ffffff;
+  --ch-coord-on-light: rgba(70, 110, 145, 0.6);
+  --ch-coord-on-dark: rgba(255, 255, 255, 0.85);
+  --ch-last: rgba(226, 168, 246, 0.32);
+  --ch-check: rgba(245, 127, 143, 0.82);
+  --ch-select: rgba(93, 185, 245, 0.34);
+}
+
+html.dark {
+  --ch-light: #2c4a70;
+  --ch-dark: #152236;
+  --ch-frame: #1a2947;
+  --ch-coord-on-light: rgba(200, 220, 245, 0.55);
+  --ch-coord-on-dark: rgba(220, 235, 255, 0.72);
+  --ch-last: rgba(229, 163, 255, 0.24);
+  --ch-check: rgba(255, 132, 150, 0.85);
+  --ch-select: rgba(77, 166, 255, 0.32);
+}
+
+.board-canvas.ch-board {
+  background: var(--ch-light);
+  border-color: var(--ch-frame);
+  border-radius: 20px;
+}
+
+.ch-meta {
+  width: 100%;
+  /* 与棋盘同宽：宽屏下棋盘按短边收到 ≤560，窄屏按容器宽（不溢出） */
+  max-width: min(100%, 560px);
+  margin: 0 auto;
+  height: 46px;
+  padding: 0 2px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.ch-counts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 20px;
+  min-width: 0;
+}
+
+.ch-you {
+  flex: none;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px dashed var(--line-hover);
+  border-radius: 999px;
+  color: var(--sky-dark);
+  font-size: 10.5px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.ch-you.spectate { color: var(--faint); border-color: var(--line); }
+
+.ch-turn {
+  flex: none;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--chip-bg);
+  color: var(--ink);
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.ch-turn.over { color: var(--faint); }
+
+.ch-round {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.ch-material {
+  margin-left: auto;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--pink-deep);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 第二行（将军/最后一手/易位权）：高度恒定；无内容时留白，不塌高度 */
+.ch-note {
+  height: 18px;
+  line-height: 18px;
+  font-size: 11.5px;
+  color: var(--faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: color 0.2s ease;
+}
+.ch-note.check { color: var(--bad); font-weight: 700; }
+.ch-note.over { color: var(--ink); font-weight: 600; }
+.ch-note.typing { color: var(--sky-dark); font-family: var(--font-mono); font-weight: 600; }
+
+/* 升变选择器：贴着落点的毛玻璃浮层；默认高亮「后」，键盘左右切换、回车确认，
+ * Esc 关闭并把焦点还给棋盘。面板只产出带后缀的 UCI 字符串。 */
+.ch-promo {
+  position: absolute;
+  z-index: 6;
+  transform: translate(-50%, -50%);
+  width: min(calc(100% - 16px), 268px);
+  padding: 10px 12px 8px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.86);
+  -webkit-backdrop-filter: blur(12px) saturate(1.2);
+  backdrop-filter: blur(12px) saturate(1.2);
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  box-shadow: var(--shadow-hover);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  animation: ch-promo-in 0.18s cubic-bezier(0.2, 0.9, 0.3, 1.1) both;
+}
+html.dark .ch-promo {
+  background: rgba(20, 32, 58, 0.9);
+  border-color: rgba(130, 190, 255, 0.3);
+}
+
+@keyframes ch-promo-in {
+  from { opacity: 0; transform: translate(-50%, -48%) scale(0.94); }
+}
+
+.ch-promo-title {
+  margin: 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.ch-promo-row {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+}
+
+.ch-promo-btn {
+  appearance: none;
+  width: 54px;
+  height: 58px;
+  padding: 3px 2px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--chip-bg);
+  color: var(--ink);
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.ch-promo-btn:hover { transform: translateY(-1px); border-color: var(--line-hover); }
+.ch-promo-btn.on {
+  border-color: var(--pink-deep);
+  box-shadow: 0 0 0 2px var(--pink-soft);
+}
+.ch-promo-btn:focus-visible { outline: 2px solid var(--sky-dark); outline-offset: 2px; }
+
+.ch-promo-pic { width: 34px; height: 34px; object-fit: contain; }
+.ch-promo-glyph { font-size: 25px; line-height: 34px; }
+.ch-promo-name { font-size: 10.5px; line-height: 12px; color: var(--ink-soft); }
+
+.ch-promo-text {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ch-promo-label {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.ch-promo-input {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--white);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.ch-promo-input:focus-visible { outline: 2px solid var(--sky-dark); outline-offset: 1px; }
+.ch-promo-input[aria-invalid="true"] { border-color: var(--bad); }
+
+.ch-promo-send {
+  appearance: none;
+  flex: none;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--line-hover);
+  border-radius: 9px;
+  background: var(--sky-pale);
+  color: var(--sky-dark);
+  font-size: 11px;
+  cursor: pointer;
+}
+.ch-promo-send:hover { background: var(--sky-pale-2); }
+
+.ch-promo-cancel {
+  appearance: none;
+  align-self: center;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--faint);
+  font-size: 11px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ch-promo { animation: none; }
+  .ch-promo-btn { transition: none; }
+}
+
+@media (max-width: 480px) {
+  .ch-counts { gap: 5px; }
+  .ch-you, .ch-turn { padding: 0 6px; font-size: 10px; }
+  .ch-meta { padding: 0; }
+  .ch-promo { padding: 9px 10px 7px; gap: 7px; }
+  .ch-promo-btn { width: 48px; height: 54px; }
+  .ch-promo-pic { width: 30px; height: 30px; }
+}
+
 /* ================= 三人桌（斗地主：games/doudizhu 专属；页面只提供挂载槽） =================
  *
  * 座位卡：三列等宽，头像在左 + 剩余张数角标；身份片（地主/农民/叫分中）与
@@ -3489,10 +3750,12 @@ html.dark .dz-card.red { color: #e11d48; }
   .status-line { min-height: 22px; font-size: 16px; }
   .level-row { min-height: 26px; margin-top: 0; }
   .board-meta .rv-meta { max-width: min(100%, 720px); height: 36px; }
+  .board-meta .ch-meta { max-width: min(100%, 760px); height: 40px; }
   .board-skel { width: min(76%, 520px); }
 }
 
 @media (min-width: 1500px) {
   .board-meta .rv-meta { max-width: min(100%, 840px); }
+  .board-meta .ch-meta { max-width: min(100%, 880px); }
   .board-skel { width: min(78%, 620px); }
 }

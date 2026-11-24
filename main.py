@@ -1,4 +1,4 @@
-"""KiraAI Game Hub plugin — gomoku, reversi and doudizhu.
+"""KiraAI Game Hub plugin — gomoku, reversi, chess and doudizhu.
 
 The game engine lives in ``engine/`` (host-independent). This module only wires
 KiraAI extension points:
@@ -49,7 +49,7 @@ GAME_NEW_PARAMS: dict[str, Any] = {
     "properties": {
         "kind": {
             "type": "string",
-            "description": "gomoku（五子棋，默认）、reversi（黑白棋）、doudizhu（斗地主）",
+            "description": "gomoku（五子棋，默认）、reversi（黑白棋）、chess（国际象棋）、doudizhu（斗地主）",
         },
         "mode": {
             "type": "string",
@@ -80,8 +80,8 @@ GAME_NEW_PARAMS: dict[str, Any] = {
         "hands": {"type": "integer", "enum": [1, 3, 6], "description": "斗地主局数，默认 1"},
         "level": {
             "type": "string",
-            "enum": ["beginner", "intermediate", "advanced"],
-            "description": "五子棋/黑白棋难度：初级无分析，中级带坐标分析（默认），高级另加推荐",
+            "enum": list(modes.LEVELS),
+            "description": "五子棋/黑白棋/国际象棋难度：初级无分析，中级带坐标分析（默认），高级另加推荐",
         },
     },
     "additionalProperties": False,
@@ -269,7 +269,7 @@ class GamehubPlugin(BasePlugin):
     @register.tool(
         name="game_list",
         description=(
-            "列出可玩的游戏（五子棋、黑白棋、斗地主）与走子写法。"
+            "列出可玩的游戏（五子棋、黑白棋、国际象棋、斗地主）与走子写法。"
             "用户问「能玩什么」「有哪些游戏」「怎么走子」时使用。"
         ),
         params=_EMPTY_PARAMS,
@@ -280,9 +280,9 @@ class GamehubPlugin(BasePlugin):
     @register.tool(
         name="game_new",
         description=(
-            "开始一局游戏（五子棋、黑白棋、斗地主）。用户说「来一局」「下棋」「斗地主」"
-            "时使用。默认五子棋，也可用 kind=reversi 开黑白棋。默认与当前宿主 AI 对战"
-            "（她的走子由行动通知回合驱动）；opponent=bot 是规则陪练；"
+            "开始一局游戏（五子棋、黑白棋、国际象棋、斗地主）。用户说「来一局」「下棋」「斗地主」"
+            "时使用。默认五子棋，也可用 kind=reversi 开黑白棋、kind=chess 开国际象棋。"
+            "默认与当前宿主 AI 对战（她的走子由行动通知回合驱动）；opponent=bot 是规则陪练；"
             "difficulty=advanced 会让插件 game_agent 作为对手。同一时间只能有一局未结束；"
             "若已有对局会直接返回该局，不会新建。"
         ),

@@ -447,6 +447,15 @@ function normalizeKind(v) {
   return String(v == null ? "" : v).trim().toLowerCase();
 }
 
+/** 三档等级是否对该局开放：优先 MatchView.supports_levels（后端能力声明，
+ * 国际象棋因此自动出现）；旧后端/旧快照缺字段时按 LEGACY_TURN_KINDS 保守回落。
+ * 陪练局/终局是否展示由调用方叠加 levelVisible / 对局状态。 */
+export function supportsLevels(match) {
+  if (!match || typeof match !== "object") return false;
+  if (typeof match.supports_levels === "boolean") return match.supports_levels;
+  return LEGACY_TURN_KINDS.has(normalizeKind(match.kind));
+}
+
 /** UI 内部只区分 nori（宿主主 agent 是对手）/ practice（宿主主 agent 是队友）；后端 "bot" 模式
  * 即陪练局（modes.MODE_BOT），一并归一为 "practice"。 */
 export function normalizeMode(v) {
@@ -617,15 +626,28 @@ export function canDelegate(match) {
 
 const SEAT_FALLBACK_NAMES = ["黑方", "白方"];
 
+/** 座位执色标签：优先本局 labels（棋盘类 seat_labels，如国际象棋 seat 0=白方），
+ * 缺席再按传统棋色（seat 0=黑方）。返回短标签，直接用于座位名兜底与日志。 */
+export function seatLabelOf(labels, index) {
+  const list = Array.isArray(labels) ? labels : [];
+  const label = list[index] == null ? "" : String(list[index]).trim();
+  if (label) return label;
+  return SEAT_FALLBACK_NAMES[index] || `座位 ${(index || 0) + 1}`;
+}
+
 /** 座位展示名：服务端下发的真实名字优先，绝不再按模式强行改写；名字缺席时，
- * 陪练局进阶对手座位兜底「对手」、规则陪练座位兜底「陪练」，其余按棋色兜底。
+ * 陪练局进阶对手座位兜底「对手」、规则陪练座位兜底「陪练」，其余先按本局
+ * seat_labels（国际象棋 seat 0=白方，与通用棋色相反），再按棋色兜底。
  * 人设本人局（含 legacy ai 座位局）同样保持服务端名字。防冒充由头像归属保证：
  * 陪练局人设头像只进队友区，绝不挂对手位。 */
-export function seatDisplay(seat, index, practice) {
+export function seatDisplay(seat, index, practice, labels) {
   const name = seat && seat.name != null ? String(seat.name).trim() : "";
   if (name) return name;
   if (practice && seat && seat.kind === "bot") return "陪练";
   if (practice && seat && seat.kind === "ai") return "对手";
+  const list = Array.isArray(labels) ? labels : [];
+  const label = list[index] == null ? "" : String(list[index]).trim();
+  if (label) return label;
   return SEAT_FALLBACK_NAMES[index] || `座位 ${(index || 0) + 1}`;
 }
 

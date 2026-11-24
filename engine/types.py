@@ -118,6 +118,7 @@ class GameModule(ABC):
     # 是否支持「行动通知回合」驱动（S2 turn driver）。默认 False：未知/未
     # 声明能力的游戏保守走旧的 game_agent 路径，不会继承棋类 S2 语义。
     supports_turn_driver: bool = False
+    supports_levels: bool = False
 
     @abstractmethod
     def create(self, ctx: CreateContext) -> Any: ...

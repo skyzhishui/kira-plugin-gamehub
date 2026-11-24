@@ -154,9 +154,9 @@ def test_recommendation_text_gates_on_level_kind_and_turn():
     assert text.startswith("Bot top-3 recommendations")
     assert "1. " in text
 
-    # Kind: only the two ranked board games have a recommendation surface.
+    # Kind: games without the level capability have no recommendation surface.
     advanced = _with_level(match, "advanced")
-    for kind in ("doudizhu", "chess", "unknown"):
+    for kind in ("doudizhu", "unregistered-test-game"):
         assert assistance.recommendation_text(replace(advanced, kind=kind), 0) == ""
 
     # Turn: seat 1 does not move first on a fresh gomoku board.

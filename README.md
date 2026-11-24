@@ -1,9 +1,10 @@
 # kira-plugin-gamehub
 
-KiraAI game center plugin: gomoku (五子棋), reversi (黑白棋), doudizhu (斗地主).
+KiraAI game center plugin: gomoku (五子棋), reversi (黑白棋), chess (国际象棋), doudizhu (斗地主).
 
 - Chat-side: play against the host AI, ask for the board, resign.
-- WebUI: lobby + live match page (gomoku / reversi / doudizhu).
+- WebUI: lobby + live match page (gomoku / reversi / chess / doudizhu).
+- Chess: white moves first; play on the board or use UCI (`e2e4`, `e7e8n`) or SAN (`Nf3`, `O-O`) with the game tools. The host and sparring agent receive text board state and use the same three assistance levels.
 - Invite-only spectators can watch an active match and, if match chat is enabled,
   join its chat without a KiraAI account or player seat.
 - Seats can be driven by the rule bot, the plugin `game_agent`, or a notice-driven turn of the host agent.
@@ -26,7 +27,7 @@ The plugin then appears in the WebUI sidebar as **游戏中心 / Game Hub**.
 | Path | Purpose |
 |---|---|
 | `main.py` | Plugin lifecycle, chat tools and hooks, page/API/WS registration, adapter provisioning |
-| `engine/` | Host-independent game logic (gomoku / reversi / doudizhu) |
+| `engine/` | Host-independent game logic (gomoku / reversi / chess / doudizhu) |
 | `room.py` | Authoritative in-memory match state |
 | `modes.py` | Pure mode / role / driver helpers (`nori` vs `bot`, `turn`/`agent`/`bot` drivers) |
 | `director.py` | Notice-driven turn director, grants and watchdog |

@@ -68,11 +68,12 @@ def _match(
     *,
     now: int = 1000,
     human: str = "Alice",
+    kind: str = "gomoku",
 ) -> object:
     match = create_match(
         NewMatchOptions(
             id=match_id,
-            kind="gomoku",
+            kind=kind,
             seats=[
                 NewSeat(kind="human", token="t0", name=human),
                 NewSeat(kind="ai", token="t1", name="诺里"),
@@ -333,6 +334,23 @@ def test_full_payload_threat_toggle_is_independent() -> None:
     assert "局面分析（仅信息参考" not in block
     assert games.get("gomoku").rules in block
     assert "最近 6 手：" in block
+
+
+def test_chess_context_follows_level_instead_of_legacy_toggle() -> None:
+    match = _match("m-chess", [(0, "e2e4")], kind="chess")
+    plugin = _Plugin([_room(match)])
+    plugin.settings = SimpleNamespace(turn_threat_analysis_enabled=True)
+    match.mode_options["level"] = "beginner"
+    block = game_context.build_game_state_context(plugin, "s1")
+    assert games.get("chess").rules in block
+    assert "局面分析（仅信息参考" not in block
+    assert "Bot top-3 recommendations" not in block
+
+    plugin.settings.turn_threat_analysis_enabled = False
+    match.mode_options["level"] = "advanced"
+    block = game_context.build_game_state_context(plugin, "s1")
+    assert "局面分析（仅信息参考" in block
+    assert "Bot top-3 recommendations" in block
 
 
 # ----------------------------------------------------------------------

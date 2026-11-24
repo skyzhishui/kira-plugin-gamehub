@@ -9,10 +9,10 @@
  * 人设名可配置：/games 的 agent_name 决定 game_agent 渲染成什么名字（默认配置标识 nori）。
  */
 
-import { api, readSessionToken, writeSessionToken, PLUGIN_ID } from "./shared/api.js?v=k5";
+import { api, readSessionToken, writeSessionToken, PLUGIN_ID } from "./shared/api.js?v=k6";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
-import { fetchIdentity, saveIdentity } from "./shared/chat.js?v=k5";
+import { fetchIdentity, saveIdentity } from "./shared/chat.js?v=k6";
 import {
   parseActiveMatches,
   isControllable,
@@ -49,6 +49,8 @@ import {
   noriSeatOf,
   turnSeatOf,
   seatDisplay,
+  supportsLevels,
+  modeHint,
   AGENT_AVATAR_URL,
 } from "./shared/mode.js";
 import { cardCoverCandidates } from "./games/registry.js";
@@ -261,15 +263,15 @@ function opponentName(match) {
   if (lineup) {
     // 三人桌：同桌名单（名字已由服务端下发）
     const others = seats.filter((s, i) => s && i !== match.me);
-    const names = others.map((s) => seatDisplay(s, seats.indexOf(s), practice));
+    const names = others.map((s) => seatDisplay(s, seats.indexOf(s), practice, match.labels));
     return names.length ? names.join("、") : "同桌玩家";
   }
   if (typeof match.me === "number" && seats[1 - match.me]) {
-    return seatDisplay(seats[1 - match.me], 1 - match.me, practice);
+    return seatDisplay(seats[1 - match.me], 1 - match.me, practice, match.labels);
   }
   const other = seats.find((s) => s && (s.kind === "ai" || s.kind === "bot"));
-  if (other) return seatDisplay(other, seats.indexOf(other), practice);
-  return seats[0] ? seatDisplay(seats[0], 0, practice) : "对手";
+  if (other) return seatDisplay(other, seats.indexOf(other), practice, match.labels);
+  return seats[0] ? seatDisplay(seats[0], 0, practice, match.labels) : "对手";
 }
 
 /* ---------------- 进行中的棋局（M8 统一操作台） ---------------- */
@@ -448,7 +450,7 @@ function turnText(match) {
     // 陪练局/教练阵容的座位不是宿主主 agent 本人（advanced 的 ai 座位也一样）
     const noriSeat = noriSeatOf(match);
     if (noriSeat != null && wo === noriSeat) return `${getHostAgentName()}${verb}`;
-    return `${seatDisplay(seat, wo, practice)} ${verb}`;
+    return `${seatDisplay(seat, wo, practice, match.labels)} ${verb}`;
   }
   return "等待中";
 }
@@ -616,7 +618,9 @@ function modeBlock(g) {
   }
   block.appendChild(modeSeg);
 
-  // 三档等级：只对人设本人 / 进阶对手显示；陪练是按规则走子的，不摆三档。
+  // 三档等级：目录声明 supports_levels 的棋种才摆（国际象棋自动纳入）；
+  // 再按对手类型收敛：陪练按规则走子，不显示。
+  const levelOk = supportsLevels(g);
   const levelSeg = el("div", "seg level-seg");
   levelSeg.setAttribute("role", "group");
   levelSeg.setAttribute("aria-label", "对手等级");
@@ -634,7 +638,7 @@ function modeBlock(g) {
     levelBtns[lv] = b;
     levelSeg.appendChild(b);
   }
-  block.appendChild(levelSeg);
+  if (levelOk) block.appendChild(levelSeg);
 
   const hint = el("p", "mode-hint");
   block.appendChild(hint);
@@ -644,9 +648,12 @@ function modeBlock(g) {
   start.type = "button";
   start.addEventListener("click", () => {
     if (choice.opponent === "nori") {
-      createMatch({ kind, mode: "nori", level: choice.level }, start);
+      createMatch({ kind, mode: "nori", ...(levelOk ? { level: choice.level } : {}) }, start);
     } else if (choice.opponent === "agent") {
-      createMatch({ kind, mode: "practice", difficulty: "advanced", level: choice.level }, start);
+      createMatch(
+        { kind, mode: "practice", difficulty: "advanced", ...(levelOk ? { level: choice.level } : {}) },
+        start,
+      );
     } else {
       createMatch({ kind, mode: "practice", difficulty: "easy" }, start);
     }
@@ -660,16 +667,18 @@ function modeBlock(g) {
       modeBtns[m].classList.toggle("on", on);
       modeBtns[m].setAttribute("aria-pressed", String(on));
     }
-    const showLevel = choice.opponent !== "bot";
+    const showLevel = levelOk && choice.opponent !== "bot";
     levelSeg.classList.toggle("hidden", !showLevel);
     for (const lv of LEVEL_VALUES) {
       const on = showLevel && choice.level === lv;
       levelBtns[lv].classList.toggle("on", on);
       levelBtns[lv].setAttribute("aria-pressed", String(on));
     }
-    hint.textContent = showLevel
-      ? levelHint(choice.level, choice.opponent === "nori" ? getHostAgentName() : agentName)
-      : levelHint("beginner", practiceName);
+    hint.textContent = !levelOk
+      ? modeHint(choice.opponent, null, practiceName)
+      : showLevel
+        ? levelHint(choice.level, choice.opponent === "nori" ? getHostAgentName() : agentName)
+        : levelHint("beginner", practiceName);
   }
   sync();
   return block;

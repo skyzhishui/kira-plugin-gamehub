@@ -11,13 +11,13 @@
  *   and collapsed via CSS :empty
  */
 
-import { api, ApiError, MatchConnection, readSessionToken, writeSessionToken } from "./shared/api.js?v=k5";
-import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k5";
+import { api, ApiError, MatchConnection, readSessionToken, writeSessionToken } from "./shared/api.js?v=k6";
+import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k6";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
 import { confettiBurst } from "./shared/confetti.js";
 import { loadGameModule } from "./games/registry.js";
-import { createChatPanel } from "./chat-panel.js?v=k5";
+import { createChatPanel } from "./chat-panel.js?v=k6";
 import {
   fetchUiConfig,
   isChatReadOnly,
@@ -27,7 +27,7 @@ import {
   createSpeechBubbleFeed,
   COACH_SEAT,
   CHAT_READ_ONLY_HINT,
-} from "./shared/chat.js?v=k5";
+} from "./shared/chat.js?v=k6";
 import {
   createBubbleQueue,
   BUBBLE_MIN_SHOW_MS,
@@ -49,9 +49,11 @@ import {
   restartPayload,
   restartLabel,
   seatDisplay,
+  seatLabelOf,
   seatKindLabel,
   levelOf,
   levelVisible,
+  supportsLevels,
   LEVEL_VALUES,
   LEVEL_LABELS,
   LEVEL_HINTS,
@@ -182,10 +184,10 @@ function statusInfo(match) {
     if (isCardGame(match)) {
       const verb = String(match.view && match.view.phase) === "bid" ? "叫分中…" : "出牌中…";
       if (identity === "nori") return { kind: "thinking", text: `${getHostAgentName()}${verb}` };
-      return { kind: "thinking", text: `${seatDisplay(seat, index, practice)} ${verb}` };
+      return { kind: "thinking", text: `${seatDisplay(seat, index, practice, match.labels)} ${verb}` };
     }
     if (identity === "nori") return { kind: "thinking", text: `${getHostAgentName()}思考中…` };
-    return { kind: "thinking", text: `${seatDisplay(seat, index, practice)} 思考中…` };
+    return { kind: "thinking", text: `${seatDisplay(seat, index, practice, match.labels)} 思考中…` };
   }
   return { kind: "wait", text: "等待开局…" };
 }
@@ -329,6 +331,15 @@ function chipsPill(cls, text) {
   return p;
 }
 
+/** 座位棋盘色标（座位卡/日志小圆点）：国际象棋 seat 0=白方，读 labels 而不是座位号，
+ * 否则白方座位会挂黑子图标。无 labels 的旧视图保持 seat 0=黑。 */
+function stoneClass(match, index) {
+  const label = seatLabelOf(match && match.labels, index);
+  if (label.includes("白")) return "s2";
+  if (label.includes("黑")) return "s1";
+  return index === 0 ? "s1" : "s2";
+}
+
 function renderSeats(match) {
   const box = $("seats");
   box.textContent = "";
@@ -355,7 +366,7 @@ function renderSeats(match) {
     if (three) tile.classList.add("seat-compact");
 
     const identity = seatIdentity(match, seat, i);
-    const name = seatDisplay(seat, i, seatPractice(i));
+    const name = seatDisplay(seat, i, seatPractice(i), match.labels);
     const thinking = !over && !!(w && w.index === i);
     const isMine = typeof match.me === "number" && match.me === i;
     tile.dataset.seat = String(i);
@@ -389,7 +400,7 @@ function renderSeats(match) {
       }
       tile.appendChild(wrap);
     } else {
-      tile.appendChild(el("span", `stone-ic s${i + 1}`));
+      tile.appendChild(el("span", `stone-ic ${stoneClass(match, i)}`));
     }
 
     const main = el("div", "seat-main");
@@ -473,7 +484,7 @@ function renderSeats(match) {
   // 2 座位旧局保持原虚位补位；三人桌座位由服务端下发，不补。
   if (!three) {
     for (let i = seats.length; i < 2; i++) {
-      box.appendChild(el("div", "seat ghost-seat", i === 0 ? "黑方虚位以待" : "白方虚位以待"));
+      box.appendChild(el("div", "seat ghost-seat", `${seatLabelOf(match.labels, i)}虚位以待`));
     }
   }
 }
@@ -578,9 +589,10 @@ function showResultSticker(match) {
   const rt = String((match.status && match.status.resultText) || "");
   if (rt.includes("和") || rt.includes("平")) return;
   // 胜方以 status.outcome.winners 为准（各棋种座位语义一致）；缺字段时回落
-  // 结果文案里的「你执的一方 + 胜」判断，兼容旧视图。
+  // 结果文案里的「你执的一方 + 胜」判断，兼容旧视图。座位执色读本局 labels：
+  // 国际象棋 seat 0=白方，与通用棋色相反，写死会把胜/负贴纸弄反。
   const winners = outcomeWinners(match);
-  const mine = match.me === 0 ? "黑方" : "白方";
+  const mine = seatLabelOf(match.labels, match.me);
   const won = winners.length ? winners.includes(match.me) : rt.includes(mine) && rt.includes("胜");
   const glass = el("div", "result-glass");
   const img = document.createElement("img");
@@ -628,17 +640,15 @@ function renderLog(match) {
     const si = typeof entry.seat === "number" ? entry.seat : null;
     const seat = si != null ? seats[si] : null;
     if (isCardGame(match)) li.appendChild(el("span", "dz-log-ic"));
-    else li.appendChild(el("span", `stone-ic sm s${si != null ? si + 1 : 1}`));
+    else li.appendChild(el("span", `stone-ic sm ${stoneClass(match, si != null ? si : 0)}`));
     li.appendChild(
       el(
         "span",
         "log-who",
         seat
-          ? seatDisplay(seat, si, practice)
+          ? seatDisplay(seat, si, practice, match.labels)
           : si != null
-            ? si === 0
-              ? "黑方"
-              : "白方"
+            ? seatLabelOf(match.labels, si)
             : "—"
       )
     );
@@ -698,16 +708,16 @@ function restoreActionFocus(key) {
 }
 
 /** 三档等级（初级/中级/高级）：对人设本人 / 进阶对手显示；陪练没有
- * 威胁分析，不摆三档。服务端 POST /matches/{id}/mode 是唯一真相，
- * 失败不乐观更新（按钮态由下一次服务端视图纠正）。 */
-const LEVEL_KINDS = new Set(["gomoku", "reversi"]);
-
+ * 威胁分析，不摆三档。是否支持读 MatchView.supports_levels（shared/mode.js
+ * ::supportsLevels 统一口径；国际象棋因此自动出现，不再按 kind 硬编码）。
+ * 服务端 POST /matches/{id}/mode 是唯一真相，失败不乐观更新（按钮态由下一次
+ * 服务端视图纠正）。 */
 function renderLevelRow(match) {
   const row = $("level-row");
   if (!row) return;
   row.textContent = "";
   const mine = typeof match.me === "number" && match.me >= 0;
-  const show = !!mine && !isOver(match) && LEVEL_KINDS.has(String(match.kind || "")) && levelVisible(match);
+  const show = !!mine && !isOver(match) && supportsLevels(match) && levelVisible(match);
   row.classList.toggle("hidden", !show);
   if (!show) return;
   const current = levelOf(match);

@@ -8,7 +8,7 @@
  *   握手只认 query（token=宿主口令，t=座位口令），浏览器 WebSocket 无法带请求头
  */
 
-import { spectatorMode, spectatorCredential } from "./spectator.js?v=k5";
+import { spectatorMode, spectatorCredential } from "./spectator.js?v=k6";
 
 export const PLUGIN_ID = "kira-plugin-gamehub";
 export const API_BASE = `/api/plugin/${PLUGIN_ID}`;

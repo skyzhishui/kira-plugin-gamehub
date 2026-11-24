@@ -484,7 +484,8 @@ async def game_new(
         return "difficulty 只能是 easy 或 advanced（仅 opponent=bot 时有效）。"
     if opponent not in ("ai", "bot"):
         return f"对手只能是{_bot_name(plugin)}本人或陪练。"
-    if games.maybe_get(kind) is None:
+    module = games.maybe_get(kind)
+    if module is None:
         return f"没有这个游戏：{kind}。可以用 game_list 查看。"
     if kind == "doudizhu" and difficulty:
         # Doudizhu difficulty is derived from the lineup (agent/bot seats);
@@ -521,7 +522,7 @@ async def game_new(
     # Advanced practice seat display name = the configured agent name (absent
     # keeps the RoomManager default); the bot's own seat name is untouched.
     opponent_display_name = ""
-    if kind in ("gomoku", "reversi"):
+    if getattr(module, "supports_levels", False):
         level = str(kwargs.get("level") or "intermediate")
         mode_options["level"] = level
     if kind == "doudizhu":

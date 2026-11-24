@@ -843,9 +843,12 @@ class GameRoom:
             ):
                 raise RoomError("stale_version", "页面已过期，请刷新后重试")
             current = options_of(self.match)
-            requested_level = changes.get("level", current.get("level", "intermediate"))
-            if self.match.kind in ("gomoku", "reversi") and requested_level not in ("beginner", "intermediate", "advanced"):
-                raise RoomError("bad_mode", "难度只能是初级、中级或高级")
+            requested_level = current.get("level")
+            module = games.maybe_get(self.match.kind)
+            if getattr(module, "supports_levels", False):
+                requested_level = changes.get("level", requested_level)
+                if requested_level not in modes.LEVELS:
+                    raise RoomError("bad_mode", "难度只能是初级、中级或高级")
             requested_mode = str(changes.get("mode") or current.get("mode") or "")
             requested_diff = str(changes.get("difficulty") or "").strip().lower()
             if not requested_diff:

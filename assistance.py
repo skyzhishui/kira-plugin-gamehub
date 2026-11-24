@@ -7,7 +7,7 @@ except ImportError:  # standalone tests import this module as top-level
     import modes
     from engine import games
 
-LEVELS = ("beginner", "intermediate", "advanced")
+LEVELS = modes.LEVELS
 
 
 def level_of(match):
@@ -38,18 +38,31 @@ def analysis_enabled(match, seat=None):
 
 
 def ranked_moves(kind, state, seat, limit=3):
+    """Rank candidates; bounded rows may opt into variation with verified variation_ok."""
     module = games.get(kind)
     ranker = getattr(module, "ranked_moves", None)
     return ranker(state, seat)[:limit] if callable(ranker) else []
 
 
+def _recommendation_score(move):
+    # 只有带白名单 bound 字段的候选（当前为国际象棋）才区分上界/未评分；
+    # 旧棋种的 {move, score} 行保持原样，避免按棋种写死。
+    bound = move.get("bound")
+    if bound == "unsearched":
+        return "未评分"
+    if bound == "upper":
+        return f"score≤{move['score']:g}（上界）"
+    return f"score={move['score']:g}"
+
+
 def recommendation_text(match, seat):
-    if match.kind not in ("gomoku", "reversi"):
+    module = games.maybe_get(match.kind)
+    if not getattr(module, "supports_levels", False):
         return ""
     # 代打的人类座位固定附前三候选；其余座位/普通对局仍只在高级档提供。
     if not (_delegated_human(match, seat) or level_of(match) == "advanced"):
         return ""
-    if seat not in games.get(match.kind).waiting_on(match.state):
+    if seat not in module.waiting_on(match.state):
         return ""
     moves = ranked_moves(match.kind, match.state, seat)
     if not moves:
@@ -57,6 +70,7 @@ def recommendation_text(match, seat):
     return (
         "Bot top-3 recommendations（启发式排名，不保证搜索最优；可自主选择其他合法动作）：\n"
         + "\n".join(
-            f"{i + 1}. {m['move']} (score={m['score']:g})" for i, m in enumerate(moves)
+            f"{i + 1}. {m['move']} ({_recommendation_score(m)})"
+            for i, m in enumerate(moves)
         )
     )

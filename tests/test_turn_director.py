@@ -554,14 +554,14 @@ async def test_turn_driver_never_drives_agent():
 
     legacy = SimpleNamespace(
         match=SimpleNamespace(
-            id="legacy-chess",
-            kind="chess",
+            id="legacy-unregistered",
+            kind="unregistered-test-game",
             seats=[SimpleNamespace(kind="human"), SimpleNamespace(kind="ai")],
             mode_options={},
         )
     )
     await drive_ai(legacy, 1)
-    assert driven == [("legacy-chess", 1)]  # non-turn legacy stays on the agent
+    assert driven == [("legacy-unregistered", 1)]  # non-turn legacy stays on the agent
     await director.stop()
 
 

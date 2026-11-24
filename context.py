@@ -569,7 +569,7 @@ def _full_payload_block(
     if six:
         lines.append(six)
 
-    lines.extend(_assistance_sections(plugin, match, viewer_seat))
+    lines.extend(_assistance_sections(plugin, match, viewer_seat, module))
 
     ai_seat = _ai_seat_index(match)
     plan_line = "" if teammate else _plan_line(match, ai_seat, move_count)
@@ -595,13 +595,14 @@ def _recent_turns_line(match: Any, names: list[str]) -> str:
     return f"最近 {len(shown)} 手：" + "、".join(shown)
 
 
-def _assistance_sections(plugin: Any, match: Any, viewer_seat: int | None) -> list[str]:
+def _assistance_sections(
+    plugin: Any, match: Any, viewer_seat: int | None, module: Any
+) -> list[str]:
     """Optional threat summary / recommendations, gated as the notices were.
 
-    Gomoku/reversi follow the per-match assistance level
+    Modules that support levels follow the per-match assistance level
     (``analysis_enabled`` — always on for the delegated human seat);
-    other kinds keep the legacy settings gate, though currently no other
-    module implements ``threat_summary``.
+    other kinds keep the legacy settings gate.
     """
     threat = bool(
         getattr(
@@ -610,15 +611,11 @@ def _assistance_sections(plugin: Any, match: Any, viewer_seat: int | None) -> li
             True,
         )
     )
-    if getattr(match, "kind", "") in ("gomoku", "reversi"):
+    if getattr(module, "supports_levels", False):
         threat = analysis_enabled(match, viewer_seat)
     sections: list[str] = []
     if threat:
-        try:
-            module = games.get(match.kind)
-        except Exception:
-            module = None
-        hook = getattr(module, "threat_summary", None) if module else None
+        hook = getattr(module, "threat_summary", None)
         if callable(hook):
             try:
                 value = hook(match.state, viewer_seat)

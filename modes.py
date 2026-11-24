@@ -61,6 +61,7 @@ DIFF_ADVANCED = "advanced"
 _MODES = (MODE_NORI, MODE_BOT)
 _DRIVERS = (DRIVER_TURN, DRIVER_AGENT, DRIVER_BOT)
 _DIFFS = (DIFF_STANDARD, DIFF_EASY, DIFF_ADVANCED)
+LEVELS = ("beginner", "intermediate", "advanced")
 
 # 全席位对齐（含人类），绝不以 kind=ai 猜测宿主主 agent 身份。
 LINEUPS = {
@@ -185,17 +186,11 @@ def _option_text(value: Any) -> str:
     return value.strip().lower() if isinstance(value, str) else ""
 
 
-def _supports_turn_driver(kind: str | None) -> bool:
-    """该 kind 是否声明支持「行动通知回合」（S2 turn 驱动）。
-
-    能力来自游戏模块的 ``supports_turn_driver`` 声明（gomoku/reversi=True），
-    不再写死 ``kind == "gomoku"``。未知/未加载 kind、模块声明缺失或读取
-    异常一律保守返回 False（旧 ``agent`` 行为），绝不把 S2 语义外溢到未来
-    游戏。
-    """
+def _game_module(kind: str | None) -> Any:
+    """Resolve optional capabilities without requiring a loaded registry."""
     text = str(kind or "").strip().lower()
     if not text:
-        return False
+        return None
     try:
         from .engine.games import maybe_get
     except ImportError:
@@ -203,14 +198,13 @@ def _supports_turn_driver(kind: str | None) -> bool:
         try:
             from engine.games import maybe_get
         except Exception:  # noqa: BLE001 - 引擎未就绪按无能力处理
-            return False
+            return None
     except Exception:  # noqa: BLE001 - 引擎未就绪按无能力处理
-        return False
+        return None
     try:
-        module = maybe_get(text)
+        return maybe_get(text)
     except Exception:  # noqa: BLE001 - 注册表异常按无能力处理
-        return False
-    return bool(getattr(module, "supports_turn_driver", False))
+        return None
 
 
 def normalize_mode_options(
@@ -225,7 +219,7 @@ def normalize_mode_options(
     ``raw`` 为空（旧数据/未指定）时按座位构成推断；给了 ``raw`` 则逐键
     校验，缺驱动时按 ``kind`` 决定默认。**kind 划界（按游戏能力声明）**：
 
-    - 模块声明 ``supports_turn_driver=True``（gomoku / reversi）：legacy
+    - 模块声明 ``supports_turn_driver=True``：legacy
       （无选项行）的 ai 座位局迁移为 ``driver=turn``（用户口径「与宿主主 agent 对战
       不再有 game_agent 参与」，重启后既有 active 局即得新语义）；新开局
       缺驱动同样默认 turn；
@@ -247,7 +241,8 @@ def normalize_mode_options(
     has_ai = _has_kind(seat_list, "ai")
     source = raw if isinstance(raw, dict) and raw else None
     # S2（turn 驱动/行动通知回合）按能力声明生效，不写死具体棋种。
-    s2_kind = _supports_turn_driver(kind)
+    module = _game_module(kind)
+    s2_kind = bool(getattr(module, "supports_turn_driver", False))
 
     raw_mode = _option_text((source or {}).get("mode"))
     if raw_mode not in (MODE_NORI, MODE_BOT):
@@ -306,9 +301,12 @@ def normalize_mode_options(
         "difficulty": difficulty,
         "delegation": delegation,
     }
-    if kind in ("gomoku", "reversi"):
-        level = (source or {}).get("level", "intermediate")
-        result["level"] = level if level in ("beginner", "intermediate", "advanced") else "intermediate"
+    level = (source or {}).get("level")
+    if getattr(module, "supports_levels", False):
+        result["level"] = level if level in LEVELS else "intermediate"
+    elif module is None and level in LEVELS:
+        # Preserve a valid persisted value if the game cannot be resolved yet.
+        result["level"] = level
     return result
 
 
@@ -521,7 +519,7 @@ def validate_mode_switch(
             "mode": requested_mode,
             "difficulty": requested_diff,
             "delegation": current.get("delegation"),
-            "level": current.get("level", "intermediate"),
+            "level": current.get("level"),
         },
         seats=seats,
         kind=getattr(match, "kind", None),

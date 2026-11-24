@@ -16,6 +16,8 @@ status and the selected checkpoint fields against the checked-in expectations.
 | `reversi-pass-early-terminal` | Same independent method: white passes after moves 55 and 58; neither side can play after move 59 (37 black, 26 white, one empty). |
 | `doudizhu-bomb-rocket-spring` | Handwritten seed-12 play. Seat 0 bids 3, empties its hand with the farmers always passing; four sevens and the rocket each double the stake, and spring doubles it again: `3 × 2 × 2 × 2 = 24`, paid by each farmer. |
 | `doudizhu-redeal-series` | Seed 7, three hands, first three bids forced to pass; remaining moves originally chosen by `engine.bot_move` at the waiting seat and committed as explicit moves. Landlord 0 wins bids 2 and 3 (second with a rocket), then loses bid 2 to seat 2. The deltas sum to `[4,-2,-2] + [12,-6,-6] + [-4,2,2] = [12,-6,-6]`. |
+| `chess-fools-mate` | Explicit UCI moves end with Black's `Qh4#` on ply four. Digests generated with rain-go `06e4b75`. |
+| `chess-special-repetition` | Explicit SAN moves exercise en passant, short castling and threefold repetition. Digests generated with rain-go `06e4b75`. |
 
 Replays test rules, not the current bot strategy; they do not call bots to
 regenerate moves. State digests are baseline snapshots, not an independent

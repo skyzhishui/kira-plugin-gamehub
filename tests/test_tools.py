@@ -186,6 +186,8 @@ async def test_game_list():
     text = await game_list(_plugin(_Rooms()), _event())
     assert "gomoku" in text
     assert "H8" in text
+    assert "chess：国际象棋" in text
+    assert "e2e4" in text and "Nf3" in text
 
 
 # ----------------------------------------------------------------------
@@ -258,6 +260,14 @@ async def test_game_new_defaults_and_mode_derived_options():
         "level": "intermediate",
     }
     assert rooms.match.seats[1].kind == "bot"
+
+
+async def test_game_new_chess_honours_the_requested_level():
+    rooms = _Rooms()
+    text = await game_new(_plugin(rooms), _event(), kind="chess", level="advanced")
+    assert "已开局" in text
+    assert rooms.match.kind == "chess"
+    assert rooms.match.mode_options["level"] == "advanced"
 
 
 async def test_game_new_doudizhu_honours_the_requested_lineup():

@@ -157,6 +157,12 @@ def _aliased_tools_turn() -> Any:
 MAIN = _load_main()
 
 
+def test_game_new_schema_advertises_chess_and_supported_levels():
+    properties = MAIN.GAME_NEW_PARAMS["properties"]
+    assert "chess（国际象棋）" in properties["kind"]["description"]
+    assert properties["level"]["enum"] == list(MAIN.modes.LEVELS)
+
+
 class _Grant:
     def __init__(self, match_id: str = "abcd1234", seat: int = 1) -> None:
         self.match_id = match_id

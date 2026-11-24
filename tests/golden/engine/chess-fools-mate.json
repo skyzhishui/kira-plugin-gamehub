@@ -1,0 +1,80 @@
+{
+  "kind": "chess",
+  "seed": 7,
+  "options": {},
+  "initial_digest": "1b30313d4e138153380d3d38670708dfab82dd21189f51a5b800982dbdba1108",
+  "steps": [
+    [
+      0,
+      "f2f3",
+      "4782a0d827657b187a740e13f187fa8680db6f579ce04cf5b650e0ae230c665b"
+    ],
+    [
+      1,
+      "e7e5",
+      "39c532fb63fa46229aa584ee9579ac1ffd9ff5f89f473f2ce6b4b107fb35727e"
+    ],
+    [
+      0,
+      "g2g4",
+      "e9c19a83a2672af6c2c070d1488fe4182256ea0c48ee73db57ed62e666465f1c"
+    ],
+    [
+      1,
+      "d8h4",
+      "5aca3a9672f2b69eb4a5992acc3834bf983b5824d564bb1f14604127a7521707"
+    ]
+  ],
+  "checkpoints": {
+    "2": {
+      "state": {
+        "last": {
+          "from": 12,
+          "to": 28,
+          "uci": "e7e5",
+          "san": "e5"
+        },
+        "castling": "KQkq",
+        "captured": {
+          "w": "",
+          "b": ""
+        }
+      },
+      "waiting_on": [
+        0
+      ]
+    },
+    "4": {
+      "state": {
+        "last": {
+          "from": 3,
+          "to": 39,
+          "uci": "d8h4",
+          "san": "Qh4#"
+        },
+        "castling": "KQkq",
+        "captured": {
+          "w": "",
+          "b": ""
+        }
+      },
+      "waiting_on": []
+    }
+  },
+  "expect": {
+    "waiting_on": [],
+    "outcome": {
+      "winners": [
+        1
+      ],
+      "text": "将死"
+    },
+    "state": {
+      "result": {
+        "winner": "b",
+        "text": "将死"
+      },
+      "plies": 4
+    }
+  }
+}

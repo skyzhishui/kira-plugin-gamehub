@@ -15,7 +15,7 @@ const cache = new Map();
 const SAFE_KIND = /^[a-z][a-z0-9_]*$/;
 
 /** 目录式游戏模块登记表：新增目录模块在此加一行（同时放 games/<kind>/index.js）。 */
-export const DIR_MODULES = new Set(["reversi", "doudizhu"]);
+export const DIR_MODULES = new Set(["reversi", "doudizhu", "chess"]);
 
 function normalizeKind(kind) {
   return String(kind == null ? "" : kind).trim().toLowerCase();

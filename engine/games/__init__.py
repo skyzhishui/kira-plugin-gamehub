@@ -14,6 +14,7 @@ from ..types import CreateContext, GameModule
 from .gomoku import gomoku
 from .reversi import reversi
 from .doudizhu import doudizhu
+from .chess import chess
 
 _MODULES: dict[str, GameModule] = {}
 
@@ -89,6 +90,7 @@ def catalog(host_name: str = "", agent_name: str = "") -> list[dict[str, Any]]:
             # 能力声明：前端/模式据此决定是否支持「行动通知回合」等模式，
             # 不再维护 ``kind === "gomoku"`` 白名单。
             "supports_turn": bool(getattr(m, "supports_turn_driver", False)),
+            "supports_levels": bool(getattr(m, "supports_levels", False)),
             **({"lineups": lineup_labels(host_name, agent_name)} if m.kind == "doudizhu" else {}),
         }
         for m in all_modules()
@@ -99,6 +101,7 @@ def catalog(host_name: str = "", agent_name: str = "") -> list[dict[str, Any]]:
 register(gomoku)
 register(reversi)
 register(doudizhu)
+register(chess)
 
 __all__ = [
     "all_modules",

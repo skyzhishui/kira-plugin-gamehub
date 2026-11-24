@@ -48,7 +48,7 @@ def test_legacy_gomoku_ai_seat_migrates_to_turn_driver():
 
 def test_legacy_non_gomoku_ai_seat_keeps_agent_driver():
     """非五子棋/未知 kind：通用旧行为不变（保守 agent），不外溢 S2 语义。"""
-    options = modes.options_of(_match(_seats("human", "ai"), kind="chess"))
+    options = modes.options_of(_match(_seats("human", "ai"), kind="unregistered-test-game"))
     assert options["mode"] == "nori"
     assert options["driver"] == "agent"
 

@@ -538,6 +538,8 @@ async def test_games_lists_catalog_and_active_matches(tmp_path):
     gomoku = next(entry for entry in empty["games"] if entry["kind"] == "gomoku")
     assert gomoku["agent_name"] == "nori"
     assert gomoku["practice_name"] == "小白"
+    chess = next(entry for entry in empty["games"] if entry["kind"] == "chess")
+    assert chess["ready"] and chess["supports_levels"]
 
     created = await data_of(api.create_match({"kind": "gomoku"}))
     match_id = created["match"]["id"]
@@ -612,13 +614,14 @@ async def test_create_match_rejects_bad_input(tmp_path):
     )
 
 
-async def test_create_match_bot_mode_and_chess_level(tmp_path):
+@pytest.mark.parametrize("kind", ["gomoku", "chess"])
+async def test_create_match_bot_mode_and_level(tmp_path, kind):
     api = GamehubApi(make_plugin(tmp_path))
 
     created = await data_of(
         api.create_match(
             {
-                "kind": "gomoku",
+                "kind": kind,
                 "mode_options": {"mode": "bot", "difficulty": "advanced", "level": "beginner"},
             }
         )
@@ -633,6 +636,19 @@ async def test_create_match_bot_mode_and_chess_level(tmp_path):
     assert updated["mode_options"]["level"] == "advanced"
 
 
+@pytest.mark.parametrize("kind", ["gomoku", "reversi", "chess"])
+async def test_invalid_level_defaults_at_creation_but_update_rejects(tmp_path, kind):
+    api = GamehubApi(make_plugin(tmp_path))
+    created = await data_of(
+        api.create_match({"kind": kind, "mode_options": {"level": "expert"}})
+    )
+    match = created["match"]
+    assert created["mode_options"]["level"] == "intermediate"
+    error = await error_of(api.set_mode(match["id"], {"level": "expert"}), 409)
+    assert error.code == "bad_mode"
+    assert (await data_of(api.get_match(match["id"], created["token"])))["match"] == match
+
+
 async def test_create_doudizhu_lineup_and_spectator_view(tmp_path):
     api = GamehubApi(make_plugin(tmp_path))
 
@@ -640,13 +656,14 @@ async def test_create_doudizhu_lineup_and_spectator_view(tmp_path):
         api.create_match(
             {
                 "kind": "doudizhu",
-                "mode_options": {"lineup": "nori_agent"},
+                "mode_options": {"lineup": "nori_agent", "level": "ignored"},
                 "options": {"hands": "6"},
             }
         )
     )
     match = created["match"]
     assert match["mode_options"]["seat_drivers"] == ["human", "turn", "agent"]
+    assert "level" not in match["mode_options"]
     assert match["options"] == {"hands": "6"}
     assert len(match["view"]["hand"]) == 17
 

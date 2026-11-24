@@ -839,7 +839,7 @@ async def test_restore_skips_rows_with_unknown_kind() -> None:
     )
     phantom = Match(
         id="unknown-row",
-        kind="chess",
+        kind="unregistered-test-game",
         created_at=100,
         updated_at=100,
         version=1,

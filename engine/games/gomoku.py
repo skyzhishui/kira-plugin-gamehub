@@ -720,6 +720,7 @@ class Gomoku(GameModule):
     )
     move_help = '"H8" (columns A-P skip I, row 1 at the bottom)'
     supports_turn_driver = True
+    supports_levels = True
 
     def create(self, ctx: CreateContext) -> dict[str, Any]:
         return {

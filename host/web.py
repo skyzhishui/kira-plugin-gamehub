@@ -849,11 +849,14 @@ class GamehubApi:
         rooms = self._require_rooms()
         body = body if isinstance(body, dict) else {}
         kind = str(body.get("kind") or "").strip()
-        if games.maybe_get(kind) is None:
+        module = games.maybe_get(kind)
+        if module is None:
             raise _fail(f"没有这个游戏：{kind}", 400, code="bad_kind")
 
         nested = body.get("mode_options")
-        mode_options, opponent = self._normalize_create_options(body, nested, kind)
+        mode_options, opponent = self._normalize_create_options(
+            body, nested, kind, supports_levels=bool(getattr(module, "supports_levels", False))
+        )
 
         raw_options = body.get("options", {})
         if raw_options is None:
@@ -904,7 +907,7 @@ class GamehubApi:
         )
 
     def _normalize_create_options(
-        self, body: dict[str, Any], nested: Any, kind: str
+        self, body: dict[str, Any], nested: Any, kind: str, *, supports_levels: bool
     ) -> tuple[dict[str, Any], str]:
         """Apply nori's ``mode_options`` normalization/validation for creation."""
         # User-facing copy must name the host AI (the `nori` mode opponent) and
@@ -982,7 +985,8 @@ class GamehubApi:
                 )
             except ValueError as exc:
                 raise _fail(str(exc), 400, code="bad_request") from exc
-        elif kind in ("gomoku", "reversi") and isinstance(nested, dict):
+        elif supports_levels and isinstance(nested, dict):
+            # Kira creation lets mode normalization fall back to intermediate.
             mode_options["level"] = nested.get("level", "intermediate")
         return mode_options, opponent
 

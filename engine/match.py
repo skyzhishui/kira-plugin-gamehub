@@ -665,7 +665,19 @@ def _varied_bot_move(match: Match, seat: Seat, best: str) -> str:
             "big",
         )
         if isinstance(ranked, list) and len(ranked) > 1 and entropy % 5 == 0:
-            pick = ranked[1 + entropy % min(2, len(ranked) - 1)]
+            top = ranked[0]
+            # A bounded ranking verifies variation against its own best move.
+            # Do not use that verification if the rule bot returned a different move.
+            if isinstance(top, dict) and "bound" in top and top.get("move") != best:
+                return best
+            alternatives = [
+                row for row in ranked[1:]
+                if not isinstance(row, dict)
+                or row.get("variation_ok", "bound" not in row) is True
+            ]
+            if not alternatives:
+                return best
+            pick = alternatives[entropy % min(2, len(alternatives))]
             alt = pick.get("move") if isinstance(pick, dict) else None
             if isinstance(alt, str) and alt:
                 return alt
@@ -688,7 +700,9 @@ def bot_move(match: Match, seat: Seat) -> str | None:
     move = mod.bot(match.state, seat)
     if not move:
         return None
-    if match.kind in ("gomoku", "reversi") and "level" in match.mode_options:
+    # Keep the rule bot authoritative even when a ranker overrides, fails, or
+    # omits a move. Chess's bot and ranker share one cached search result.
+    if getattr(mod, "supports_levels", False) and "level" in match.mode_options:
         move = _varied_bot_move(match, seat, move)
     return move
 
@@ -867,6 +881,7 @@ def view_match(match: Match, viewer: Seat | None) -> dict[str, Any]:
     return {
         "id": match.id,
         "kind": match.kind,
+        "supports_levels": bool(getattr(mod, "supports_levels", False)),
         "created_at": match.created_at,
         "updated_at": match.updated_at,
         "version": match.version,
@@ -1218,7 +1233,7 @@ def agent_view_text(
     assistance = _host_module("assistance")
     analysis_enabled = getattr(assistance, "analysis_enabled", None)
     recommendation_text = getattr(assistance, "recommendation_text", None)
-    if threat_analysis and match.kind in ("gomoku", "reversi") and callable(analysis_enabled):
+    if threat_analysis and getattr(mod, "supports_levels", False) and callable(analysis_enabled):
         threat_analysis = analysis_enabled(match, seat)
     if threat_analysis:
         summary_fn = getattr(mod, "threat_summary", None)
