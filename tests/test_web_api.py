@@ -145,6 +145,85 @@ async def data_of(coro):
     return result["data"]
 
 
+@pytest.mark.parametrize(
+    ("preset", "players", "drivers"),
+    [
+        ("duel_turn", None, ["human", "turn"]),
+        ("duel_agent", 2, ["human", "agent"]),
+        ("trio", 3, ["human", "turn", "agent"]),
+        ("four", 4, ["human", "turn", "agent", "bot"]),
+    ],
+)
+async def test_aeroplane_http_open_and_spectator(tmp_path, preset, players, drivers):
+    plugin = make_plugin(tmp_path)
+    plugin.host_agent_name = "汐祈（Seki）"
+    api = GamehubApi(plugin)
+    catalog = await data_of(api.games())
+    game = next(item for item in catalog["games"] if item["kind"] == "aeroplane")
+    assert {item["id"] for item in game["seat_presets"]} == {"duel_turn", "duel_agent", "trio", "four"}
+    assert [item["id"] for item in game["seat_presets"] if item["default"]] == ["four"]
+    assert "汐祈（Seki）" in next(item for item in game["seat_presets"] if item["id"] == "trio")["label"]
+    body = {"kind": "aeroplane", "mode_options": {"preset": preset}, "options": {"takeoff": "56"}}
+    if players is not None:
+        body["players"] = players
+    opened = await data_of(api.create_match(body))
+    match = opened["match"]
+    assert match["mode_options"]["preset"] == preset
+    assert [s["driver"] for s in match["seats"]] == drivers
+    assert len(match["labels"]) == len(drivers)
+    if "turn" in drivers:
+        assert match["seats"][drivers.index("turn")]["name"] == "汐祈（Seki）"
+    if "agent" in drivers:
+        assert match["seats"][drivers.index("agent")]["name"] == plugin.settings.agent_name
+
+    watched = (await data_of(api.get_match(match["id"])))["match"]
+    assert watched["me"] is None
+    assert watched["view"]["takeoff"] == [5, 6]
+    assert watched["view"]["players"] == match["view"]["players"]
+    assert '"rng"' not in json.dumps(watched)
+    assert opened["token"] not in json.dumps(watched)
+
+
+@pytest.mark.parametrize("fields", [
+    {"players": 4, "mode_options": {"preset": "trio"}},
+    {"players": 3, "mode_options": {"preset": "trio", "players": 2}},
+    {"players": True, "mode_options": {"preset": "duel_turn"}},
+    {"players": "3", "mode_options": {"preset": "trio"}},
+    {"mode_options": {"preset": "unknown"}},
+    {"mode_options": {"preset": "duel_turn", "seat_drivers": ["human", "bot"]}},
+    {"mode_options": {"preset": "duel_turn", "nori_seat": True}},
+    {"mode_options": {"preset": "four", "nori_role": "coach"}},
+    {"mode_options": {"seat_drivers": ["human", "bot", "bot", "bot"]}},
+    {"options": {"takeoff": "1"}},
+])
+async def test_aeroplane_http_rejects_conflicting_or_forged_open(tmp_path, fields):
+    plugin = make_plugin(tmp_path)
+    with pytest.raises(ApiError) as err:
+        await GamehubApi(plugin).create_match({"kind": "aeroplane", **fields})
+    assert (err.value.status, err.value.code) == (400, "bad_request")
+    assert plugin.rooms.count() == 0
+
+
+async def test_aeroplane_coach_delegation_survives_restore(tmp_path):
+    plugin = make_plugin(tmp_path)
+    api = GamehubApi(plugin)
+    opened = await data_of(api.create_match({"kind": "aeroplane", "mode_options": {"preset": "duel_agent"}}))
+    match_id = opened["match"]["id"]
+    enabled = await data_of(api.actions(match_id, opened["token"], {"type": "delegate"}))
+    assert enabled["delegation"] and enabled["turn_granted"]
+    assert enabled["mode_options"] == {**opened["mode_options"], "delegation": True}
+
+    previous = plugin.rooms
+    plugin.rooms = RoomManager(repository=previous.repository, config=previous.config)
+    await plugin.rooms.restore()
+    assert (await data_of(api.get_mode(match_id)))["mode_options"] == enabled["mode_options"]
+    with pytest.raises(ApiError) as err:
+        await api.set_mode(match_id, {"mode": "nori"})
+    assert err.value.status == 409
+    disabled = await data_of(api.set_delegation(match_id, {"enabled": False}))
+    assert disabled["mode_options"] == opened["mode_options"]
+
+
 @pytest.fixture(autouse=True)
 def native_chat_transport(monkeypatch):
     async def publish(plugin, uid, name, text, *, role, match_id=""):
@@ -538,6 +617,8 @@ async def test_games_lists_catalog_and_active_matches(tmp_path):
     gomoku = next(entry for entry in empty["games"] if entry["kind"] == "gomoku")
     assert gomoku["agent_name"] == "nori"
     assert gomoku["practice_name"] == "小白"
+    chess = next(entry for entry in empty["games"] if entry["kind"] == "chess")
+    assert chess["ready"] and chess["supports_levels"]
 
     created = await data_of(api.create_match({"kind": "gomoku"}))
     match_id = created["match"]["id"]
@@ -549,6 +630,8 @@ async def test_games_lists_catalog_and_active_matches(tmp_path):
     row = listed["active_matches"][0]
     assert row["id"] == match_id
     assert row["game_name"]
+    assert [player["seat"] for player in row["players"]] == [0, 1]
+    assert row["labels"] == ["黑", "白"]
     assert row["players"][0] == {"seat": 0, "kind": "human", "actor": "admin", "name": "Human"}
     assert row["source"]["kind"] == "webui"
     assert row["can_control"] is True
@@ -566,6 +649,16 @@ async def test_games_lists_catalog_and_active_matches(tmp_path):
     await data_of(api.actions(match_id, token, {"type": "resign"}))
     await error_of(api.control(match_id), 409)
     assert (await data_of(api.games()))["active_matches"] == []
+
+
+async def test_games_lists_chess_seat_labels_in_player_order(tmp_path):
+    api = GamehubApi(make_plugin(tmp_path))
+    created = await data_of(api.create_match({"kind": "chess"}))
+
+    [row] = (await data_of(api.games()))["active_matches"]
+    assert row["id"] == created["match"]["id"]
+    assert [player["seat"] for player in row["players"]] == [0, 1]
+    assert row["labels"] == ["白方", "黑方"]
 
 
 # ----------------------------------------------------------------------
@@ -612,13 +705,14 @@ async def test_create_match_rejects_bad_input(tmp_path):
     )
 
 
-async def test_create_match_bot_mode_and_chess_level(tmp_path):
+@pytest.mark.parametrize("kind", ["gomoku", "chess"])
+async def test_create_match_bot_mode_and_level(tmp_path, kind):
     api = GamehubApi(make_plugin(tmp_path))
 
     created = await data_of(
         api.create_match(
             {
-                "kind": "gomoku",
+                "kind": kind,
                 "mode_options": {"mode": "bot", "difficulty": "advanced", "level": "beginner"},
             }
         )
@@ -633,6 +727,19 @@ async def test_create_match_bot_mode_and_chess_level(tmp_path):
     assert updated["mode_options"]["level"] == "advanced"
 
 
+@pytest.mark.parametrize("kind", ["gomoku", "reversi", "chess"])
+async def test_invalid_level_defaults_at_creation_but_update_rejects(tmp_path, kind):
+    api = GamehubApi(make_plugin(tmp_path))
+    created = await data_of(
+        api.create_match({"kind": kind, "mode_options": {"level": "expert"}})
+    )
+    match = created["match"]
+    assert created["mode_options"]["level"] == "intermediate"
+    error = await error_of(api.set_mode(match["id"], {"level": "expert"}), 409)
+    assert error.code == "bad_mode"
+    assert (await data_of(api.get_match(match["id"], created["token"])))["match"] == match
+
+
 async def test_create_doudizhu_lineup_and_spectator_view(tmp_path):
     api = GamehubApi(make_plugin(tmp_path))
 
@@ -640,13 +747,14 @@ async def test_create_doudizhu_lineup_and_spectator_view(tmp_path):
         api.create_match(
             {
                 "kind": "doudizhu",
-                "mode_options": {"lineup": "nori_agent"},
+                "mode_options": {"lineup": "nori_agent", "level": "ignored"},
                 "options": {"hands": "6"},
             }
         )
     )
     match = created["match"]
     assert match["mode_options"]["seat_drivers"] == ["human", "turn", "agent"]
+    assert "level" not in match["mode_options"]
     assert match["options"] == {"hands": "6"}
     assert len(match["view"]["hand"]) == 17
 

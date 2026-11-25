@@ -179,6 +179,28 @@ def _event(sid: str = "webchat:dm:u1") -> _Event:
     return _Event(sid)
 
 
+@pytest.mark.parametrize(("args", "wanted"), [
+    ({}, "four"),
+    ({"players": 3}, "trio"),
+    ({"preset": "duel_agent"}, "duel_agent"),
+    ({"preset": "duel_agent", "players": 4}, None),
+])
+async def test_chat_aeroplane_uses_the_same_preset_contract(args, wanted):
+    from test_room import make_manager
+
+    rooms = make_manager()
+    text = await game_new(_plugin(rooms), _event(), kind="aeroplane", **args)
+    if wanted is None:
+        assert "开局失败" in text and not rooms.active_rooms()
+        return
+    [room] = rooms.active_rooms()
+    try:
+        assert "已开局：飞行棋" in text
+        assert modes.options_of(room.match)["preset"] == wanted
+    finally:
+        await room.close_all()
+
+
 # ----------------------------------------------------------------------
 #  game_list
 # ----------------------------------------------------------------------
@@ -186,6 +208,8 @@ async def test_game_list():
     text = await game_list(_plugin(_Rooms()), _event())
     assert "gomoku" in text
     assert "H8" in text
+    assert "chess：国际象棋" in text
+    assert "e2e4" in text and "Nf3" in text
 
 
 # ----------------------------------------------------------------------
@@ -258,6 +282,14 @@ async def test_game_new_defaults_and_mode_derived_options():
         "level": "intermediate",
     }
     assert rooms.match.seats[1].kind == "bot"
+
+
+async def test_game_new_chess_honours_the_requested_level():
+    rooms = _Rooms()
+    text = await game_new(_plugin(rooms), _event(), kind="chess", level="advanced")
+    assert "已开局" in text
+    assert rooms.match.kind == "chess"
+    assert rooms.match.mode_options["level"] == "advanced"
 
 
 async def test_game_new_doudizhu_honours_the_requested_lineup():

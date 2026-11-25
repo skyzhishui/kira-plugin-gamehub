@@ -68,11 +68,12 @@ def _match(
     *,
     now: int = 1000,
     human: str = "Alice",
+    kind: str = "gomoku",
 ) -> object:
     match = create_match(
         NewMatchOptions(
             id=match_id,
-            kind="gomoku",
+            kind=kind,
             seats=[
                 NewSeat(kind="human", token="t0", name=human),
                 NewSeat(kind="ai", token="t1", name="诺里"),
@@ -333,6 +334,47 @@ def test_full_payload_threat_toggle_is_independent() -> None:
     assert "局面分析（仅信息参考" not in block
     assert games.get("gomoku").rules in block
     assert "最近 6 手：" in block
+
+
+def test_chess_context_follows_level_instead_of_legacy_toggle() -> None:
+    match = _match("m-chess", [(0, "e2e4")], kind="chess")
+    plugin = _Plugin([_room(match)])
+    plugin.settings = SimpleNamespace(turn_threat_analysis_enabled=True)
+    match.mode_options["level"] = "beginner"
+    block = game_context.build_game_state_context(plugin, "s1")
+    assert games.get("chess").rules in block
+    assert "局面分析（仅信息参考" not in block
+    assert "Bot top-3 recommendations" not in block
+
+    plugin.settings.turn_threat_analysis_enabled = False
+    match.mode_options["level"] = "advanced"
+    block = game_context.build_game_state_context(plugin, "s1")
+    assert "局面分析（仅信息参考" in block
+    assert "Bot top-3 recommendations" in block
+
+
+def test_full_context_keeps_chess_payload_when_ranker_raises(monkeypatch) -> None:
+    match = _match("m-chess-rank-failure", [(0, "e2e4")], kind="chess")
+    match.mode_options["level"] = "advanced"
+    plugin = _Plugin([_room(match)])
+    chess = games.get("chess")
+    calls = []
+
+    def broken_ranker(self, state, seat):
+        calls.append(seat)
+        raise RuntimeError("chess ranking failed")
+
+    monkeypatch.setattr(type(chess), "ranked_moves", broken_ranker)
+
+    block = game_context.build_game_state_context(plugin, "s1")
+
+    assert calls == [1]
+    assert "完整局面（match m-chess-rank-failure · version" in block
+    assert "4  . . . . P . . .  4" in block
+    assert chess.rules in block
+    assert "最近 1 手：Alice e4" in block
+    assert "局面分析（仅信息参考" in block
+    assert "Bot top-3 recommendations" not in block
 
 
 # ----------------------------------------------------------------------

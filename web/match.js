@@ -11,13 +11,13 @@
  *   and collapsed via CSS :empty
  */
 
-import { api, ApiError, MatchConnection, readSessionToken, writeSessionToken } from "./shared/api.js?v=k5";
-import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k5";
+import { api, ApiError, MatchConnection, readSessionToken, writeSessionToken } from "./shared/api.js?v=k10";
+import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k10";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
 import { confettiBurst } from "./shared/confetti.js";
-import { loadGameModule } from "./games/registry.js";
-import { createChatPanel } from "./chat-panel.js?v=k5";
+import { loadGameModule } from "./games/registry.js?v=k10";
+import { createChatPanel } from "./chat-panel.js?v=k10";
 import {
   fetchUiConfig,
   isChatReadOnly,
@@ -27,7 +27,7 @@ import {
   createSpeechBubbleFeed,
   COACH_SEAT,
   CHAT_READ_ONLY_HINT,
-} from "./shared/chat.js?v=k5";
+} from "./shared/chat.js?v=k10";
 import {
   createBubbleQueue,
   BUBBLE_MIN_SHOW_MS,
@@ -49,9 +49,13 @@ import {
   restartPayload,
   restartLabel,
   seatDisplay,
+  seatLabelOf,
+  seatColorName,
+  seatStoneClass,
   seatKindLabel,
   levelOf,
   levelVisible,
+  supportsLevels,
   LEVEL_VALUES,
   LEVEL_LABELS,
   LEVEL_HINTS,
@@ -63,15 +67,22 @@ import {
   setHostAvatar,
   getAgentAvatar,
   getHostAvatar,
-} from "./shared/mode.js";
+} from "./shared/mode.js?v=k10";
 import {
   moveText as doudizhuMoveText,
   parseCard as doudizhuParseCard,
   seatRoleLabel as doudizhuRoleLabel,
   seatRoleClass as doudizhuRoleClass,
 } from "./games/doudizhu/logic.js";
-import { cardChip as doudizhuCardChip } from "./games/doudizhu/table.js";
-import { GAME_NAMES } from "./shared/matches.js";
+import { cardChip as doudizhuCardChip } from "./games/doudizhu/table.js?v=k10";
+// Aeroplane's colour vocabulary comes from the game module itself (pink/blue/gold/
+// purple). Keeping the same ?v=3 query as games/aeroplane/index.js reuses the one
+// module instance instead of pulling a second, potentially stale copy.
+import {
+  COLOUR_LABELS as aeroColourLabels,
+  COLOUR_THEME as aeroColourTheme,
+} from "./games/aeroplane/logic.js?v=3";
+import { GAME_NAMES } from "./shared/matches.js?v=k10";
 import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
 import "./shared/atmo.js";
 
@@ -145,6 +156,25 @@ function isCardGame(match) {
   return String((match && match.kind) || "") === "doudizhu";
 }
 
+function isAeroplane(match) {
+  return String((match && match.kind) || "") === "aeroplane";
+}
+
+/* Aeroplane colour for a log seat: read view.players[].colour, never the seat index
+ * (a two-player table is seat 0 pink / seat 1 gold, so seat-as-colour would paint the
+ * second seat blue). Missing seat or colour returns null so callers keep a neutral
+ * dot instead of guessing. */
+function aeroColourOf(match, seatIndex) {
+  if (!Number.isInteger(seatIndex)) return null;
+  const players = match && match.view && Array.isArray(match.view.players) ? match.view.players : [];
+  // Current views carry seat; older snapshots fall back to array order, still by colour.
+  const indexed = players[seatIndex];
+  const player =
+    players.find((p) => p && p.seat === seatIndex) || (indexed && indexed.seat == null ? indexed : null);
+  const colour = player ? player.colour : null;
+  return Number.isInteger(colour) && colour >= 0 && colour < aeroColourTheme.length ? colour : null;
+}
+
 /** 座位卡上是否显示「剩余张数」：牌类公开信息（counts）。 */
 function seatCountOf(match, index) {
   if (!isCardGame(match)) return null;
@@ -156,6 +186,8 @@ function seatCountOf(match, index) {
 function turnVerb(match) {
   const v = match && match.view;
   if (isCardGame(match)) return String(v && v.phase) === "bid" ? "叫分" : "出牌";
+  if (match && match.kind === "chess") return "走棋";
+  if (match && match.kind === "aeroplane") return String(v && v.phase) === "choose" ? "选飞机" : "掷骰";
   return "落子";
 }
 
@@ -182,10 +214,10 @@ function statusInfo(match) {
     if (isCardGame(match)) {
       const verb = String(match.view && match.view.phase) === "bid" ? "叫分中…" : "出牌中…";
       if (identity === "nori") return { kind: "thinking", text: `${getHostAgentName()}${verb}` };
-      return { kind: "thinking", text: `${seatDisplay(seat, index, practice)} ${verb}` };
+      return { kind: "thinking", text: `${seatDisplay(seat, index, practice, match.labels)} ${verb}` };
     }
     if (identity === "nori") return { kind: "thinking", text: `${getHostAgentName()}思考中…` };
-    return { kind: "thinking", text: `${seatDisplay(seat, index, practice)} 思考中…` };
+    return { kind: "thinking", text: `${seatDisplay(seat, index, practice, match.labels)} 思考中…` };
   }
   return { kind: "wait", text: "等待开局…" };
 }
@@ -272,7 +304,14 @@ function refreshBoard() {
   if (pageDisposed || !gameCtl || !view) return;
   // 代下中棋盘不归人手：人设接手本方回合，落子输入关闭（状态行有说明）
   const humanPlays = canAct(view) && !delegatedOf(view);
-  gameCtl.update(view, { canAct: humanPlays, busy, over: isOver(view), delegated: delegatedOf(view) });
+  gameCtl.update(view, {
+    canAct: humanPlays,
+    busy,
+    over: isOver(view),
+    delegated: delegatedOf(view),
+    // 模块状态行（如飞行棋「代下中」）用当前宿主名，不写死任何身份词。
+    hostName: getHostAgentName(),
+  });
 }
 
 /* Seat avatar: on load failure fall back to the name's first character while
@@ -336,7 +375,10 @@ function renderSeats(match) {
   // Three-seat detection shares one rule with the lobby and the turn-seat helper
   // (shared/mode.js); this file keeps no local seat-count copy.
   const three = isThreeSeatMatch(match);
-  box.classList.toggle("seats-3", three);
+  // 四席（飞行棋四人局）单独一档：桌面四列、窄屏 2×2；三席（斗地主）CSS 原样保留。
+  const four = seats.length === 4;
+  box.classList.toggle("seats-3", three && !four);
+  box.classList.toggle("seats-4", four);
   const over = isOver(match);
   const w = waitingOnSeat(match);
   // 陪练局（人设是队友）：对手座位是陪练/进阶对手，绝不挂人设头像冒充对手；
@@ -355,7 +397,7 @@ function renderSeats(match) {
     if (three) tile.classList.add("seat-compact");
 
     const identity = seatIdentity(match, seat, i);
-    const name = seatDisplay(seat, i, seatPractice(i));
+    const name = seatDisplay(seat, i, seatPractice(i), match.labels);
     const thinking = !over && !!(w && w.index === i);
     const isMine = typeof match.me === "number" && match.me === i;
     tile.dataset.seat = String(i);
@@ -389,7 +431,7 @@ function renderSeats(match) {
       }
       tile.appendChild(wrap);
     } else {
-      tile.appendChild(el("span", `stone-ic s${i + 1}`));
+      tile.appendChild(el("span", `stone-ic ${seatStoneClass(match, i)}`));
     }
 
     const main = el("div", "seat-main");
@@ -402,7 +444,8 @@ function renderSeats(match) {
     if (isMine) idRow.appendChild(el("span", "pill you", "你"));
     // 三人桌：身份由名字承担（人设名/进阶对手名/陪练名），不再叠「陪练」小片；
     // 阵营片移到状态行，名字获得完整一行（375px 不挤成「阿…」）。
-    const kindLabel = three
+    // 教练/预设局同样按驱动判定：两席 coach 局的 agent 座位绝不能挂宿主名。
+    const kindLabel = three || isCoachMatch(match)
       ? cardGame ? "" : seatIdentityLabel(match, seat, i)
       : seatKindLabel(seat, seatPractice(i));
     if (kindLabel && kindLabel !== name) idRow.appendChild(el("span", "pill", kindLabel));
@@ -473,7 +516,7 @@ function renderSeats(match) {
   // 2 座位旧局保持原虚位补位；三人桌座位由服务端下发，不补。
   if (!three) {
     for (let i = seats.length; i < 2; i++) {
-      box.appendChild(el("div", "seat ghost-seat", i === 0 ? "黑方虚位以待" : "白方虚位以待"));
+      box.appendChild(el("div", "seat ghost-seat", `${seatColorName(seatLabelOf(match.labels, i))}虚位以待`));
     }
   }
 }
@@ -481,6 +524,12 @@ function renderSeats(match) {
 function renderStatus(match) {
   const line = $("status-line");
   const info = statusInfo(match);
+  const aeroplane = String((match && match.kind) || "") === "aeroplane";
+  // 飞行棋有模块内的单一 live region（.aero-status，含「掷骰中」与真实结果）；
+  // 全局状态行只做视觉提示，避免同一回合被两处 live region 重复朗读。
+  // 其它棋种保持原来的 aria-live="polite" 行为。
+  if (aeroplane) line.removeAttribute("aria-live");
+  else if (!line.hasAttribute("aria-live")) line.setAttribute("aria-live", "polite");
   line.className = `status-line k-${info.kind}`;
   const participant = typeof match.me === "number" && match.me >= 0;
   const spectating = !participant;
@@ -488,10 +537,13 @@ function renderStatus(match) {
   // aria-live="polite": assigning the same string again re-announces it. Only
   // touch the DOM when the text actually changes.
   if (line.textContent !== text) line.textContent = text;
+  // 飞行棋参与者有模块自己的状态区：对局中不再重复同一条回合文案。
+  // 观战仍保留「观战中 · …」，终局仍沿用原有结果行逻辑（含和棋文字）。
+  const aeroDuplicate = aeroplane && participant && !isOver(match);
   // 终局时结果已由玻璃胶囊（贴纸+结果词）呈现，状态行不再重复同一句
   const rt = String((match.status && match.status.resultText) || "");
   const draw = rt.includes("和") || rt.includes("平");
-  line.classList.toggle("hidden", isOver(match) && participant && !draw);
+  line.classList.toggle("hidden", aeroDuplicate || (isOver(match) && participant && !draw));
 }
 
 /* S3 队友区：陪练局里人设是我方队友——头像/身份/代下状态/发言气泡都在这条
@@ -578,9 +630,10 @@ function showResultSticker(match) {
   const rt = String((match.status && match.status.resultText) || "");
   if (rt.includes("和") || rt.includes("平")) return;
   // 胜方以 status.outcome.winners 为准（各棋种座位语义一致）；缺字段时回落
-  // 结果文案里的「你执的一方 + 胜」判断，兼容旧视图。
+  // 结果文案里的「你执的一方 + 胜」判断，兼容旧视图。座位执色读本局 labels：
+  // 国际象棋 seat 0=白方，与通用棋色相反，写死会把胜/负贴纸弄反。
   const winners = outcomeWinners(match);
-  const mine = match.me === 0 ? "黑方" : "白方";
+  const mine = seatLabelOf(match.labels, match.me);
   const won = winners.length ? winners.includes(match.me) : rt.includes(mine) && rt.includes("胜");
   const glass = el("div", "result-glass");
   const img = document.createElement("img");
@@ -610,15 +663,40 @@ function maybeConfetti(match) {
   confettiBurst($("board-shell"));
 }
 
+/* Empty-log copy: each game says its own thing — aeroplane opens with a roll, not a
+ * stone on a board. */
+function emptyLogText(match) {
+  if (isCardGame(match)) return "还没有出牌，牌桌等第一手。";
+  if (isAeroplane(match)) return "还没有掷骰，等待第一位玩家。";
+  return "还没有落子，棋盘等第一手。";
+}
+
+/* Log row marker: card games keep the play icon, aeroplane gets a colour dot from the
+ * same pink/blue/gold/purple theme as the board and info bar, other board games keep
+ * the black/white stone. */
+function logMarkEl(match, seatIndex) {
+  if (isCardGame(match)) return el("span", "dz-log-ic");
+  if (!isAeroplane(match)) {
+    return el("span", `stone-ic sm ${seatStoneClass(match, seatIndex ?? 0)}`);
+  }
+  const dot = el("span", "aero-dot");
+  const colour = aeroColourOf(match, seatIndex);
+  if (colour == null) return dot; // no colour: neutral dot, no colour claim
+  dot.style.background = aeroColourTheme[colour].mid;
+  const label = `${aeroColourLabels[colour]}方`;
+  dot.title = label;
+  dot.setAttribute("role", "img");
+  dot.setAttribute("aria-label", label);
+  return dot;
+}
+
 function renderLog(match) {
   const list = $("log-list");
   list.textContent = "";
   const log = Array.isArray(match.log) ? match.log : [];
   const recent = log.slice(-LOG_SHOW).reverse();
   if (!recent.length) {
-    list.appendChild(
-      el("li", "log-empty", isCardGame(match) ? "还没有出牌，牌桌等第一手。" : "还没有落子，棋盘等第一手。")
-    );
+    list.appendChild(el("li", "log-empty", emptyLogText(match)));
     return;
   }
   const seats = Array.isArray(match.seats) ? match.seats : [];
@@ -627,18 +705,15 @@ function renderLog(match) {
     const li = el("li", "log-row" + (idx === 0 ? " latest" : ""));
     const si = typeof entry.seat === "number" ? entry.seat : null;
     const seat = si != null ? seats[si] : null;
-    if (isCardGame(match)) li.appendChild(el("span", "dz-log-ic"));
-    else li.appendChild(el("span", `stone-ic sm s${si != null ? si + 1 : 1}`));
+    li.appendChild(logMarkEl(match, si));
     li.appendChild(
       el(
         "span",
         "log-who",
         seat
-          ? seatDisplay(seat, si, practice)
+          ? seatDisplay(seat, si, practice, match.labels)
           : si != null
-            ? si === 0
-              ? "黑方"
-              : "白方"
+            ? seatColorName(seatLabelOf(match.labels, si))
             : "—"
       )
     );
@@ -698,16 +773,16 @@ function restoreActionFocus(key) {
 }
 
 /** 三档等级（初级/中级/高级）：对人设本人 / 进阶对手显示；陪练没有
- * 威胁分析，不摆三档。服务端 POST /matches/{id}/mode 是唯一真相，
- * 失败不乐观更新（按钮态由下一次服务端视图纠正）。 */
-const LEVEL_KINDS = new Set(["gomoku", "reversi"]);
-
+ * 威胁分析，不摆三档。是否支持读 MatchView.supports_levels（shared/mode.js
+ * ::supportsLevels 统一口径；国际象棋因此自动出现，不再按 kind 硬编码）。
+ * 服务端 POST /matches/{id}/mode 是唯一真相，失败不乐观更新（按钮态由下一次
+ * 服务端视图纠正）。 */
 function renderLevelRow(match) {
   const row = $("level-row");
   if (!row) return;
   row.textContent = "";
   const mine = typeof match.me === "number" && match.me >= 0;
-  const show = !!mine && !isOver(match) && LEVEL_KINDS.has(String(match.kind || "")) && levelVisible(match);
+  const show = !!mine && !isOver(match) && supportsLevels(match) && levelVisible(match);
   row.classList.toggle("hidden", !show);
   if (!show) return;
   const current = levelOf(match);

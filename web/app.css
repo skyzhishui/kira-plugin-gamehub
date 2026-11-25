@@ -1238,6 +1238,25 @@ html.dark .hero-banner::after {
   box-shadow: inset 0 0 0 1px rgba(70, 58, 40, 0.2), 0 2px 4px rgba(58, 74, 90, 0.2);
 }
 
+/* 非黑白棋色（飞行棋 粉/蓝/金/紫）：按色名取色，与 games/aeroplane/logic.js 的
+ * COLOUR_THEME 同色系；座位徽标不再因 seat 序号退化成黑白子。 */
+.c-pink {
+  background: radial-gradient(circle at 34% 30%, #ffc6dc, #f04b8f 55%, #bd1f5c);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.3), 0 2px 4px rgba(150, 20, 80, 0.3);
+}
+.c-blue {
+  background: radial-gradient(circle at 34% 30%, #a8dcff, #2f8fe8 55%, #12579b);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.3), 0 2px 4px rgba(20, 70, 130, 0.3);
+}
+.c-gold {
+  background: radial-gradient(circle at 34% 30%, #ffe6a1, #f0a91e 55%, #a86900);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.3), 0 2px 4px rgba(130, 80, 0, 0.3);
+}
+.c-violet {
+  background: radial-gradient(circle at 34% 30%, #dcc6ff, #8a5cf0 55%, #552aa8);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.3), 0 2px 4px rgba(70, 30, 140, 0.3);
+}
+
 /* 座位主区固定两行：身份行（名字+身份片）/ 状态行（思考中/代下中/等待加入）。
  * 两行高度恒在，思考态出现或消失都不会改变卡片高度，棋盘因此不位移。 */
 .seat-main {
@@ -2783,6 +2802,265 @@ a.go:hover::after { transform: translateX(2px); }
   .rv-meta { padding: 0; }
 }
 
+/* ================= 国际象棋（games/chess 专属；页面只提供挂载槽） =================
+ *
+ * 棋盘：canvas 自绘 8×8 玻璃盘（浅冰蓝浅格 + 天空蓝深格），棋子用内部图像服务
+ * 生成的 12 枚套装图；图未就绪时用文字棋子占位，加载完成自动重绘。
+ * 信息条与黑白棋同纪律：两行固定高度，状态（轮到你/对手/将军/终局）切换时
+ * 棋盘绝不位移。升变选择器是棋盘内的浮层，只产出动作字符串，不实现规则。 */
+
+:root {
+  --ch-light: #f2f9ff;
+  --ch-dark: #9dc8e8;
+  --ch-frame: #ffffff;
+  --ch-coord: rgb(46, 84, 120);
+  --ch-last: rgba(226, 168, 246, 0.32);
+  --ch-check: rgba(245, 127, 143, 0.82);
+  --ch-select: rgba(93, 185, 245, 0.34);
+}
+
+html.dark {
+  --ch-light: #2c4a70;
+  --ch-dark: #152236;
+  --ch-frame: #1a2947;
+  --ch-coord: rgb(214, 230, 248);
+  --ch-last: rgba(229, 163, 255, 0.24);
+  --ch-check: rgba(255, 132, 150, 0.85);
+  --ch-select: rgba(77, 166, 255, 0.32);
+}
+
+.board-canvas.ch-board {
+  background: var(--ch-light);
+  border-color: var(--ch-frame);
+  border-radius: 20px;
+}
+
+.ch-meta {
+  width: 100%;
+  /* 与棋盘同宽：宽屏下棋盘按短边收到 ≤560，窄屏按容器宽（不溢出） */
+  max-width: min(100%, 560px);
+  margin: 0 auto;
+  height: 46px;
+  padding: 0 2px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.ch-counts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 20px;
+  min-width: 0;
+}
+
+.ch-you {
+  flex: none;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px dashed var(--line-hover);
+  border-radius: 999px;
+  color: var(--sky-dark);
+  font-size: 10.5px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.ch-you.spectate { color: var(--faint); border-color: var(--line); }
+
+.ch-turn {
+  flex: none;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--chip-bg);
+  color: var(--ink);
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.ch-turn.over { color: var(--faint); }
+
+.ch-round {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.ch-material {
+  margin-left: auto;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--pink-deep);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 第二行（将军/最后一手/易位权）：高度恒定；无内容时留白，不塌高度 */
+.ch-note {
+  height: 18px;
+  line-height: 18px;
+  font-size: 11.5px;
+  color: var(--faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: color 0.2s ease;
+}
+.ch-note.check { color: var(--bad); font-weight: 700; }
+.ch-note.over { color: var(--ink); font-weight: 600; }
+.ch-note.typing { color: var(--sky-dark); font-family: var(--font-mono); font-weight: 600; }
+
+/* 升变选择器：贴着落点的毛玻璃浮层；默认高亮「后」，键盘左右切换、回车确认，
+ * Esc 关闭并把焦点还给棋盘。面板只产出带后缀的 UCI 字符串。 */
+.ch-promo {
+  position: absolute;
+  z-index: 6;
+  transform: translate(-50%, -50%);
+  width: min(calc(100% - 16px), 268px);
+  padding: 10px 12px 8px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.86);
+  -webkit-backdrop-filter: blur(12px) saturate(1.2);
+  backdrop-filter: blur(12px) saturate(1.2);
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  box-shadow: var(--shadow-hover);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  animation: ch-promo-in 0.18s cubic-bezier(0.2, 0.9, 0.3, 1.1) both;
+}
+html.dark .ch-promo {
+  background: rgba(20, 32, 58, 0.9);
+  border-color: rgba(130, 190, 255, 0.3);
+}
+
+@keyframes ch-promo-in {
+  from { opacity: 0; transform: translate(-50%, -48%) scale(0.94); }
+}
+
+.ch-promo-title {
+  margin: 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.ch-promo-row {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+}
+
+.ch-promo-btn {
+  appearance: none;
+  width: 54px;
+  height: 58px;
+  padding: 3px 2px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--chip-bg);
+  color: var(--ink);
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.ch-promo-btn:hover { transform: translateY(-1px); border-color: var(--line-hover); }
+.ch-promo-btn.on {
+  border-color: var(--pink-deep);
+  box-shadow: 0 0 0 2px var(--pink-soft);
+}
+.ch-promo-btn:focus-visible { outline: 2px solid var(--sky-dark); outline-offset: 2px; }
+
+.ch-promo-pic { width: 34px; height: 34px; object-fit: contain; }
+.ch-promo-glyph { font-size: 25px; line-height: 34px; }
+.ch-promo-name { font-size: 10.5px; line-height: 12px; color: var(--ink-soft); }
+
+.ch-promo-text {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ch-promo-label {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.ch-promo-input {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--white);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.ch-promo-input:focus-visible { outline: 2px solid var(--sky-dark); outline-offset: 1px; }
+.ch-promo-input[aria-invalid="true"] { border-color: var(--bad); }
+
+.ch-promo-send {
+  appearance: none;
+  flex: none;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--line-hover);
+  border-radius: 9px;
+  background: var(--sky-pale);
+  color: var(--sky-dark);
+  font-size: 11px;
+  cursor: pointer;
+}
+.ch-promo-send:hover { background: var(--sky-pale-2); }
+
+.ch-promo-cancel {
+  appearance: none;
+  align-self: center;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--faint);
+  font-size: 11px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ch-promo { animation: none; }
+  .ch-promo-btn { transition: none; }
+}
+
+@media (max-width: 480px) {
+  .ch-counts { gap: 5px; }
+  .ch-you, .ch-turn { padding: 0 6px; font-size: 10px; }
+  .ch-meta { padding: 0; }
+  .ch-promo { padding: 9px 10px 7px; gap: 7px; }
+  .ch-promo-btn { width: 48px; height: 54px; }
+  .ch-promo-pic { width: 30px; height: 30px; }
+}
+
 /* ================= 三人桌（斗地主：games/doudizhu 专属；页面只提供挂载槽） =================
  *
  * 座位卡：三列等宽，头像在左 + 剩余张数角标；身份片（地主/农民/叫分中）与
@@ -2795,6 +3073,13 @@ a.go:hover::after { transform: translateX(2px); }
  * 渐变，不手画 SVG 冒充正式素材。 */
 
 .seats.seats-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+
+/* 四席（飞行棋四人局）：桌面四列等宽；窄屏 2×2——四列在 320px 会把名字挤没。
+ * 座位卡沿用 .seat-compact 的紧凑纪律，状态切换不撑高卡片、不推移棋盘。 */
+.seats.seats-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+@media (max-width: 719px) {
+  .seats.seats-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+}
 
 .seat.seat-compact {
   height: 56px;
@@ -3457,6 +3742,185 @@ html.dark .dz-card.red { color: #e11d48; }
 .hands-seg { flex: 1 1 auto; min-width: 0; }
 .hands-seg .seg-opt { padding-inline: 6px; }
 
+/* 棋种公开选项（飞行棋起飞点数）：原生 select，外观与分段按钮同族 */
+.option-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--sky-pale);
+  color: var(--ink);
+  font: 600 12px/1.2 var(--font-body);
+}
+.option-select:focus-visible { outline: 2px solid var(--sky); outline-offset: 1px; }
+
+/* ================= 飞行棋（games/aeroplane 专属；页面只提供挂载槽） =================
+ * 棋盘与交互都由模块内的 SVG 绘制；这里只处理深色主题下大幅浅色底图的观感：
+ * 轻微降亮/降饱和避免夜间刺眼，同时减弱雾面，保留底图颜色与云朵细节。 */
+html.dark .aero-board .aero-art { filter: brightness(.92) saturate(.94); }
+html.dark .aero-frost rect { opacity: .12; }
+/* 信息条：每位玩家前面一颗棋色小点，颜色说明与棋盘同一套（粉/蓝/金/紫）。 */
+.aero-stats .chip { gap: 5px; }
+.aero-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+  flex: none;
+  box-shadow: 0 0 0 1px rgb(20 24 32 / 0.22);
+}
+/* 叠机提示：纯视觉说明，不进 live region（唯一播报源仍是 .aero-status）。 */
+.aero-stack-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink-soft);
+  text-align: center;
+}
+
+/* ---- 短屏 / 横屏（仅飞行棋）：棋盘与掷骰、选飞机同屏可用 ----
+ * 不改其它棋种：所有规则都挂在 .stage:has(.aero-meta) 下。 */
+@media (max-width: 880px) and (max-height: 640px) {
+  /* 竖屏短视口（如 320×568 四席）：按可用高度收棋盘，信息条里的编号按钮留在首屏。 */
+  body:has(.aero-meta) .match { padding-top: 8px; gap: 8px; }
+  .stage:has(.aero-meta) #board-shell {
+    /* 尺寸即交互契约：不参与全局「减少动效」的 0.01ms 过渡，挂载后立即定高。 */
+    transition: none;
+    flex: none;
+    height: min(86vw, 430px, max(204px, calc(100dvh - 356px)));
+    width: min(100%, max(204px, calc(100dvh - 356px)));
+    min-height: 0;
+    align-self: center;
+  }
+  /* 短屏信息条：把掷骰 / 选飞机放到状态之后，先于到家数与展开战报出现。
+   * 按钮是唯一操作入口，必须在首屏内；到家数/战报是次级信息，可留在滚动区。 */
+  .stage:has(.aero-meta) .aero-status { order: 0; }
+  .stage:has(.aero-meta) .aero-actions { order: 1; }
+  .stage:has(.aero-meta) .aero-stack-hint { order: 2; }
+  .stage:has(.aero-meta) .aero-stats { order: 3; }
+  .stage:has(.aero-meta) .aero-report { order: 4; }
+}
+
+@media (max-width: 880px) and (min-width: 560px) and (max-height: 500px) {
+  /* 横屏手机（667×375 / 844×390）：棋盘在左、座位与操作在右，二者同时可见；
+   * 操作区不再被 430px 的棋盘壳推到首屏之外。 */
+  .stage:has(.aero-meta) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto auto auto auto auto auto;
+    align-content: start;
+    align-items: start;
+    column-gap: 12px;
+    row-gap: 8px;
+  }
+  .stage:has(.aero-meta) #seats { grid-column: 2; grid-row: 1; }
+  /* 右栏只有约半屏宽：四席改成 2×2，名字不再被四列挤成省略号。 */
+  .stage:has(.aero-meta) .seats.seats-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .stage:has(.aero-meta) #mate-zone { grid-column: 2; grid-row: 2; }
+  .stage:has(.aero-meta) #board-meta { grid-column: 2; grid-row: 3; }
+  .stage:has(.aero-meta) #status-line { grid-column: 2; grid-row: 4; }
+  .stage:has(.aero-meta) #level-row { grid-column: 2; grid-row: 5; }
+  .stage:has(.aero-meta) #actions { grid-column: 2; grid-row: 6; }
+  .stage:has(.aero-meta) #chat-status { grid-column: 2; grid-row: 7; }
+  .stage:has(.aero-meta) #chat-readonly { grid-column: 2; grid-row: 8; }
+  .stage:has(.aero-meta) #chat-dock { grid-column: 2; grid-row: 9; }
+  .stage:has(.aero-meta) #board-shell {
+    grid-column: 1;
+    grid-row: 1 / span 6;
+    transition: none;
+    flex: none;
+    height: calc(100dvh - 96px);
+    width: auto;
+    max-height: calc(100vw - 200px);
+    min-height: 160px;
+    aspect-ratio: 1;
+    align-self: start;
+    justify-self: start;
+  }
+}
+/* 宽带短视口（896×414 / 932×430 / 1000×450 等大屏手机或窄窗横屏）：
+ * 宿主默认把侧栏固定在右列、棋盘只吃剩余高度，在 ≤640px 高的宽视口会把棋盘压成几十像素。
+ * 仅飞行棋：这一档改成单列，侧栏移到棋盘下方并可滚动；舞台（棋盘 + 右侧信息条）按视口高度
+ * 取正方形，编号按钮仍在棋盘右侧，不靠滚动才能点。不改变其它棋种和正常桌面布局。 */
+@media (min-width: 881px) and (max-height: 640px) {
+  body:has(.aero-meta) .match {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    overflow-x: hidden;
+    height: 100%;
+  }
+  body:has(.aero-meta) .side-col { min-height: 0; }
+  .stage:has(.aero-meta) {
+    flex: none;
+    /* 下限 300px：极矮的横屏（如 932×320）也保证右栏内容不越出舞台压到侧栏。 */
+    height: max(calc(100dvh - 96px), 300px);
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: repeat(6, auto);
+    align-content: start;
+    align-items: start;
+    column-gap: 12px;
+    row-gap: 8px;
+  }
+  .stage:has(.aero-meta) #seats { grid-column: 2; grid-row: 1; }
+  .stage:has(.aero-meta) .seats.seats-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .stage:has(.aero-meta) #mate-zone { grid-column: 2; grid-row: 2; }
+  .stage:has(.aero-meta) #board-meta { grid-column: 2; grid-row: 3; }
+  .stage:has(.aero-meta) #status-line { grid-column: 2; grid-row: 4; }
+  .stage:has(.aero-meta) #level-row { grid-column: 2; grid-row: 5; }
+  .stage:has(.aero-meta) #chat-status { grid-column: 2; grid-row: 7; }
+  .stage:has(.aero-meta) #chat-readonly { grid-column: 2; grid-row: 8; }
+  .stage:has(.aero-meta) #actions { grid-column: 2; grid-row: 6; }
+  .stage:has(.aero-meta) #chat-dock { grid-column: 2; grid-row: 9; }
+  .stage:has(.aero-meta) #board-shell {
+    grid-column: 1;
+    grid-row: 1 / span 6;
+    transition: none;
+    flex: none;
+    height: max(calc(100dvh - 96px), 300px);
+    width: auto;
+    max-height: none;
+    min-height: 0;
+    aspect-ratio: 1;
+    align-self: start;
+    justify-self: start;
+  }
+}
+/* 桌面棋盘按剩余高度铺满：信息条一变高，棋盘就被压小（掷骰→选飞机时肉眼可见的闪动）。
+ * 仅飞行棋：按钮行、叠机提示与战报摘要始终占位，忙碌态（无按钮）也不塌；展开战报改成向上浮层，
+ * 不参与信息条高度，于是 roll / busy / choose / 叠机 / 战报出现时棋盘尺寸完全不变。
+ * ≤880px 的棋盘高度本来就固定（见上面的响应式规则），不需要这套约束。 */
+@media (min-width: 881px) {
+  .stage:has(.aero-meta) .aero-actions { min-height: 40px; }
+  .stage:has(.aero-meta) .aero-report[hidden] { display: block; visibility: hidden; }
+  /* 叠机提示同样留固定行：出现/消失不改变信息条高度，桌面棋盘尺寸保持不变。 */
+  .stage:has(.aero-meta) .aero-stack-hint { min-height: 1.4em; }
+  .stage:has(.aero-meta) .aero-stack-hint[hidden] { display: block; visibility: hidden; }
+  /* 浮层锚在整条信息条上方（棋盘下缘），不遮住掷骰/选飞机的按钮。 */
+  .stage:has(.aero-meta) .aero-meta { position: relative; }
+  .stage:has(.aero-meta) .aero-report[open] .aero-report-lines {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: calc(100% + 6px);
+    z-index: 6;
+    max-height: min(220px, 30vh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--card-bg);
+    box-shadow: 0 10px 24px rgb(20 40 70 / 0.18);
+    text-align: left;
+  }
+  .stage:has(.aero-meta) .aero-report[open] .aero-report-lines p { margin: 0 0 4px; }
+  .stage:has(.aero-meta) .aero-report[open] .aero-report-lines p:last-child { margin-bottom: 0; }
+}
+
 /* 封面素材未生成时的占位：柔和的牌面纹样（纯渐变，不手画 SVG 充当素材） */
 .card-cover-wrap.card-cover-empty {
   position: relative;
@@ -3489,10 +3953,12 @@ html.dark .dz-card.red { color: #e11d48; }
   .status-line { min-height: 22px; font-size: 16px; }
   .level-row { min-height: 26px; margin-top: 0; }
   .board-meta .rv-meta { max-width: min(100%, 720px); height: 36px; }
+  .board-meta.ch-meta { max-width: min(100%, 760px); height: 40px; }
   .board-skel { width: min(76%, 520px); }
 }
 
 @media (min-width: 1500px) {
   .board-meta .rv-meta { max-width: min(100%, 840px); }
+  .board-meta.ch-meta { max-width: min(100%, 880px); }
   .board-skel { width: min(78%, 620px); }
 }

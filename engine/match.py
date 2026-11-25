@@ -665,7 +665,19 @@ def _varied_bot_move(match: Match, seat: Seat, best: str) -> str:
             "big",
         )
         if isinstance(ranked, list) and len(ranked) > 1 and entropy % 5 == 0:
-            pick = ranked[1 + entropy % min(2, len(ranked) - 1)]
+            top = ranked[0]
+            # A bounded ranking verifies variation against its own best move.
+            # Do not use that verification if the rule bot returned a different move.
+            if isinstance(top, dict) and "bound" in top and top.get("move") != best:
+                return best
+            alternatives = [
+                row for row in ranked[1:]
+                if not isinstance(row, dict)
+                or row.get("variation_ok", "bound" not in row) is True
+            ]
+            if not alternatives:
+                return best
+            pick = alternatives[entropy % min(2, len(alternatives))]
             alt = pick.get("move") if isinstance(pick, dict) else None
             if isinstance(alt, str) and alt:
                 return alt
@@ -688,9 +700,18 @@ def bot_move(match: Match, seat: Seat) -> str | None:
     move = mod.bot(match.state, seat)
     if not move:
         return None
-    if match.kind in ("gomoku", "reversi") and "level" in match.mode_options:
+    # Keep the rule bot authoritative even when a ranker overrides, fails, or
+    # omits a move. Chess's bot and ranker share one cached search result.
+    if getattr(mod, "supports_levels", False) and "level" in match.mode_options:
         move = _varied_bot_move(match, seat, move)
     return move
+
+
+def _append_log(match: Match, entry: LogEntry) -> list[LogEntry]:
+    entries = [*match.log, entry]
+    # These games can exceed MAX_LOG. The log length is also the action index
+    # used for stale-turn checks, so it must keep increasing even in long games.
+    return entries if match.kind in ("doudizhu", "aeroplane", "chess") else entries[-MAX_LOG:]
 
 
 def autoplay(match: Match, now: int) -> Match:
@@ -720,9 +741,7 @@ def autoplay(match: Match, now: int) -> Match:
             t=now,
             cards=_log_cards(cur.kind, cur.state, result.state, seat, move),
         )
-        entries = [*cur.log, entry]
-        # 牌类 6 局可超过 500 个动作；授权以 len(log) 防迟到，不能饱和。
-        cur = replace(cur, state=result.state, log=entries if cur.kind == "doudizhu" else entries[-MAX_LOG:])
+        cur = replace(cur, state=result.state, log=_append_log(cur, entry))
     return cur
 
 
@@ -771,17 +790,15 @@ def apply_match_action(
         result = games.get(match.kind).apply(match.state, seat, move)
         if isinstance(result, MoveResultErr):
             return MatchActionErr("illegal", result.error)
-        log = [
-            *match.log,
+        log = _append_log(
+            match,
             LogEntry(
                 seat=seat,
                 move=result.log or move,
                 t=now,
                 cards=_log_cards(match.kind, match.state, result.state, seat, move),
             ),
-        ]
-        if match.kind != "doudizhu":
-            log = log[-MAX_LOG:]
+        )
         moved = bump({"state": result.state, "log": log})
         # 原子 say：只有合法落子才追加；与落子共用同一个 version/updated_at。
         moved = _append_chat(moved, seat, action.get("say"), now, len(log), by=say_by)
@@ -790,9 +807,7 @@ def apply_match_action(
     if kind == "resign":
         if status.outcome is not None:
             return MatchActionErr("game_over", "对局已经结束")
-        log = [*match.log, LogEntry(seat=seat, move="resign", t=now)]
-        if match.kind != "doudizhu":
-            log = log[-MAX_LOG:]
+        log = _append_log(match, LogEntry(seat=seat, move="resign", t=now))
         return MatchActionOk(bump({"resigned": seat, "log": log}))
 
     if kind == "say":
@@ -867,6 +882,7 @@ def view_match(match: Match, viewer: Seat | None) -> dict[str, Any]:
     return {
         "id": match.id,
         "kind": match.kind,
+        "supports_levels": bool(getattr(mod, "supports_levels", False)),
         "created_at": match.created_at,
         "updated_at": match.updated_at,
         "version": match.version,
@@ -1218,7 +1234,7 @@ def agent_view_text(
     assistance = _host_module("assistance")
     analysis_enabled = getattr(assistance, "analysis_enabled", None)
     recommendation_text = getattr(assistance, "recommendation_text", None)
-    if threat_analysis and match.kind in ("gomoku", "reversi") and callable(analysis_enabled):
+    if threat_analysis and getattr(mod, "supports_levels", False) and callable(analysis_enabled):
         threat_analysis = analysis_enabled(match, seat)
     if threat_analysis:
         summary_fn = getattr(mod, "threat_summary", None)

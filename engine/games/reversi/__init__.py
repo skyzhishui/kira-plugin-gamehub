@@ -406,6 +406,7 @@ class Reversi(GameModule):
     )
     move_help = move_help()
     supports_turn_driver = True
+    supports_levels = True
 
     def create(self, ctx: CreateContext) -> dict[str, Any]:
         return {

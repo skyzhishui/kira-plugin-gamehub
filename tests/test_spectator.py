@@ -16,11 +16,11 @@ from test_web_api import FakeWS, make_plugin, wait_for
 
 
 @pytest.fixture
-async def spectator(tmp_path, monkeypatch):
+async def spectator(tmp_path, request):
     plugin = make_plugin(tmp_path)
     plugin.api = GamehubApi(plugin)
     plugin.host_agent_name = "AI"
-    created = (await plugin.api.create_match({"kind": "gomoku"}))["data"]
+    created = (await plugin.api.create_match({"kind": getattr(request, "param", "gomoku")}))["data"]
     server = SpectatorServer(plugin)
     match_id = created["match"]["id"]
     token = await server.invitation(match_id)
@@ -88,6 +88,84 @@ async def test_listener_shutdown_closes_websockets(spectator):
         if frame.type.name in {"CLOSE", "CLOSED"}:
             break
     assert frame.type.name in {"CLOSE", "CLOSED"}
+
+
+@pytest.mark.parametrize("spectator", ["aeroplane"], indirect=True)
+async def test_aeroplane_spectator_http_and_ws_never_project_rng(spectator):
+    plugin, _, client, match_id, invite, seat_token = spectator
+    room = await plugin.rooms.get_or_load(match_id)
+    identity = await enter(client, match_id, invite)
+    credential = identity["credential"]
+    path = f"/api/plugin/kira-plugin-gamehub/matches/{match_id}"
+    response = await client.get(path, headers={"Authorization": f"Bearer {credential}"})
+    assert response.status == 200
+    snapshot = (await response.json())["data"]["match"]
+
+    def check_public(match):
+        assert match["me"] is match["view"]["you"] is None
+        assert match["mode_options"]["preset"] == "four"
+        assert len(match["view"]["players"]) == 4
+        assert "state" not in match and '"rng"' not in json.dumps(match)
+        assert seat_token not in json.dumps(match)
+
+    check_public(snapshot)
+    async with client.ws_connect(f"/ws/plugin/kira-plugin-gamehub/matches/{match_id}/ws?access={credential}") as ws:
+        assert (await ws.receive_json(timeout=2)) == {"type": "match", "match": snapshot}
+        await room.apply(0, {"type": "move", "move": "roll"}, client_version=snapshot["version"])
+        updated = (await ws.receive_json(timeout=2))["match"]
+        assert updated["version"] == snapshot["version"] + 1
+        check_public(updated)
+
+
+@pytest.mark.parametrize("spectator", ["chess"], indirect=True)
+async def test_chess_spectator_opening_and_final_projection(spectator):
+    plugin, _, client, match_id, invite, seat_token = spectator
+    room = await plugin.rooms.get_or_load(match_id)
+    plan = "private chess strategy"
+    await room.set_plan(1, text=plan, ttl_moves=8, ttl_s=60)
+    identity = await enter(client, match_id, invite)
+    credential = identity["credential"]
+    path = f"/api/plugin/kira-plugin-gamehub/matches/{match_id}"
+    headers = {"Authorization": f"Bearer {credential}"}
+
+    def public_view(match):
+        assert match["kind"] == "chess" and match["supports_levels"] is True
+        assert match["me"] is None
+        assert "state" not in match
+        for seat in match["seats"]:
+            assert seat.keys().isdisjoint({"plan", "token"})
+        serialized = json.dumps(match)
+        assert all(secret not in serialized for secret in (plan, seat_token, invite, credential))
+        view = match["view"]
+        assert view["you"] is None and "history" not in view
+        return view
+
+    response = await client.get(path, headers=headers)
+    assert response.status == 200
+    snapshot = (await response.json())["data"]["match"]
+    opening = public_view(snapshot)
+    assert opening["ep"] is opening["checkSquare"] is None
+    assert opening.keys().isdisjoint({"last", "result"})
+    assert "e2e4" in opening["legal"] and len(opening["legal"]) == 20
+
+    async with client.ws_connect(f"/ws/plugin/kira-plugin-gamehub/matches/{match_id}/ws?access={credential}") as ws:
+        assert (await ws.receive_json(timeout=2)) == {"type": "match", "match": snapshot}
+        for seat, move in enumerate(("f2f3", "e7e5", "g2g4", "d8h4")):
+            if seat % 2 == 0:
+                await room.apply(0, {"type": "move", "move": move}, client_version=room.match.version)
+            else:
+                match, error = await room.apply_ai_move(1, move)
+                assert match is not None and not error
+            frame = await ws.receive_json(timeout=2)
+            assert frame["type"] == "match"
+            view = public_view(frame["match"])
+            assert view["last"]["uci"] == move
+
+        assert view["over"] is True and view["legal"] == []
+        assert view["result"]["winner"] == "b"
+        assert view["last"]["san"] == "Qh4#"
+    assert room.match.state["history"] and room.match.seats[1].plan["text"] == plan
+    assert (await client.get(path, headers=headers)).status == 410
 
 
 async def test_temporary_identity_scoped_history_chat_and_expiry(spectator, monkeypatch):

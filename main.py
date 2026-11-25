@@ -1,4 +1,4 @@
-"""KiraAI Game Hub plugin — gomoku, reversi and doudizhu.
+"""KiraAI Game Hub plugin — gomoku, reversi, chess, aeroplane and doudizhu.
 
 The game engine lives in ``engine/`` (host-independent). This module only wires
 KiraAI extension points:
@@ -49,29 +49,31 @@ GAME_NEW_PARAMS: dict[str, Any] = {
     "properties": {
         "kind": {
             "type": "string",
-            "description": "gomoku（五子棋，默认）、reversi（黑白棋）、doudizhu（斗地主）",
+            "description": "gomoku（五子棋，默认）、reversi（黑白棋）、chess（国际象棋）、aeroplane（飞行棋）、doudizhu（斗地主）",
         },
         "mode": {
             "type": "string",
             "enum": [modes.MODE_NORI, modes.MODE_BOT],
-            "description": "nori=与宿主 AI 对战（默认，由通知回合驱动）；bot=规则陪练",
+            "description": "nori=与宿主 AI 对战（默认，由通知回合驱动）；bot=规则陪练（飞行棋请改用 preset）",
         },
         "role": {
             "type": "string",
             "enum": [modes.ROLE_OPPONENT, modes.ROLE_TEAMMATE],
-            "description": "opponent=对手；teammate=宿主 AI 做你的队友（可代打）",
+            "description": "opponent=对手；teammate=宿主 AI 做你的队友（可代打；飞行棋请改用 preset）",
         },
         "opponent": {
             "type": "string",
             "enum": ["ai", "bot", "nori"],
-            "description": "ai/nori=宿主 AI 本人（默认）；bot=规则陪练",
+            "description": "ai/nori=宿主 AI 本人（默认）；bot=规则陪练（飞行棋请改用 preset）",
         },
         "difficulty": {
             "type": "string",
             "enum": ["easy", "advanced"],
-            "description": "仅 opponent=bot 时有效：easy=规则陪练；advanced=game_agent 作为对手",
+            "description": "仅 opponent=bot 时有效（飞行棋不适用）：easy=规则陪练；advanced=game_agent 作为对手",
         },
         "name": {"type": "string", "description": "用户在这一局的显示名（可选）"},
+        "players": {"type": "integer", "minimum": 2, "maximum": 4, "description": "飞行棋人数（默认四人）"},
+        "preset": {"type": "string", "description": "飞行棋阵容：duel_turn / duel_agent（模型对手）/ trio / four；省略时按人数选阵容，默认四人"},
         "lineup": {
             "type": "string",
             "enum": list(modes.LINEUPS),
@@ -80,8 +82,8 @@ GAME_NEW_PARAMS: dict[str, Any] = {
         "hands": {"type": "integer", "enum": [1, 3, 6], "description": "斗地主局数，默认 1"},
         "level": {
             "type": "string",
-            "enum": ["beginner", "intermediate", "advanced"],
-            "description": "五子棋/黑白棋难度：初级无分析，中级带坐标分析（默认），高级另加推荐",
+            "enum": list(modes.LEVELS),
+            "description": "五子棋/黑白棋/国际象棋难度：初级无分析，中级带坐标分析（默认），高级另加推荐",
         },
     },
     "additionalProperties": False,
@@ -269,7 +271,7 @@ class GamehubPlugin(BasePlugin):
     @register.tool(
         name="game_list",
         description=(
-            "列出可玩的游戏（五子棋、黑白棋、斗地主）与走子写法。"
+            "列出可玩的游戏（五子棋、黑白棋、国际象棋、飞行棋、斗地主）与走子写法。"
             "用户问「能玩什么」「有哪些游戏」「怎么走子」时使用。"
         ),
         params=_EMPTY_PARAMS,
@@ -280,10 +282,11 @@ class GamehubPlugin(BasePlugin):
     @register.tool(
         name="game_new",
         description=(
-            "开始一局游戏（五子棋、黑白棋、斗地主）。用户说「来一局」「下棋」「斗地主」"
-            "时使用。默认五子棋，也可用 kind=reversi 开黑白棋。默认与当前宿主 AI 对战"
-            "（她的走子由行动通知回合驱动）；opponent=bot 是规则陪练；"
-            "difficulty=advanced 会让插件 game_agent 作为对手。同一时间只能有一局未结束；"
+            "开始一局游戏（五子棋、黑白棋、国际象棋、飞行棋、斗地主）。用户说「来一局」「下棋」「飞行棋」「斗地主」"
+            "时使用。默认五子棋；飞行棋用 kind=aeroplane，默认四人，可指定 preset 或 players。"
+            "非飞行棋默认与当前宿主 AI 对战；opponent=bot 是规则陪练，difficulty=advanced 选择 game_agent。"
+            "飞行棋不用这些陪练参数；preset=duel_agent 才选模型单挑。"
+            "同一时间只能有一局未结束；"
             "若已有对局会直接返回该局，不会新建。"
         ),
         params=GAME_NEW_PARAMS,

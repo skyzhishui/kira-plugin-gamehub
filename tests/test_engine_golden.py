@@ -68,7 +68,7 @@ REPLAYS = sorted(GOLDEN.glob("*.json"))
 
 def test_replays_cover_two_complete_games_of_each_kind():
     counts = Counter(json.loads(path.read_text(encoding="utf-8"))["kind"] for path in REPLAYS)
-    assert counts == {"gomoku": 2, "reversi": 2, "doudizhu": 2}
+    assert counts == {"gomoku": 2, "reversi": 2, "doudizhu": 2, "chess": 2}
 
 
 @pytest.mark.parametrize("path", REPLAYS, ids=lambda path: path.stem)
@@ -340,6 +340,7 @@ def test_doudizhu_bomb_then_rocket_overrides_the_trick():
 
 @pytest.mark.parametrize("kind,phase", [
     ("gomoku", None), ("reversi", None), ("doudizhu", "bid"), ("doudizhu", "play"),
+    ("chess", None),
 ])
 def test_seat_and_anonymous_views(kind, phase):
     match = new_match(kind, seed=12)
@@ -363,6 +364,15 @@ def test_seat_and_anonymous_views(kind, phase):
             assert all(value not in rendered for value in (seat.token, seat.actor, seat.session_id))
 
         view = projection["view"]
+        if kind == "chess":
+            assert view["board"] == match.state["board"]
+            assert set(view) == {
+                "board", "turn", "you", "castling", "ep", "fen", "plies", "moveNumber",
+                "halfmove", "check", "checkSquare", "legal", "captured", "material", "over",
+            }
+            assert view["you"] == (None if viewer is None else "wb"[viewer])
+            assert len(view["legal"]) == 20
+            continue
         if kind != "doudizhu":
             assert view["cells"] == match.state["cells"]
             assert view["you"] == (None if viewer is None else viewer + 1)
