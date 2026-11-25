@@ -40,17 +40,17 @@ export function colorName(color) {
 /** 解析一张牌 ID。非法输入返回 null（调用方跳过，绝不猜）。
  * 传入已解析的牌对象（含 id）时原样复用，方便内部传递。 */
 export function parseCard(card) {
-  if (card && typeof card === "object" && typeof card.id === "string") return card;
-  const id = String(card == null ? "" : card).trim().toUpperCase();
-  if (!id) return null;
+  const parsed = card && typeof card === "object" && typeof card.id === "string";
+  const id = parsed ? card.id : String(card == null ? "" : card).trim().toUpperCase();
+  const m = /^([RYGB])([0-9]|S|R|D2)$/.exec(id);
+  if (!m && id !== "W" && id !== "WD4") return null;
+  if (parsed) return card;
   if (id === "W") {
     return { id, color: "", kind: "wild", rank: "", symbol: "wild", label: ACTION_TEXT.wild, isWild: true };
   }
   if (id === "WD4") {
     return { id, color: "", kind: "wild4", rank: "", symbol: "wild4", label: ACTION_TEXT.wild4, isWild: true };
   }
-  const m = /^([RYGB])(10|[0-9]|S|R|D2)$/.exec(id);
-  if (!m) return null;
   const color = m[1];
   const face = m[2];
   const prefix = COLOR_LABELS[color];

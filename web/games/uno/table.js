@@ -36,7 +36,7 @@ import {
   topColor,
   topOf,
   youOf,
-} from "./logic.js";
+} from "./logic.js?v=2";
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);

@@ -149,6 +149,10 @@ def _penalty(state: UnoState, seat: Seat, amount: int) -> str:
     return f"{seat_label(seat)}抽 {len(cards)} 张"
 
 
+def _any_playable(hands: list[list[str]], top: dict[str, str]) -> bool:
+    return any(matches(card, top) for hand in hands for card in hand)
+
+
 def _challenge(state: UnoState, seat: Seat, move: str) -> str:
     challenge = state["challenge"]
     source, previous_color = challenge["of"], challenge["prevColor"]
@@ -169,7 +173,7 @@ def _draw(state: UnoState, seat: Seat) -> str:
     cards = _take(state, 1)
     name = seat_label(seat)
     if not cards:
-        if not any(matches(card, state["top"]) for card in state["hands"][seat]):
+        if not _any_playable(state["hands"], state["top"]):
             state["phase"] = "over"
             return _DRAW_TIE
         state["current"] = _next(state, seat)
@@ -324,7 +328,7 @@ def validate_state(state: Any) -> str:
     )) or [i for i, hand in enumerate(hands) if not hand] != ([] if winner is None else [winner]):
         return "state.winner 非法"
     if phase == "over" and winner is None and (
-        deck or len(discard) > 1 or any(matches(card, top) for card in hands[current])
+        deck or len(discard) > 1 or _any_playable(hands, top)
     ):
         return "state 平局条件不成立"
     physical = [*deck, *(item["card"] for item in discard), *(card for hand in hands for card in hand)]

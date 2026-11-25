@@ -59,9 +59,12 @@ test("牌 ID：数字 / 功能牌 / Wild 全解析，非法值返回 null", () =
   assert.equal(parseCard("W").kind, "wild");
   assert.equal(parseCard("W").isWild, true);
   assert.equal(parseCard("WD4").kind, "wild4");
-  for (const bad of ["", "Z5", "R11", "R", "S3", null, undefined, "5R"]) {
+  for (const bad of ["", "Z5", "R10", "Y10", "G10", "B10", "R11", "R", "S3", null, undefined, "5R"]) {
     assert.equal(parseCard(bad), null, `应拒绝 ${String(bad)}`);
   }
+  assert.equal(parseCard({ id: "R10" }), null);
+  const parsed = parseCard("B9");
+  assert.equal(parseCard(parsed), parsed);
   assert.equal(symbolOf("RS"), "skip");
   assert.equal(symbolOf("WD4"), "wild4");
   assert.equal(symbolOf("R5"), "");
@@ -98,6 +101,7 @@ test("parseMove：规范形式与宽容别名", () => {
   assert.equal(parseMove("接受").verb, "pass");
   assert.equal(parseMove(""), null);
   assert.equal(parseMove("nonsense"), null);
+  assert.equal(parseMove("play R10"), null);
 });
 
 test("moveText：日志显示中文，不出现英文协议", () => {

@@ -74,8 +74,8 @@ export function loadGameModule(kind) {
   const urls = moduleUrls(k);
   if (k === "chess") urls[0] += "?v=2";
   if (k === "aeroplane") urls[0] += "?v=7";
-  if (k === "doudizhu") urls[0] += "?v=k11";
-  if (k === "uno") urls[0] += "?v=1";
+  if (k === "doudizhu") urls[0] += "?v=k12";
+  if (k === "uno") urls[0] += "?v=2";
   if (!urls.length) return Promise.resolve(null);
   if (!cache.has(k)) {
     cache.set(k, importFirst(urls));
