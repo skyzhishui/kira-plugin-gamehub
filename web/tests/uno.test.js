@@ -348,11 +348,14 @@ test("对局页：UNO 日志只按规范 move 翻，不读 text/cards", () => {
 
 test("match.html：加载 uno/table.css 且版本化", () => {
   const html = read("match.html");
-  assert.match(html, /games\/uno\/table\.css\?v=u2/);
+  assert.match(html, /games\/uno\/table\.css\?v=u3/);
 });
 
 test("uno/table.css：作用域 + 四色 + 断点 + reduced-motion", () => {
   const css = read("games/uno/table.css");
+  for (const height of [940, 820]) {
+    assert.equal(css.split(`@media (min-width: 881px) and (max-height: ${height}px)`).length - 1, 1);
+  }
   assert.match(css, /\.uno-shell\s*\{/);
   for (const token of ["--uno-red", "--uno-yellow", "--uno-green", "--uno-blue", "--uno-wild"]) {
     assert.ok(css.includes(token), `缺少 ${token}`);
