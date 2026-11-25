@@ -243,8 +243,10 @@ def _alloc_blocks(plugin: Any, shown: list[Any], grant: Any = None) -> list[str]
     for index, room in enumerate(shown):
         match = getattr(room, "match", None)
         grant_here = _grant_for_match(grant, grant_match_id, match)
+        if match.kind == "uno" and _uno_grant_seat(match, grant_here) is None:
+            grant_here = None
         if index == 0:
-            viewer = _viewer_seat_of(match, _grant_seat(grant, grant_match_id, room))
+            viewer = _viewer_seat_of(match, _grant_seat(grant_here, grant_match_id, room))
             requirement = (
                 _turn_requirements(plugin, match, grant_here) if grant_here else ""
             )
@@ -418,6 +420,10 @@ def example_move(match: Any, seat: int | None) -> str:
             str((state or {}).get("phase") or "") if isinstance(state, dict) else ""
         )
         return "pass" if phase == "play" else "bid 1"
+    if kind == "uno":
+        # Static format illustration only: never a gomoku coordinate, and
+        # never a real card from any seat's hand.
+        return "play R5"
     return "H8"
 
 
@@ -484,7 +490,7 @@ def _turn_requirements(plugin: Any, match: Any, grant: Any) -> str:
         "- 反馈：非法或格式错误的提交不会生效，你会收到一条简短系统通知；"
         "请按本块最新局面修正后重新提交，不要重复同样的非法动作。"
     )
-    if str(getattr(match, "kind", "")) == "doudizhu":
+    if games.hides_private_hand(str(getattr(match, "kind", ""))):
         lines.append("- 边界：不要在公开发言里透露自己的未出手牌或私有策略。")
     rejection = getattr(grant, "last_rejection", None)
     if isinstance(rejection, (tuple, list)) and len(rejection) >= 2:
@@ -544,7 +550,7 @@ def _full_payload_block(
 
     lines = _header_lines(plugin, match, grant=grant)
 
-    snapshot_text = _chat_snapshot(match, viewer_seat)
+    snapshot_text = _context_snapshot(match, viewer_seat, grant)
     if snapshot_text:
         lines.append(
             f"- 完整局面（match {match_id} · version {version} · "
@@ -813,6 +819,16 @@ def _header_lines(plugin: Any, match: Any, *, grant: Any = None) -> list[str]:
         colors = "- 席位：" + "、".join(
             f"{_safe(s.name)}（{_safe(_label(labels, i))}）" for i, s in enumerate(seats)
         )
+    elif match.kind == "uno":
+        # UNO 是 2-4 席牌桌：立场行只写本席身份，席位行列出全桌，
+        # 不把 3/4 人桌误写成单一「对手」。
+        who = _bot_name(plugin)
+        me = grant_seat if isinstance(grant_seat, int) else ai_seat
+        stance = f"- 立场：{who}操作座位{me if me is not None else '?'}"
+        colors = "- 席位：" + "、".join(
+            f"座位{i} {_safe(s.name)}（{_safe(_label(labels, i))}）"
+            for i, s in enumerate(seats)
+        )
 
     return [
         f"- 对局 ID：{match_id}",
@@ -860,7 +876,7 @@ def _describe_room(
             + "、".join(recent)
         )
 
-    snapshot_text = _chat_snapshot(match, viewer_seat) if snapshot else ""
+    snapshot_text = _context_snapshot(match, viewer_seat, grant) if snapshot else ""
     if snapshot_text:
         lines.append(
             f"- 完整局面（match {match_id} · version {version} · "
@@ -879,13 +895,41 @@ def _describe_room(
     return "\n".join(lines)
 
 
+def _context_snapshot(match: Any, viewer_seat: int | None, grant: Any) -> str:
+    if match.kind != "uno":
+        return _chat_snapshot(match, viewer_seat)
+    # The passively injected block is public. An active, current grant from
+    # the session-scoped director lookup is the only exception.
+    if _uno_grant_seat(match, grant) is None:
+        return _chat_snapshot(match, None)
+    names = [_safe(str(s.name or "")) for s in match.seats]
+    try:
+        return games.get(match.kind).describe(match.state, grant.seat, names)
+    except Exception:
+        return _chat_snapshot(match, None)
+
+
+def _uno_grant_seat(match: Any, grant: Any) -> int | None:
+    seat = getattr(grant, "seat", None)
+    if (getattr(grant, "state", None) == "active"
+            and getattr(grant, "notice_sent", False)
+            and time.monotonic() < getattr(grant, "deadline", 0)
+            and getattr(grant, "match_id", None) == match.id
+            and getattr(grant, "move_count", None) == len(match.log)
+            and type(seat) is int and seat in status_of(match).waiting_on):
+        return seat
+    return None
+
+
 def _chat_snapshot(match: Any, viewer_seat: int | None) -> str:
     """Call the game module's optional ``chat_context``; "" on absent/failure.
 
     Failures only lose this match's snapshot, never the summary, other matches
     or the chat turn. Seat display names go with the call (teammate advanced
     turns show "陪练", never impersonate nori); a teammate match's viewer is the
-    human seat.
+    human seat. Hidden-hand games only pass a private seat here when the caller
+    resolved a live, non-shared grant (see ``_alloc_blocks``); everything else
+    gets ``None``.
     """
     try:
         module = games.get(match.kind)

@@ -1,6 +1,6 @@
 # kira-plugin-gamehub
 
-KiraAI game center plugin: gomoku (五子棋), reversi (黑白棋), chess (国际象棋), doudizhu (斗地主), and aeroplane chess (飞行棋).
+KiraAI game center plugin: gomoku (五子棋), reversi (黑白棋), chess (国际象棋), doudizhu (斗地主), aeroplane chess (飞行棋), and UNO (development preview).
 
 - Chat-side: play against the host AI, ask for the board, resign.
 - WebUI: lobby and live match pages for all supported games.
@@ -64,6 +64,12 @@ a built-in lineup with the requested player count (four by default).
 Two identities are kept apart: the **host agent** (the persona KiraAI runs,
 e.g. Seki) plays `driver=turn` seats and speaks the table talk; the plugin's
 **`game_agent`** (default `nori`) plays `driver=agent` seats with its own model.
+
+### UNO (development preview)
+
+- One human at a 2-, 3-, or 4-seat table; two seats by default. In a duel, choose the host AI, the rule bot, or `game_agent`. Three seats add the host AI and `game_agent` to the human; four seats also add the rule bot. See [UNO presets and wire format](docs/HOST_ADAPTER.md#uno-presets-and-wire-format).
+- Match by color, number, or action. Choose a color for a Wild, optionally play the card you just drew, and challenge or accept a Wild Draw Four. The first player to empty their hand wins; no penalty stacking, missed-UNO penalties, or match-series scoring. See [UNO rules and sources](engine/games/uno/README.md).
+- Spectator and unbound chat surfaces receive only public information; the host agent's per-request context block is the one exception and may carry the authorized seat's hand, pending drawn card, and legal moves for its live grant (same rule as doudizhu). The WebUI uses KiraAI's active host identity and neutral styling, not Nori artwork. Formal art is integrated; this preview has not been deployed.
 
 ## Configuration
 
@@ -134,6 +140,7 @@ boundary between shared snapshots and KiraAI's database.
 - [KiraAI host adapter](docs/HOST_ADAPTER.md): adapter provisioning, notices,
   request-scoped tools, REST/WS routes and spectator access.
 - [Doudizhu rules and porting notes](engine/games/doudizhu/README.md).
+- [UNO rules and sources](engine/games/uno/README.md).
 
 ## License
 

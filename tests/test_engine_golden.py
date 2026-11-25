@@ -68,13 +68,14 @@ REPLAYS = sorted(GOLDEN.glob("*.json"))
 
 def test_replays_cover_two_complete_games_of_each_kind():
     counts = Counter(json.loads(path.read_text(encoding="utf-8"))["kind"] for path in REPLAYS)
-    assert counts == {"gomoku": 2, "reversi": 2, "doudizhu": 2, "chess": 2}
+    assert counts == {"gomoku": 2, "reversi": 2, "doudizhu": 2, "chess": 2, "uno": 2}
 
 
 @pytest.mark.parametrize("path", REPLAYS, ids=lambda path: path.stem)
 def test_complete_replay(path):
     case = json.loads(path.read_text(encoding="utf-8"))
-    match = new_match(case["kind"], seed=case["seed"], options=case["options"])
+    kinds = ["human"] * case["players"] if "players" in case else None
+    match = new_match(case["kind"], seed=case["seed"], options=case["options"], kinds=kinds)
     assert digest(match.state) == case["initial_digest"]
     checkpoints = case.get("checkpoints", {})
     seen_checkpoints = set()
@@ -340,7 +341,7 @@ def test_doudizhu_bomb_then_rocket_overrides_the_trick():
 
 @pytest.mark.parametrize("kind,phase", [
     ("gomoku", None), ("reversi", None), ("doudizhu", "bid"), ("doudizhu", "play"),
-    ("chess", None),
+    ("chess", None), ("uno", None),
 ])
 def test_seat_and_anonymous_views(kind, phase):
     match = new_match(kind, seed=12)
@@ -364,6 +365,20 @@ def test_seat_and_anonymous_views(kind, phase):
             assert all(value not in rendered for value in (seat.token, seat.actor, seat.session_id))
 
         view = projection["view"]
+        if kind == "uno":
+            assert set(view) == {
+                "phase", "players", "current", "direction", "top", "discardTop", "counts",
+                "hand", "drawn", "legal", "myTurn", "you", "pendingDraw", "challenge",
+                "winner", "lastMove",
+            }
+            assert view["hand"] == ([] if viewer is None else match.state["hands"][viewer])
+            assert view["you"] == viewer and view["drawn"] is None
+            assert view["counts"] == [7, 7]
+            assert view["myTurn"] is (viewer == 0)
+            assert ("draw" in view["legal"]) is (viewer == 0)
+            if viewer != 0:
+                assert view["legal"] == []
+            continue
         if kind == "chess":
             assert view["board"] == match.state["board"]
             assert set(view) == {

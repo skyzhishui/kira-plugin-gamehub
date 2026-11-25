@@ -72,3 +72,16 @@ test("飞行棋模块图共用同一 logic 版本，且入口引用带版本", (
   assert.ok(versionFrom("games/aeroplane/index.js", "board.js"), "index.js → board.js 需要 ?v=");
   assert.ok(versionFrom("games/aeroplane/board.js", "motion.js"), "board.js → motion.js 需要 ?v=");
 });
+
+test("UNO 模块图：入口、牌桌、共享牌面解析均绕过旧缓存", () => {
+  const registry = read("games/registry.js");
+  const indexVersion = Number(registry.match(/k === "uno"\) urls\[0\] \+= "\?v=(\d+)"/)?.[1]);
+  assert.ok(indexVersion >= 2, "UNO 入口必须绕过旧 index.js 缓存");
+  assert.match(read("games/uno/index.js"), /from "\.\/table\.js\?v=\d+"/);
+  const tableLogic = read("games/uno/table.js").match(/from "\.\/logic\.js(\?v=\d+)"/)?.[1];
+  assert.ok(tableLogic, "UNO 牌桌必须使用版本化的 logic.js");
+  const indexLogic = read("games/uno/index.js").match(/from "\.\/logic\.js(\?v=\d+)"/)?.[1];
+  assert.equal(indexLogic, tableLogic, "UNO 入口与牌桌必须使用同一个 UNO logic.js");
+  const matchLogic = read("match.js").match(/from "\.\/games\/uno\/logic\.js(\?v=\d+)"/)?.[1];
+  assert.equal(matchLogic, tableLogic, "对局记录与牌桌必须使用同一个 UNO logic.js");
+});

@@ -25,12 +25,12 @@
  * 本模块零浏览器全局依赖（Node --test 直测）；IO 一律由调用方注入。
  */
 
-import { normalizeMode, driverOf, getHostAgentName } from "./mode.js?v=k10";
+import { normalizeMode, driverOf, getHostAgentName } from "./mode.js?v=k12";
 
 /** Kind -> Chinese display name. The lobby (cards/title) and the match page share one
  * copy so the previously triplicated literals cannot drift; a server-provided
  * game_name wins when present (see normalizeActiveMatch). */
-export const GAME_NAMES = { gomoku: "五子棋", reversi: "黑白棋", doudizhu: "斗地主", chess: "国际象棋", aeroplane: "飞行棋" };
+export const GAME_NAMES = { gomoku: "五子棋", reversi: "黑白棋", doudizhu: "斗地主", chess: "国际象棋", aeroplane: "飞行棋", uno: "UNO" };
 
 const SEAT_NAMES = ["黑方", "白方"];
 

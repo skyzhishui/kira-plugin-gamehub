@@ -11,13 +11,13 @@
  *   and collapsed via CSS :empty
  */
 
-import { api, ApiError, MatchConnection, readSessionToken, writeSessionToken } from "./shared/api.js?v=k10";
-import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k10";
+import { api, ApiError, MatchConnection, readSessionToken, writeSessionToken } from "./shared/api.js?v=k12";
+import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k12";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
 import { confettiBurst } from "./shared/confetti.js";
-import { loadGameModule } from "./games/registry.js?v=k10";
-import { createChatPanel } from "./chat-panel.js?v=k10";
+import { loadGameModule } from "./games/registry.js?v=k12";
+import { createChatPanel } from "./chat-panel.js?v=k12";
 import {
   fetchUiConfig,
   isChatReadOnly,
@@ -27,7 +27,7 @@ import {
   createSpeechBubbleFeed,
   COACH_SEAT,
   CHAT_READ_ONLY_HINT,
-} from "./shared/chat.js?v=k10";
+} from "./shared/chat.js?v=k12";
 import {
   createBubbleQueue,
   BUBBLE_MIN_SHOW_MS,
@@ -67,14 +67,14 @@ import {
   setHostAvatar,
   getAgentAvatar,
   getHostAvatar,
-} from "./shared/mode.js?v=k10";
+} from "./shared/mode.js?v=k12";
 import {
   moveText as doudizhuMoveText,
   parseCard as doudizhuParseCard,
   seatRoleLabel as doudizhuRoleLabel,
   seatRoleClass as doudizhuRoleClass,
 } from "./games/doudizhu/logic.js";
-import { cardChip as doudizhuCardChip } from "./games/doudizhu/table.js?v=k10";
+import { cardChip as doudizhuCardChip } from "./games/doudizhu/table.js?v=k12";
 // Aeroplane's colour vocabulary comes from the game module itself (pink/blue/gold/
 // purple). Keeping the same ?v=3 query as games/aeroplane/index.js reuses the one
 // module instance instead of pulling a second, potentially stale copy.
@@ -82,12 +82,18 @@ import {
   COLOUR_LABELS as aeroColourLabels,
   COLOUR_THEME as aeroColourTheme,
 } from "./games/aeroplane/logic.js?v=3";
-import { GAME_NAMES } from "./shared/matches.js?v=k10";
+// UNO 的日志/牌面口径单独一套：不复用 doudizhuParseCard / doudizhuMoveText，
+// 否则 play/draw/end/challenge 会被翻成斗地主的「过」或原样英文。
+import { logTextOf as unoLogText } from "./games/uno/logic.js?v=2";
+import { GAME_NAMES } from "./shared/matches.js?v=k12";
 import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
 import "./shared/atmo.js";
 
 const $ = (id) => document.getElementById(id);
 
+/** 牌类棋种：共用「张数/出牌/记录」这层壳；斗地主专属的叫分、地主农民、
+ * 局数倍数等分支必须继续用 isDoudizhu 判定，不能顺手按牌类放开。 */
+const CARD_KINDS = new Set(["doudizhu", "uno"]);
 const LOG_SHOW = 12;
 
 /* ---------------- 状态 ---------------- */
@@ -149,11 +155,41 @@ function canAct(match) {
 /* Current-turn seat: single source is turnSeatOf in shared/mode.js (the lobby and
  * the match page share one three-seat rule), so this file keeps no second copy. */
 function waitingOnSeat(match) {
-  return turnSeatOf(match);
+  const seat = turnSeatOf(match);
+  if (seat) return seat;
+  // UNO 的 view 用 current（不是 turn）：服务端缺 waitingOn 的旧帧按它兜底。
+  // 单一真相仍是 turnSeatOf；这里只是它的缺字段回退，不引入第二套三席规则。
+  const v = match && match.view;
+  const seats = Array.isArray(match && match.seats) ? match.seats : [];
+  const cur = v && v.current != null ? Number(v.current) : NaN;
+  if (Number.isInteger(cur) && cur >= 0 && seats[cur]) return { index: cur, seat: seats[cur] };
+  return null;
 }
 
 function isCardGame(match) {
+  return CARD_KINDS.has(String((match && match.kind) || ""));
+}
+
+function isDoudizhu(match) {
   return String((match && match.kind) || "") === "doudizhu";
+}
+
+function isUno(match) {
+  return String((match && match.kind) || "") === "uno";
+}
+
+/** 牌类「出牌中」的措辞：斗地主分叫分/出牌，UNO 的 +4 阶段叫应手。 */
+function cardThinkingVerb(match) {
+  const phase = String((match && match.view && match.view.phase) || "");
+  if (isDoudizhu(match)) return phase === "bid" ? "叫分中…" : "出牌中…";
+  return phase === "challenge" ? "应手中…" : "出牌中…";
+}
+
+/** 代下/代打的措辞：斗地主是代打，UNO 是代出，棋盘是代下。 */
+function delegateWord(match) {
+  if (isDoudizhu(match)) return "代打";
+  if (isUno(match)) return "代出";
+  return "代下";
 }
 
 function isAeroplane(match) {
@@ -185,7 +221,10 @@ function seatCountOf(match, index) {
 
 function turnVerb(match) {
   const v = match && match.view;
-  if (isCardGame(match)) return String(v && v.phase) === "bid" ? "叫分" : "出牌";
+  if (isCardGame(match)) {
+    if (isDoudizhu(match)) return String(v && v.phase) === "bid" ? "叫分" : "出牌";
+    return String(v && v.phase) === "challenge" ? "应手" : "出牌";
+  }
   if (match && match.kind === "chess") return "走棋";
   if (match && match.kind === "aeroplane") return String(v && v.phase) === "choose" ? "选飞机" : "掷骰";
   return "落子";
@@ -203,7 +242,7 @@ function statusInfo(match) {
     mine,
     delegated,
     myTurn: !!(w && w.index === match.me),
-    act: isCardGame(match) ? "代打" : "代下",
+    act: delegateWord(match),
   });
   if (delInfo) return delInfo;
   if (w) {
@@ -212,7 +251,7 @@ function statusInfo(match) {
     if (seat.kind === "human" && !seat.joined) return { kind: "wait", text: "等待对手入座…" };
     const identity = seatIdentity(match, seat, index);
     if (isCardGame(match)) {
-      const verb = String(match.view && match.view.phase) === "bid" ? "叫分中…" : "出牌中…";
+      const verb = cardThinkingVerb(match);
       if (identity === "nori") return { kind: "thinking", text: `${getHostAgentName()}${verb}` };
       return { kind: "thinking", text: `${seatDisplay(seat, index, practice, match.labels)} ${verb}` };
     }
@@ -458,7 +497,8 @@ function renderSeats(match) {
       if (count != null) chips.appendChild(el("span", "dz-seat-count", `${count} 张`));
     }
     // 自家回合是「轮到你」而不是思考中：阵营片照常显示；别家思考中让位给状态
-    if (cardGame && three && !(thinking && !isMine)) {
+    // 地主/农民只有斗地主有，UNO 的座位卡只写公开张数与「你」。
+    if (isDoudizhu(match) && three && !(thinking && !isMine)) {
       const role = doudizhuRoleLabel(match.view, i);
       if (role) chips.appendChild(el("span", `pill dz-role ${doudizhuRoleClass(match.view, i)}`, role));
     }
@@ -466,13 +506,13 @@ function renderSeats(match) {
     // S3 代下 pill：所有视角可见（观战也知道这手由人设代下），只读不可切换
     if (!over && delegatedOf(match) && seat.kind === "human") {
       const who = getHostAgentName();
-      chips.appendChild(chipsPill("pill accent delegate-pill", isCardGame(match) ? `${who}代打` : `${who}代下`));
+      chips.appendChild(chipsPill("pill accent delegate-pill", `${who}${delegateWord(match)}`));
     }
     if (thinking && !isMine) {
       if (seat.kind === "ai" || seat.kind === "bot") {
         const tp = el("span", "pill think");
         const who = (three ? seatIdentityLabel(match, seat, i) : seatKindLabel(seat, seatPractice(i))) || "思考中";
-        const verb = cardGame ? (String(match.view && match.view.phase) === "bid" ? "叫分中" : "出牌中") : "思考中";
+        const verb = cardGame ? cardThinkingVerb(match).replace(/…$/, "") : "思考中";
         tp.setAttribute("aria-label", `${who}${verb}`);
         tp.appendChild(document.createTextNode(verb));
         if (!cardGame) for (let k = 0; k < 3; k++) tp.appendChild(el("i", "tdot"));
@@ -596,7 +636,7 @@ function renderMateZone(match) {
   nameBox.appendChild(el("span", "pill accent", "队友"));
   zone.appendChild(nameBox);
 
-  const word = isCardGame(match) ? "代打" : "代下";
+  const word = delegateWord(match);
   if (!over && delegated) zone.appendChild(el("span", "pill accent mate-pill", `${word}中`));
   else if (!over && canDelegate(match)) zone.appendChild(el("span", "pill mate-standby", `可${word}`));
 
@@ -675,6 +715,7 @@ function emptyLogText(match) {
  * same pink/blue/gold/purple theme as the board and info bar, other board games keep
  * the black/white stone. */
 function logMarkEl(match, seatIndex) {
+  if (isUno(match)) return el("span", "uno-log-ic");
   if (isCardGame(match)) return el("span", "dz-log-ic");
   if (!isAeroplane(match)) {
     return el("span", `stone-ic sm ${seatStoneClass(match, seatIndex ?? 0)}`);
@@ -718,6 +759,16 @@ function renderLog(match) {
       )
     );
     const rawMove = entry.move != null ? String(entry.move) : "?";
+    // UNO：独立的中文日志口径。线上 log 条目只有 {seat, move, t}，move 是规范形式，
+    // 中文一律由 games/uno/logic.js 自己翻译；不经过 doudizhuParseCard /
+    // doudizhuMoveText，否则 play/draw/end/challenge 会被误翻成「过」或原样英文。
+    if (isUno(match)) {
+      li.appendChild(el("span", "mv", unoLogText(entry) || "?"));
+      const ut = fmtClock(entry.t);
+      if (ut) li.appendChild(el("time", "log-t", ut));
+      list.appendChild(li);
+      return;
+    }
     // 牌类：出牌记录也渲染真实牌面（花牌/王只显示点数花色角标），叫分/过牌/认输仍用文字。
     // 服务端 log.cards 优先；旧记录/测试 fixture 若只有牌 ID 文本则就地解析。
     const rawCards = Array.isArray(entry.cards) ? entry.cards.filter(Boolean) : [];
@@ -848,7 +899,7 @@ function renderActions(match) {
   // S3 代下开关：仅陪练局/教练阵容 + 本人在座（观战者不渲染，后端同样只认座位口令）
   if (mine && canDelegate(match)) {
     const delegated = delegatedOf(match);
-    const word = isCardGame(match) ? "代打" : "代下";
+    const word = delegateWord(match);
     row.appendChild(actionBtn({
       label: delegated ? `停止${word}` : `让${getHostAgentName()}${word}`,
       cls: delegated ? "delegate on" : "delegate",
@@ -961,7 +1012,7 @@ async function onToggleDelegate() {
   const next = !delegatedOf(view);
   const ok = await act(delegateAction(next));
   if (!ok) return;
-  const word = isCardGame(view) ? "代打" : "代下";
+  const word = delegateWord(view);
   const who = getHostAgentName();
   if (next) {
     const w = waitingOnSeat(view);

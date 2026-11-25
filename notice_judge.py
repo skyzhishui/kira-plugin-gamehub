@@ -192,7 +192,8 @@ class NoticeJudge:
             "version": int(getattr(match, "version", 0) or 0),
             "move_count": len(getattr(match, "log", ()) or ()),
             "seat": seat,
-            "move": str(event.get("move") or ""),
+            "move": (match.log[-1].move if match.log else "") if match.kind == "uno"
+                    else str(event.get("move") or ""),
         }
         judgment = await self._evaluate(room, event)
         if self._stopping or getattr(self._plugin, "stopping", False):

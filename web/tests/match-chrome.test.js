@@ -43,8 +43,12 @@ test("paused chip: its own neutral style, never the .hidden display:none utility
 /* ---------------- 2) three-seat turn: one source ---------------- */
 
 test("three-seat turn source is shared: match page delegates and the lobby uses turnSeatOf", () => {
-  assert.match(matchJs, /function waitingOnSeat\(match\) \{\s*return turnSeatOf\(match\);/, "match page delegates to the helper");
-  assert.match(hubJs, /const w = turnSeatOf\(match\);/, "lobby turn line uses the same helper");
+  // The match page still derives from turnSeatOf first; its only fallback is
+  // UNO's `view.current` for frames whose waitingOn is missing.
+  assert.match(matchJs, /function waitingOnSeat\(match\) \{\s*const seat = turnSeatOf\(match\);/, "match page delegates to the helper");
+  assert.match(matchJs, /if \(seat\) return seat;/, "helper result wins before any fallback");
+  assert.match(matchJs, /const cur = v && v\.current != null \? Number\(v\.current\) : NaN;/, "fallback is UNO view.current only");
+  assert.match(hubJs, /const w = turnSeatOf\(match\) \|\| unoSeatOf\(match\);/, "lobby turn line uses the same helper (UNO fallback only)");
   assert.doesNotMatch(matchJs, /seats\.length >= 3/, "match page keeps no second three-seat rule");
   assert.doesNotMatch(hubJs, /seats\.length >= 3/, "lobby keeps no second three-seat rule");
 });

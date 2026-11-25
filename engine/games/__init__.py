@@ -16,6 +16,7 @@ from .reversi import reversi
 from .doudizhu import doudizhu
 from .chess import chess
 from .aeroplane import aeroplane
+from .uno import uno
 
 _MODULES: dict[str, GameModule] = {}
 
@@ -33,6 +34,10 @@ def get(kind: str) -> GameModule:
 
 def maybe_get(kind: str) -> GameModule | None:
     return _MODULES.get(kind)
+
+
+def hides_private_hand(kind: str) -> bool:
+    return bool(getattr(maybe_get(kind), "hidden_information", False))
 
 
 def all_modules() -> list[GameModule]:
@@ -121,12 +126,14 @@ register(reversi)
 register(doudizhu)
 register(chess)
 register(aeroplane)
+register(uno)
 
 __all__ = [
     "all_modules",
     "catalog",
     "create_context",
     "get",
+    "hides_private_hand",
     "maybe_get",
     "register",
 ]

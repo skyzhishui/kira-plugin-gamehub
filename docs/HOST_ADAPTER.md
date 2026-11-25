@@ -388,8 +388,18 @@ seat, `play_<match>` tag syntax (root level, end of reply, move as the tag
 body, never an attribute), the move format with a legal **example**
 (`context.example_move`, labelled format-only), feedback semantics (a
 rejection produces one short notice; correct against the latest snapshot)
-and the unified speech line. Doudizhu adds the private-card boundary
+and the unified speech line. Doudizhu and UNO add the private-card boundary
 (never reveal unplayed cards / private strategy in public speech).
+
+UNO's `chat_context` is public-only for every viewer, including a player.
+Callers must explicitly scope `describe`/`view` to an authorized seat to
+include that seat's private cards or its available actions. A KiraAI action
+notice may point to the match context, but its body uses only public facts.
+The granted seat's private state rides the per-request `gamehub_context`
+block instead (doudizhu's rule): while the grant is live for that session,
+`context._context_snapshot` swaps the public snapshot for that seat's
+`describe` (hand, pending draw, legal actions); the block is `persist=False`
+and never enters stored history.
 
 The requirement section survives every budget-degradation level of the
 block (full payload → summary → minimal): the block may exceed its nominal
@@ -461,6 +471,45 @@ Consequences: turn notices and talk prompts self-reference the host agent;
   connections. Host HTTP auth also accepts the `kira_token` cookie for
   requests without a bearer header, including avatar images. The host WS
   dependency does not use that cookie.
+
+### UNO presets and wire format
+
+Web creation uses `{"kind":"uno","players":3,"mode_options":{"preset":"trio"}}`.
+Chat creation uses `game_new` with `kind="uno"`, `players`, and `preset`.
+The server derives seat assignments; seat 0 is the only human. With no
+count or preset, the default is two seats (`duel_turn`, or `duel_bot` in bot
+mode). UNO does not use chess assistance levels or Doudizhu lineups.
+
+| Preset | Seats | Seat drivers in order |
+|---|---:|---|
+| `duel_turn` | 2 | `human, turn` |
+| `duel_bot` | 2 | `human, bot` |
+| `duel_agent` | 2 | `human, agent` |
+| `trio` | 3 | `human, turn, agent` |
+| `four` | 4 | `human, turn, agent, bot` |
+
+The match action uses `{"type":"move","move":"play WD4 B"}`. Canonical move
+strings are `play R5` (number), `play RS` / `play RR` / `play RD2` (action),
+`play W R` / `play WD4 B` (Wild with `R/Y/G/B` color), `draw`, `end`
+(keep a playable drawn card), and `challenge` / `pass` (respond to +4).
+
+`match.view` exposes `phase` (`play/challenge/over`), `players`, `current`,
+`direction`, `top`, `discardTop`, `counts`, `challenge`, `pendingDraw`,
+`winner`, and `lastMove` publicly. `top` and recent discards carry
+`{card,color}` with the effective color; `counts` includes an unresolved
+draw. `challenge` is `null` or `{by,of,card,prevColor}`; `pendingDraw` is
+reserved and always `0`. An authorized seat gets its `hand`, its own
+pending `drawn` (`{seat,card}` or `null`), and `legal` on its turn. Without
+a seat, `hand=[]`, `drawn=null`, `legal=[]`, `myTurn=false`, and `you=null`.
+No view carries the draw pile, seed/RNG, or another seat's private cards
+or legal moves.
+
+The only canonical action history is the outer `Match.log`: `match.log`
+entries are `{seat,move,t}` with a zero-based seat, canonical action string,
+and timestamp. `draw` never includes the drawn card; UNO does not attach
+Doudizhu-style `cards`. `lastMove` is a public text summary, not a second
+log. UNO uses the existing KiraAI host/agent display names and no Nori
+artwork. See [UNO rules and sources](../engine/games/uno/README.md).
 
 ## Game agent avatar
 

@@ -1,0 +1,58 @@
+{
+  "model": "gpt-image-2.5",
+  "endpoint_note": "internal image service (URL and credential intentionally omitted)",
+  "status": "generated-and-integrated",
+  "prompt_location": "kept outside this repository (human-reviewed before generation)",
+  "generated": "2026-11-25",
+  "provider_delivery_note": "每次请求都回 1536x1024 横版联系表（一套牌排在一张图里，连角色牌一起），没有单独的透明符号；交付件是从联系表做干净裁切/抠图，未重绘、未拼贴",
+  "images": [
+    {
+      "file": "card-uno.png",
+      "role": "lobby cover",
+      "size_requested": "1536x864 (16:9)",
+      "size_actual": "1672x941 (16:9)",
+      "delivered": "864x486 PNG, 544KB",
+      "constraints": "浅冰蓝/奶油白/柔粉，四色 UNO 牌与牌桌，不要任何人物、人手或角色，不要文字/品牌/水印，主体居中留裁切余量"
+    },
+    {
+      "file": "symbol-skip.png",
+      "role": "skip card centre symbol",
+      "size_requested": "128x192",
+      "size_actual": "135x132 glyph on a 1536x1024 contact sheet",
+      "delivered": "128x192 96-colour transparent PNG, 3.2KB",
+      "constraints": "深墨单色，4 色复用，8% 透明安全边；奶油牌面抠成透明，未重绘线条"
+    },
+    {
+      "file": "symbol-reverse.png",
+      "role": "reverse card centre symbol",
+      "size_requested": "128x192",
+      "size_actual": "130x131 glyph on a 1536x1024 contact sheet",
+      "delivered": "128x192 96-colour transparent PNG, 2.6KB",
+      "constraints": "深墨单色，4 色复用，8% 透明安全边；同一张联系表，与其它符号同一套线宽"
+    },
+    {
+      "file": "symbol-draw2.png",
+      "role": "+2 card centre symbol",
+      "size_requested": "128x192",
+      "size_actual": "140x130 glyph on a 1536x1024 contact sheet",
+      "delivered": "128x192 96-colour transparent PNG, 2.7KB",
+      "constraints": "中心图形是两张叠着的牌；+2 字样由双角标承担（table.js cornerText），因此符号本身不带数字"
+    },
+    {
+      "file": "symbol-wild.png",
+      "role": "wild card centre symbol",
+      "size_requested": "128x192",
+      "size_actual": "176x167 glyph on a 1536x1024 contact sheet",
+      "delivered": "128x192 96-colour transparent PNG, 3.4KB",
+      "constraints": "四色轮可带四色，透明底，8% 安全边；牌面在 has-symbol 后回奶油底"
+    },
+    {
+      "file": "symbol-wild4.png",
+      "role": "wild +4 card centre symbol",
+      "size_requested": "128x192",
+      "size_actual": "188x149 glyph on a 1536x1024 contact sheet",
+      "delivered": "128x192 96-colour transparent PNG, 3.0KB",
+      "constraints": "四张扇形小牌 + 深墨 +4 字样，透明底，8% 安全边"
+    }
+  ]
+}

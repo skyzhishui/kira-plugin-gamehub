@@ -711,7 +711,15 @@ def _append_log(match: Match, entry: LogEntry) -> list[LogEntry]:
     entries = [*match.log, entry]
     # These games can exceed MAX_LOG. The log length is also the action index
     # used for stale-turn checks, so it must keep increasing even in long games.
-    return entries if match.kind in ("doudizhu", "aeroplane", "chess") else entries[-MAX_LOG:]
+    return entries if match.kind in ("doudizhu", "uno", "aeroplane", "chess") else entries[-MAX_LOG:]
+
+
+def _applied_log_move(mod: GameModule, move: str, log: str | None) -> str:
+    # UNO's outer log is public; only the canonical command of a successful
+    # action belongs here, never a raw submission or the card drawn from stock.
+    if mod.kind == "uno":
+        return mod.normalize_move(move)
+    return log or move
 
 
 def autoplay(match: Match, now: int) -> Match:
@@ -737,7 +745,7 @@ def autoplay(match: Match, now: int) -> Match:
             break
         entry = LogEntry(
             seat=seat,
-            move=result.log or move,
+            move=_applied_log_move(mod, move, result.log),
             t=now,
             cards=_log_cards(cur.kind, cur.state, result.state, seat, move),
         )
@@ -787,14 +795,15 @@ def apply_match_action(
         move = str(action.get("move") or "").strip()
         if not move:
             return MatchActionErr("empty_move", "没有写这步棋")
-        result = games.get(match.kind).apply(match.state, seat, move)
+        mod = games.get(match.kind)
+        result = mod.apply(match.state, seat, move)
         if isinstance(result, MoveResultErr):
             return MatchActionErr("illegal", result.error)
         log = _append_log(
             match,
             LogEntry(
                 seat=seat,
-                move=result.log or move,
+                move=_applied_log_move(mod, move, result.log),
                 t=now,
                 cards=_log_cards(match.kind, match.state, result.state, seat, move),
             ),
@@ -1197,7 +1206,7 @@ def agent_view_text(
     if not include_instructions:
         description = description.replace(" (do not repeat in table speech)", "")
     out.append(description)
-    if match.kind == "doudizhu" and include_instructions:
+    if games.hides_private_hand(match.kind) and include_instructions:
         # 牌类有隐藏信息：规则里“只能聊公开动作/张数”容易被读成“不要
         # 说话”。这里给一条正向许可，配合系统 prompt 的同轮短话要求，
         # 让模型知道可以聊公开信息与气氛，只是不能报私牌。

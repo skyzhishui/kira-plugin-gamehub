@@ -9,10 +9,10 @@
  * 人设名可配置：/games 的 agent_name 决定 game_agent 渲染成什么名字（默认配置标识 nori）。
  */
 
-import { api, readSessionToken, writeSessionToken, PLUGIN_ID } from "./shared/api.js?v=k10";
+import { api, readSessionToken, writeSessionToken, PLUGIN_ID } from "./shared/api.js?v=k12";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
-import { fetchIdentity, saveIdentity } from "./shared/chat.js?v=k10";
+import { fetchIdentity, saveIdentity } from "./shared/chat.js?v=k12";
 import {
   parseActiveMatches,
   isControllable,
@@ -25,7 +25,7 @@ import {
   matchHref,
   enterControl,
   GAME_NAMES,
-} from "./shared/matches.js?v=k10";
+} from "./shared/matches.js?v=k12";
 import {
   supportsModes,
   createMatchPayload,
@@ -55,8 +55,8 @@ import {
   supportsLevels,
   modeHint,
   AGENT_AVATAR_URL,
-} from "./shared/mode.js?v=k10";
-import { cardCoverCandidates } from "./games/registry.js?v=k10";
+} from "./shared/mode.js?v=k12";
+import { cardCoverCandidates } from "./games/registry.js?v=k12";
 import { onRadioKey, applyRadioState } from "./shared/radiogroup.js";
 import "./shared/atmo.js";
 
@@ -448,14 +448,18 @@ function turnText(match) {
   }
   const practice = isPractice(match);
   // Current-turn seat shares turnSeatOf from shared/mode.js with the match page,
-  // so the three-seat rule exists exactly once.
-  const w = turnSeatOf(match);
+  // so the three-seat rule exists exactly once (UNO's view.current included there).
+  const w = turnSeatOf(match) || unoSeatOf(match);
   const v = match.view;
   const wo = w ? w.index : null;
   const seat = w ? w.seat : null;
-  if (match.me === wo) return isCardGame(match) ? (String(v && v.phase) === "bid" ? "轮到你叫分" : "轮到你出牌") : "轮到你";
+  if (match.me === wo) {
+    if (isDoudizhu(match)) return String(v && v.phase) === "bid" ? "轮到你叫分" : "轮到你出牌";
+    if (isCardGame(match)) return "轮到你出牌";
+    return "轮到你";
+  }
   if (seat) {
-    const verb = isCardGame(match) ? (String(v && v.phase) === "bid" ? "叫分中…" : "出牌中…") : "思考中…";
+    const verb = isCardGame(match) ? cardThinkingVerb(match) : "思考中…";
     // 陪练局/教练阵容的座位不是宿主主 agent 本人（advanced 的 ai 座位也一样）
     const noriSeat = noriSeatOf(match);
     if (noriSeat != null && wo === noriSeat) return `${getHostAgentName()}${verb}`;
@@ -464,8 +468,29 @@ function turnText(match) {
   return "等待中";
 }
 
+/* 牌类棋种：大厅与对局页同一口径；叫分/地主农民仍只属于斗地主。 */
+const CARD_KINDS = new Set(["doudizhu", "uno"]);
+
 function isCardGame(match) {
+  return CARD_KINDS.has(String((match && match.kind) || ""));
+}
+
+/** UNO 用 view.current 而不是 view.turn；等待席位缺失时用它兜底。 */
+function unoSeatOf(match) {
+  const v = match && match.view;
+  const seats = Array.isArray(match && match.seats) ? match.seats : [];
+  const cur = v && v.current != null ? Number(v.current) : NaN;
+  return Number.isInteger(cur) && cur >= 0 && seats[cur] ? { index: cur, seat: seats[cur] } : null;
+}
+
+function isDoudizhu(match) {
   return String((match && match.kind) || "") === "doudizhu";
+}
+
+function cardThinkingVerb(match) {
+  const phase = String((match && match.view && match.view.phase) || "");
+  if (isDoudizhu(match)) return phase === "bid" ? "叫分中…" : "出牌中…";
+  return phase === "challenge" ? "应手中…" : "出牌中…";
 }
 
 function gameCard(g, i, active) {
