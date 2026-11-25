@@ -791,6 +791,7 @@ class GamehubApi:
                     "default": preset == default,
                     "label": str(spec.get("label") or preset)
                     .replace("诺里", "{host}")
+                    .replace("{agent}", "agent")
                     .replace("agent", agent_name)
                     .replace("{host}", host_name or games.NEUTRAL_HOST_NAME),
                 }

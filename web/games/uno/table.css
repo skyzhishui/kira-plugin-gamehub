@@ -1,0 +1,1124 @@
+/* games/uno/table.css — UNO 牌桌皮肤（在 app.css 之后加载，作用域 .uno-shell）。
+ *
+ * 设计口径（对齐宿主游戏中心主题；不含任何角色形象）：
+ * - 木桌（暖蜂蜜橡木）+ 粉蓝天空色毡面 + 奶油纸感牌面，和斗地主同一套材质关系，
+ *   但 UNO 的变量全部在 .uno-shell 内定义，不继承 .dz-shell。
+ * - 牌面：四色实底 + 白描边 + 奶油色斜椭圆 + 深墨数字；功能牌中央是共享符号位，
+ *   位图未落地时用 CSS 字形兜底（不手写 SVG 冒充正式素材）。
+ * - 万能牌：深蓝紫底 + 四色椭圆 + 四色轮；牌背用渐变 + 纹样，位图缺失只少一层纹理。
+ * - 手牌一排扇形叠放，选中整张抬到托盘上沿之上；Wild 选色为四色胶囊。
+ * - 尺寸走 CSS 变量；断点 880 / 480 / 360 / 1200 / 1600；尊重 prefers-reduced-motion。
+ * - 牌面在深色主题下保持奶油纸感（牌就是牌），只加深外部阴影。
+ */
+
+.uno-shell {
+  --uno-card-w: 64px;
+  --uno-card-h: 92px;
+  --uno-mini-w: 40px;
+  --uno-mini-h: 57px;
+  /* 叠压量按手牌张数分档（见文件末尾 [data-fit] 规则）：--uno-overlap 是「被压住的
+   * 宽度」，越大越紧，每张可见 = 牌宽 − overlap。这里是 ≤8 张的底档。 */
+  --uno-overlap: 18px;
+  --uno-ol-lg: 28px;
+  --uno-ol-sm: 36px;
+  --uno-ol-xs: 40px;
+  --uno-mini-overlap: 22px;
+  --uno-felt-min: 300px;
+  --uno-hand-min: 150px;
+  --uno-pad-top: 30px;
+
+  --uno-wood-line: #6b4423;
+  --uno-wood-line-soft: rgba(107, 68, 35, 0.55);
+  --uno-paper: #fffaf0;
+  --uno-paper-2: #f6ead2;
+  --uno-paper-line: #d9c6a4;
+  --uno-brown: #4a3218;
+  --uno-brown-soft: #7a5a33;
+  --uno-felt-ink: #24465e;
+  --uno-felt-ink-soft: #4c7088;
+
+  --uno-red: #e11d48;
+  --uno-red-ink: #8f1234;
+  --uno-yellow: #f0b429;
+  --uno-yellow-ink: #7a4e00;
+  --uno-green: #2f9e6e;
+  --uno-green-ink: #0f5636;
+  --uno-blue: #3aa0e8;
+  --uno-blue-ink: #0d4f7a;
+  --uno-wild: #2c3350;
+}
+
+/* ---------------- 木桌 ---------------- */
+
+/* 宿主槽位 #board-shell：UNO 让它按列收缩，牌桌自己滚，绝不压到页面操作行 */
+.uno-shell {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  min-height: 0;
+}
+
+.uno-table {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 720px;
+  /* flex 主轴（列）可收缩：再长的牌桌也留在 #board-shell 内，由自身滚动 */
+  flex: 0 1 auto;
+  max-height: 100%;
+  min-width: 0;
+  min-height: 0;
+  align-self: center;
+  padding: 10px 14px 12px;
+  border-radius: 24px;
+  border: 2px solid var(--uno-wood-line-soft);
+  background-color: #b5793f;
+  background-image: url("./assets/table-wood.jpg");
+  background-size: cover;
+  background-position: center;
+  box-shadow:
+    0 1px 0 rgba(255, 232, 196, 0.55) inset,
+    0 0 0 4px rgba(122, 79, 42, 0.16) inset,
+    0 18px 40px rgba(74, 44, 20, 0.34),
+    0 4px 10px rgba(74, 44, 20, 0.22);
+  overflow-x: hidden;
+  overflow-y: auto;
+  color: var(--uno-brown);
+  scrollbar-width: thin;
+}
+
+/* 暗角：桌边更沉、中间更亮（贴纸/牌/信息都在上层） */
+.uno-table::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  background:
+    radial-gradient(120% 90% at 50% 34%, rgba(255, 236, 200, 0.16) 0%, rgba(255, 236, 200, 0) 58%),
+    radial-gradient(130% 120% at 50% 50%, rgba(60, 34, 12, 0) 52%, rgba(60, 34, 12, 0.34) 100%);
+}
+
+/* 桌面高光边：一道浅浅的倒角反光 */
+.uno-table::after {
+  content: "";
+  position: absolute;
+  inset: 3px;
+  z-index: 0;
+  pointer-events: none;
+  border-radius: 21px;
+  border-top: 1px solid rgba(255, 240, 210, 0.5);
+  border-left: 1px solid rgba(255, 240, 210, 0.32);
+  border-bottom: 1px solid rgba(70, 40, 16, 0.26);
+  border-right: 1px solid rgba(70, 40, 16, 0.18);
+}
+
+.uno-table > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* ---------------- 顶部奶油纸带 ---------------- */
+
+.uno-header {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 34px 6px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--uno-paper-line);
+  background: linear-gradient(170deg, var(--uno-paper) 0%, var(--uno-paper-2) 100%);
+  box-shadow: 0 2px 6px rgba(70, 40, 16, 0.24), 0 1px 0 rgba(255, 255, 255, 0.7) inset;
+  color: var(--uno-brown);
+}
+
+.uno-header-paw {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+  transform: translateY(-50%) rotate(14deg);
+  opacity: 0.85;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 1px rgba(70, 40, 16, 0.25));
+}
+
+.uno-banner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.uno-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--uno-paper-line);
+  background: rgba(255, 255, 255, 0.55);
+  color: var(--uno-brown-soft);
+  font-size: 10.5px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.uno-pill.uno-dir { color: #1f6f9e; border-color: #a9cde6; font-weight: 600; }
+.uno-pill.uno-phase[data-phase="challenge"] { color: #b3245c; border-color: #e9a9c4; font-weight: 600; }
+.uno-pill.uno-phase[data-phase="over"] { color: var(--uno-brown-soft); }
+
+.uno-players { display: flex; gap: 5px; flex-wrap: wrap; min-width: 0; }
+
+.uno-player {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 19px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--uno-paper-line);
+  background: rgba(255, 255, 255, 0.5);
+  color: var(--uno-brown-soft);
+  font-size: 10.5px;
+  line-height: 1;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.uno-player-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: #b09a7a;
+}
+.uno-player-count { font-family: var(--font-mono); color: var(--uno-brown-soft); }
+.uno-player.mine { border-color: #a9cde6; background: #eef7fd; color: #1f6f9e; }
+.uno-player.mine .uno-player-dot { background: #2f8fe0; }
+.uno-player.active { border-color: #f2c9a0; background: #fdf1e3; color: #8a4b1d; }
+.uno-player.active .uno-player-dot { background: #e58a3c; box-shadow: 0 0 0 3px rgba(229, 138, 60, 0.18); }
+
+/* ---------------- 毡面 ---------------- */
+
+.uno-felt {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-height: var(--uno-felt-min);
+  min-width: 0;
+  padding: 12px 14px 16px;
+  border-radius: 18px;
+  border: 2px solid rgba(70, 40, 16, 0.32);
+  background-color: #a8cfe0;
+  background-image:
+    radial-gradient(120% 100% at 50% 0%, rgba(255, 255, 255, 0.35) 0%, rgba(255, 255, 255, 0) 60%),
+    linear-gradient(180deg, rgba(226, 168, 246, 0.16) 0%, rgba(93, 185, 245, 0.16) 100%),
+    url("./assets/table-felt.jpg");
+  background-size: cover, cover, cover;
+  background-position: center;
+  box-shadow:
+    0 8px 18px rgba(40, 24, 8, 0.28) inset,
+    0 1px 0 rgba(255, 255, 255, 0.5) inset;
+  overflow: hidden;
+  color: var(--uno-felt-ink);
+}
+
+.uno-felt > * { position: relative; z-index: 1; }
+
+/* 桌面中央：色标 / 弃牌 / 顶牌说明 */
+.uno-table-area {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex: none;
+  width: 100%;
+  min-height: 120px;
+  padding: 4px 0 2px;
+}
+
+.uno-color-slot { display: flex; justify-content: center; }
+
+.uno-color {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px 0 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.75);
+  background: rgba(255, 255, 255, 0.66);
+  color: var(--uno-felt-ink);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  box-shadow: 0 2px 6px rgba(30, 60, 80, 0.2);
+}
+.uno-color-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #c9d6e0;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.9), 0 1px 3px rgba(0, 0, 0, 0.2);
+}
+.uno-color.c-red .uno-color-dot { background: var(--uno-red); }
+.uno-color.c-yellow .uno-color-dot { background: var(--uno-yellow); }
+.uno-color.c-green .uno-color-dot { background: var(--uno-green); }
+.uno-color.c-blue .uno-color-dot { background: var(--uno-blue); }
+.uno-color.none .uno-color-dot {
+  background: conic-gradient(var(--uno-red) 0 25%, var(--uno-yellow) 0 50%, var(--uno-green) 0 75%, var(--uno-blue) 0);
+}
+
+/* 抽牌堆 + 弃牌堆：左右成对，像真桌上的一副牌 */
+.uno-piles {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(14px, 4vw, 40px);
+  min-height: calc(var(--uno-mini-h) + 14px);
+}
+
+.uno-stock {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+.uno-stock-stack {
+  position: relative;
+  display: block;
+  width: var(--uno-mini-w);
+  height: var(--uno-mini-h);
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.uno-stock-stack .uno-stock-card {
+  position: absolute;
+  left: 0;
+  top: calc(var(--i, 0) * -3px);
+  transform: rotate(calc(var(--i, 0) * -3deg));
+  box-shadow: 0 2px 4px rgba(20, 40, 55, 0.28);
+}
+.uno-stock.can-draw .uno-stock-stack {
+  cursor: pointer;
+  transition: transform 0.14s ease;
+}
+.uno-stock.can-draw .uno-stock-stack:hover { transform: translateY(-3px); }
+.uno-stock.can-draw .uno-stock-stack:focus-visible { outline: 2px solid #5db9f5; outline-offset: 3px; }
+.uno-stock-label {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: rgba(20, 45, 65, 0.34);
+  color: #fff;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+.uno-stock.can-draw .uno-stock-label { background: rgba(20, 84, 122, 0.72); }
+
+.uno-discard {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: calc(var(--uno-mini-h) + 10px);
+  padding: 2px 4px;
+}
+.uno-discard-card {
+  transform: translateY(var(--lift, 0px)) rotate(var(--rot, 0deg));
+  box-shadow: 0 2px 5px rgba(20, 40, 55, 0.35);
+}
+.uno-discard-card + .uno-discard-card { margin-left: calc(var(--uno-mini-overlap) * -1); }
+.uno-discard-card.is-top {
+  transform: translateY(-4px) rotate(-3deg) scale(1.12);
+  box-shadow: 0 8px 18px rgba(20, 40, 55, 0.42);
+  z-index: 5;
+}
+
+.uno-top-text {
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: rgba(20, 45, 65, 0.34);
+  color: #fff;
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  white-space: nowrap;
+}
+
+.uno-need {
+  margin: 0;
+  padding: 3px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.55);
+  color: var(--uno-felt-ink);
+  font-size: 11.5px;
+  line-height: 1.4;
+  text-align: center;
+  max-width: 100%;
+}
+
+/* 最近一手：固定行高，内容变化不推移下方操作区 */
+.uno-last {
+  margin: 0;
+  min-height: 16px;
+  max-width: 100%;
+  padding: 0 10px;
+  font-size: 10.5px;
+  line-height: 16px;
+  color: rgba(255, 255, 255, 0.9);
+  text-shadow: 0 1px 2px rgba(30, 60, 80, 0.5);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* +4 挑战条：整句只出现在这里（桌面提示行在挑战阶段留空） */
+.uno-challenge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(100%, 420px);
+  padding: 6px 12px 6px 8px;
+  border-radius: 12px;
+  border: 1px dashed rgba(179, 36, 92, 0.55);
+  background: rgba(253, 238, 245, 0.9);
+  color: #8f1c46;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.uno-challenge-card { transform: rotate(-6deg); flex: none; }
+.uno-challenge-text { min-width: 0; }
+
+/* 抽到的牌 */
+.uno-drawn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.8);
+  background: rgba(255, 250, 240, 0.86);
+  color: var(--uno-brown);
+  font-size: 11px;
+}
+.uno-drawn-label { font-weight: 600; color: var(--uno-brown-soft); }
+.uno-drawn-name { font-weight: 700; color: var(--uno-brown); }
+.uno-drawn-card { transform: rotate(-4deg); }
+.uno-drawn-card.selected { transform: translateY(-6px) rotate(-4deg); }
+.uno-drawn-hint { color: var(--uno-brown-soft); }
+
+/* 装饰贴纸：纯视觉，不挡信息，不抢点击 */
+.uno-sticker {
+  position: absolute;
+  z-index: 0;
+  pointer-events: none;
+  user-select: none;
+  filter: drop-shadow(0 4px 8px rgba(30, 60, 80, 0.22));
+  opacity: 0.92;
+}
+.uno-sticker-paw { left: 8px; bottom: 6px; width: 30px; opacity: 0.8; transform: rotate(-12deg); }
+.uno-sticker-sparkle { right: 10px; top: 8px; width: 38px; opacity: 0.85; }
+.uno-sticker-paw,
+.uno-sticker-sparkle { animation: uno-bob 6s ease-in-out infinite; }
+
+/* ---------------- 结算面板 ---------------- */
+
+/* 终局：毡面上只留一张「结算纸卡」，底下的牌堆/顶牌收起，避免透字 */
+.uno-table.overlaid .uno-piles,
+.uno-table.overlaid .uno-top,
+.uno-table.overlaid .uno-color-slot { display: none; }
+
+.uno-over {
+  position: absolute;
+  inset: 12px;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 18px 16px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--uno-paper-line);
+  background: linear-gradient(170deg, var(--uno-paper) 0%, var(--uno-paper-2) 100%);
+  box-shadow: 0 12px 28px rgba(20, 40, 55, 0.34), 0 1px 0 rgba(255, 255, 255, 0.75) inset;
+  color: var(--uno-brown);
+  text-align: center;
+  animation: uno-over-in 0.28s ease-out backwards;
+}
+.uno-over-sparkle {
+  position: absolute;
+  left: 10px;
+  top: 8px;
+  width: 34px;
+  pointer-events: none;
+  opacity: 0.9;
+}
+.uno-over-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--uno-brown);
+}
+.uno-over-note { margin: 0; font-size: 11.5px; color: var(--uno-brown-soft); }
+
+/* ---------------- 我方：手牌托盘 ---------------- */
+
+.uno-me { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.uno-table.overlaid .uno-me { display: none; }
+.uno-table.spectator .uno-me { display: none; }
+.uno-table.overlaid .uno-felt { min-height: 220px; }
+
+.uno-me-head { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 0 2px; }
+.uno-me-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #ffe9c9;
+  text-shadow: 0 1px 2px rgba(60, 34, 12, 0.5);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.uno-sel {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: #ffe9c9;
+  opacity: 0.85;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.uno-hand {
+  --uno-hand-pad-top: var(--uno-pad-top);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  min-height: var(--uno-hand-min);
+  padding: var(--uno-hand-pad-top) 4px 5px;
+  border-radius: 16px;
+  border: 1px solid rgba(70, 40, 16, 0.35);
+  background: linear-gradient(180deg, rgba(58, 34, 14, 0.26) 0%, rgba(58, 34, 14, 0.44) 100%);
+  box-shadow:
+    0 6px 14px rgba(40, 24, 8, 0.3) inset,
+    0 1px 0 rgba(255, 232, 196, 0.28) inset;
+  overflow: visible;
+}
+
+.uno-hand-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  min-width: 0;
+  padding: 0 2px;
+}
+
+.uno-hand-empty {
+  margin: 0;
+  padding: 30px 0;
+  text-align: center;
+  font-size: 11.5px;
+  color: #ffe9c9;
+  text-shadow: 0 1px 2px rgba(60, 34, 12, 0.5);
+}
+
+/* ---------------- 牌面 ---------------- */
+
+.uno-card {
+  --uno-c: var(--uno-red);
+  --uno-ink: var(--uno-red-ink);
+  --uno-corner-ink: #fff8ec;
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: var(--uno-card-w);
+  height: var(--uno-card-h);
+  padding: 0;
+  border-radius: 9px;
+  border: 2px solid #fff8ec;
+  background-color: var(--uno-c);
+  background-image:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, rgba(0, 0, 0, 0.08) 100%),
+    repeating-linear-gradient(45deg, rgba(255, 255, 255, 0.05) 0 3px, rgba(0, 0, 0, 0.03) 3px 6px);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.4) inset,
+    0 2px 5px rgba(40, 24, 8, 0.28),
+    0 6px 12px rgba(40, 24, 8, 0.16);
+  color: var(--uno-ink);
+  font-family: var(--font-body);
+  flex: none;
+  overflow: hidden;
+  transform-origin: bottom center;
+  transition: transform 0.14s ease, box-shadow 0.14s ease, border-color 0.14s ease;
+}
+
+.uno-card.c-red { --uno-c: var(--uno-red); --uno-ink: var(--uno-red-ink); }
+.uno-card.c-yellow { --uno-c: var(--uno-yellow); --uno-ink: var(--uno-yellow-ink); --uno-corner-ink: #6b4500; }
+.uno-card.c-green { --uno-c: var(--uno-green); --uno-ink: var(--uno-green-ink); }
+.uno-card.c-blue { --uno-c: var(--uno-blue); --uno-ink: var(--uno-blue-ink); }
+
+.uno-card.wild {
+  --uno-c: var(--uno-wild);
+  --uno-ink: #2c3350;
+  background-image:
+    linear-gradient(150deg, rgba(229, 163, 255, 0.28) 0%, rgba(77, 166, 255, 0.22) 100%),
+    repeating-linear-gradient(45deg, rgba(255, 255, 255, 0.06) 0 3px, rgba(0, 0, 0, 0.05) 3px 6px);
+}
+
+button.uno-card {
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+button.uno-card:disabled { cursor: default; }
+button.uno-card:focus-visible { outline: 2px solid #5db9f5; outline-offset: 2px; }
+/* 可出的牌：奶油描边 + 天蓝外光圈，一眼看出哪几张亮着 */
+button.uno-card.playable {
+  box-shadow:
+    0 0 0 2px rgba(255, 248, 236, 0.95),
+    0 0 0 4px rgba(93, 185, 245, 0.45),
+    0 3px 7px rgba(40, 24, 8, 0.3);
+}
+button.uno-card.playable:hover:not(:disabled) { box-shadow: 0 0 0 2px #fff8ec, 0 0 0 5px rgba(93, 185, 245, 0.6), 0 6px 14px rgba(40, 24, 8, 0.34); }
+button.uno-card:not(.playable):disabled { filter: saturate(0.88) brightness(0.97); opacity: 0.92; }
+
+/* 中央奶油斜椭圆：UNO 的识别符号，也保住「奶油纸感」 */
+.uno-face {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 78%;
+  height: 62%;
+  transform: translate(-50%, -50%) rotate(-22deg);
+  border-radius: 50%;
+  background: #fffaf0;
+  box-shadow: 0 1px 3px rgba(40, 24, 8, 0.28) inset, 0 1px 0 rgba(255, 255, 255, 0.6);
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+}
+.uno-card.wild .uno-face {
+  background: conic-gradient(from -30deg, #e11d48 0 25%, #f0b429 0 50%, #2f9e6e 0 75%, #3aa0e8 0);
+}
+/* 正式符号位图自带四色轮：牌面回到奶油底，别和上面这层四色兜底叠成脏色。
+ * 位图没加载出来（没有 has-symbol）时仍用四色椭圆兜底。 */
+.uno-card.wild.has-symbol .uno-face { background: #fffaf0; }
+
+.uno-num {
+  transform: rotate(22deg);
+  font-size: calc(var(--uno-card-w) * 0.44);
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  color: var(--uno-ink);
+}
+.uno-glyph {
+  transform: rotate(22deg);
+  font-size: calc(var(--uno-card-w) * 0.34);
+  font-weight: 800;
+  line-height: 1;
+  color: var(--uno-ink);
+  text-align: center;
+}
+.uno-card.wild .uno-num,
+.uno-card.wild .uno-glyph { color: #fffdf7; text-shadow: 0 1px 2px rgba(20, 20, 40, 0.55); }
+
+.uno-symbol {
+  position: absolute;
+  inset: 6%;
+  width: 88%;
+  height: 88%;
+  object-fit: contain;
+  transform: rotate(22deg);
+  pointer-events: none;
+}
+.uno-card.has-symbol .uno-glyph { visibility: hidden; }
+.uno-wheel { display: none; }
+
+/* 双角标：左上 / 右下（右下旋转 180°） */
+.uno-corner {
+  position: absolute;
+  top: 2px;
+  left: 4px;
+  display: flex;
+  align-items: baseline;
+  line-height: 1;
+  color: var(--uno-corner-ink);
+  z-index: 2;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.22);
+}
+.uno-corner.bottom {
+  top: auto;
+  left: auto;
+  right: 4px;
+  bottom: 2px;
+  transform: rotate(180deg);
+}
+.uno-rank { font-size: calc(var(--uno-card-w) * 0.2); font-weight: 800; letter-spacing: -0.02em; }
+
+/* 迷你牌：桌面弃牌 / 挑战条 / 记录 */
+.uno-card.mini {
+  width: var(--uno-mini-w);
+  height: var(--uno-mini-h);
+  border-radius: 6px;
+  border-width: 1px;
+}
+.uno-card.mini .uno-corner { top: 1px; left: 2px; }
+.uno-card.mini .uno-corner.bottom { right: 2px; bottom: 1px; }
+.uno-card.mini .uno-rank { font-size: calc(var(--uno-mini-w) * 0.26); }
+.uno-card.mini .uno-num { font-size: calc(var(--uno-mini-w) * 0.46); }
+.uno-card.mini .uno-glyph { font-size: calc(var(--uno-mini-w) * 0.34); }
+
+/* 牌背：渐变 + 纹样（正式位图落地后叠在最上层；缺失只少一层纹理，不破图） */
+.uno-card.back {
+  border-color: #f3f7fb;
+  background-color: #4b9fd8;
+  background-image:
+    radial-gradient(70% 60% at 50% 34%, rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0) 62%),
+    repeating-linear-gradient(45deg, rgba(255, 255, 255, 0.17) 0 5px, rgba(255, 255, 255, 0) 5px 11px),
+    linear-gradient(160deg, #6ec0ef 0%, #3f8fd0 52%, #b58ee6 100%);
+  background-size: cover, auto, cover;
+  background-position: center;
+  box-shadow:
+    0 0 0 2px rgba(255, 250, 240, 0.5) inset,
+    0 1px 0 rgba(255, 255, 255, 0.55) inset,
+    0 2px 4px rgba(40, 24, 8, 0.24);
+}
+
+/* ---------------- 手牌扇形与选中 ---------------- */
+
+.uno-hand-row .uno-card {
+  transform: translateY(var(--lift, 0px)) rotate(var(--rot, 0deg));
+  z-index: calc(10 + var(--i, 0));
+}
+.uno-hand-row .uno-card + .uno-card { margin-left: calc(var(--uno-overlap) * -1); }
+.uno-hand-row .uno-card:hover:not(:disabled) {
+  transform: translateY(calc(var(--lift, 0px) - 7px)) rotate(var(--rot, 0deg));
+  z-index: 100;
+}
+/* 选中：整张抬到托盘上沿之上，保留自身弧度，不再被同排手牌压住 */
+.uno-hand-row .uno-card.selected,
+.uno-hand-row .uno-card.selected:hover {
+  transform: translateY(calc(-1 * (var(--uno-hand-pad-top, 30px) + var(--uno-card-h, 92px) * 1.18)))
+    rotate(var(--rot, 0deg));
+  border-color: #f6b9d4;
+  box-shadow:
+    0 0 0 2px rgba(246, 185, 212, 0.95),
+    0 10px 20px rgba(200, 90, 150, 0.35),
+    0 1px 0 rgba(255, 255, 255, 0.6) inset;
+  z-index: 120;
+}
+.uno-drawn-card.selected {
+  border-color: #f6b9d4;
+  box-shadow: 0 0 0 2px rgba(246, 185, 212, 0.95), 0 8px 16px rgba(200, 90, 150, 0.3);
+}
+
+/* ---------------- 操作行 ---------------- */
+
+.uno-actions { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.uno-actions-row { display: flex; gap: 6px; justify-content: center; flex-wrap: wrap; }
+
+.uno-actions-row .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--uno-paper-line);
+  background: linear-gradient(170deg, var(--uno-paper) 0%, var(--uno-paper-2) 100%);
+  color: var(--uno-brown);
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: 0 2px 5px rgba(70, 40, 16, 0.24), 0 1px 0 rgba(255, 255, 255, 0.7) inset;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.uno-actions-row .btn:hover:not(:disabled) { border-color: #e9c79c; }
+.uno-actions-row .btn:focus-visible { outline: 2px solid #5db9f5; outline-offset: 2px; }
+.uno-actions-row .btn:disabled { opacity: 0.55; cursor: default; }
+.uno-actions-row .btn.primary {
+  border-color: #7fb6e0;
+  background: linear-gradient(170deg, #f2fafe 0%, #d6ecfb 100%);
+  color: #17506f;
+}
+.uno-actions-row .btn.uno-challenge-btn {
+  border-color: #e9a9c4;
+  background: linear-gradient(170deg, #fff1f7 0%, #fbdfec 100%);
+  color: #a01c53;
+}
+.uno-actions-row .btn.uno-accept { color: var(--uno-brown-soft); }
+.uno-actions-row .btn.uno-play { min-width: 84px; }
+
+.uno-wait {
+  margin: 0;
+  text-align: center;
+  font-size: 11px;
+  color: #ffe9c9;
+  text-shadow: 0 1px 2px rgba(60, 34, 12, 0.45);
+}
+
+/* ---------------- 万能牌选色 ---------------- */
+
+.uno-picker {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 233, 201, 0.35);
+  background: rgba(58, 34, 14, 0.42);
+}
+.uno-picker-hint {
+  font-size: 11px;
+  color: #ffe9c9;
+  text-shadow: 0 1px 2px rgba(60, 34, 12, 0.45);
+}
+.uno-picker-row { display: flex; gap: 6px; }
+.uno-color-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 248, 236, 0.9);
+  background: var(--uno-c, var(--uno-red));
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 2px 6px rgba(20, 30, 40, 0.35);
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+.uno-color-btn.c-red { --uno-c: var(--uno-red); }
+.uno-color-btn.c-yellow { --uno-c: var(--uno-yellow); color: #5b3a00; }
+.uno-color-btn.c-green { --uno-c: var(--uno-green); }
+.uno-color-btn.c-blue { --uno-c: var(--uno-blue); }
+.uno-color-btn:hover { transform: translateY(-2px); }
+.uno-color-btn.on {
+  transform: translateY(-2px) scale(1.08);
+  box-shadow: 0 0 0 3px rgba(255, 248, 236, 0.75), 0 4px 10px rgba(20, 30, 40, 0.4);
+}
+.uno-color-btn:focus-visible { outline: 2px solid #5db9f5; outline-offset: 3px; }
+.uno-picker-cancel { min-height: 28px; padding: 0 10px; font-size: 11.5px; color: #ffe9c9; }
+
+/* ---------------- 矮视口（笔记本 1280×800/900） ----------------
+ * 桌面布局里牌桌高度受 #board-shell 约束；按视口高度收起毡面与手牌托盘的最小高度，
+ * 让提示行与操作行都完整可见（不靠内部滚动去够按钮）。 */
+@media (min-width: 881px) and (max-height: 940px) {
+  .uno-shell {
+    --uno-felt-min: 290px;
+    --uno-hand-min: 128px;
+    --uno-pad-top: 28px;
+  }
+}
+
+@media (min-width: 881px) and (max-height: 820px) {
+  .uno-shell {
+    --uno-felt-min: 220px;
+    --uno-hand-min: 112px;
+    --uno-pad-top: 22px;
+  }
+}
+
+/* ---------------- 对局记录行首小图标 ---------------- */
+
+.uno-log-ic {
+  width: 13px;
+  height: 17px;
+  border-radius: 3px;
+  flex: none;
+  background: linear-gradient(160deg, #f6b9d4 0%, #8ec7ff 100%);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  box-shadow: 0 1px 2px rgba(20, 40, 55, 0.35);
+}
+
+/* ---------------- 深色主题（牌面不变，周围加深） ---------------- */
+
+html.dark .uno-table {
+  border-color: rgba(0, 0, 0, 0.55);
+  box-shadow:
+    0 1px 0 rgba(255, 232, 196, 0.22) inset,
+    0 0 0 4px rgba(0, 0, 0, 0.25) inset,
+    0 18px 44px rgba(2, 6, 16, 0.7),
+    0 4px 12px rgba(2, 6, 16, 0.5);
+}
+html.dark .uno-felt {
+  border-color: rgba(0, 0, 0, 0.55);
+  background-color: #16283c;
+  /* 深色主题：先压一层深蓝黑，再叠霓虹蓝/粉紫极光，最后才是毡面纹理（否则会被亮纹理盖掉） */
+  background-image:
+    radial-gradient(120% 100% at 50% 0%, rgba(120, 190, 255, 0.20) 0%, rgba(120, 190, 255, 0) 62%),
+    linear-gradient(180deg, rgba(14, 26, 44, 0.88) 0%, rgba(9, 18, 32, 0.9) 100%),
+    url("./assets/table-felt.jpg");
+  background-blend-mode: normal, normal, multiply;
+  color: #d8e6f5;
+  box-shadow:
+    0 8px 22px rgba(2, 6, 16, 0.55) inset,
+    0 1px 0 rgba(130, 190, 255, 0.12) inset;
+}
+html.dark .uno-stock-label { background: rgba(6, 14, 26, 0.6); }
+html.dark .uno-stock.can-draw .uno-stock-label { background: rgba(20, 84, 122, 0.85); }
+html.dark .uno-top-text { background: rgba(6, 14, 26, 0.6); }
+html.dark .uno-header {
+  background: linear-gradient(170deg, #fdf6e6 0%, #efe0c4 100%);
+  border-color: #d3bd96;
+}
+html.dark .uno-hand {
+  border-color: rgba(0, 0, 0, 0.45);
+  background: linear-gradient(180deg, rgba(8, 16, 28, 0.42) 0%, rgba(8, 16, 28, 0.6) 100%);
+}
+html.dark .uno-need {
+  background: rgba(12, 24, 38, 0.55);
+  color: #d8e6f5;
+}
+html.dark .uno-challenge {
+  border-color: rgba(246, 185, 212, 0.5);
+  background: rgba(64, 20, 40, 0.72);
+  color: #ffc7de;
+}
+html.dark .uno-color {
+  background: rgba(12, 24, 38, 0.6);
+  color: #d8e6f5;
+  border-color: rgba(140, 200, 255, 0.35);
+}
+html.dark .uno-drawn {
+  background: rgba(12, 24, 38, 0.7);
+  border-color: rgba(140, 200, 255, 0.3);
+  color: #f3e6cf;
+}
+html.dark .uno-drawn-label,
+html.dark .uno-drawn-hint { color: #b9cbe0; }
+html.dark .uno-over {
+  background: linear-gradient(170deg, #20304e 0%, #16233c 100%);
+  border-color: rgba(140, 200, 255, 0.3);
+  box-shadow: 0 14px 32px rgba(2, 6, 16, 0.6), 0 1px 0 rgba(140, 200, 255, 0.16) inset;
+  color: #f3e6cf;
+}
+html.dark .uno-over-title { color: #f8efdd; }
+html.dark .uno-over-note { color: #b9cbe0; }
+html.dark .uno-actions-row .btn {
+  background: linear-gradient(170deg, #fdf6e6 0%, #efe0c4 100%);
+  border-color: #d3bd96;
+  color: #4a3218;
+}
+html.dark .uno-actions-row .btn.primary {
+  border-color: #5a8fbd;
+  background: linear-gradient(170deg, #d7ecfb 0%, #b3d8f4 100%);
+  color: #123f5c;
+}
+html.dark .uno-actions-row .btn.uno-challenge-btn {
+  border-color: #d68aac;
+  background: linear-gradient(170deg, #ffe1ee 0%, #f6c4da 100%);
+  color: #861441;
+}
+
+/* ---------------- 动画（不改变布局，尊重减少动效） ---------------- */
+
+/* 发牌错峰：按 --i 每张晚 22ms 进场（只用 backwards，播完交还 transform） */
+.uno-hand-row.dealing .uno-card {
+  animation: uno-deal 0.3s ease-out backwards;
+  animation-delay: calc(var(--i, 0) * 22ms);
+}
+@keyframes uno-deal {
+  from { opacity: 0; transform: translateY(calc(var(--lift, 0px) + 14px)) rotate(var(--rot, 0deg)) scale(0.92); }
+  to { opacity: 1; transform: translateY(var(--lift, 0px)) rotate(var(--rot, 0deg)) scale(1); }
+}
+
+@keyframes uno-bob {
+  0%, 100% { transform: rotate(8deg) translateY(0); }
+  50% { transform: rotate(4deg) translateY(-3px); }
+}
+
+@keyframes uno-over-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .uno-hand-row.dealing .uno-card,
+  .uno-over,
+  .uno-sticker { animation: none !important; }
+  .uno-card,
+  .uno-color-btn { transition: none; }
+  .uno-hand-row .uno-card:hover:not(:disabled) { transform: translateY(var(--lift, 0px)) rotate(var(--rot, 0deg)); }
+}
+
+/* ---------------- 响应式（牌桌自身四档；页面布局不动） ---------------- */
+
+@media (max-width: 880px) {
+  .uno-shell {
+    --uno-card-w: 52px;
+    --uno-card-h: 74px;
+    --uno-mini-w: 36px;
+    --uno-mini-h: 51px;
+    --uno-overlap: 14px;
+    --uno-ol-lg: 22px;
+    --uno-ol-sm: 28px;
+    --uno-ol-xs: 33px;
+    --uno-mini-overlap: 19px;
+    --uno-felt-min: 240px;
+    --uno-hand-min: 126px;
+    --uno-pad-top: 27px;
+  }
+  /* 窄屏按内容增高（与斗地主同一取舍）：手牌与操作行不被裁掉，页面纵向滚动 */
+  .board-shell.uno-shell { flex: none; height: auto; min-height: 0; }
+  .uno-table { max-width: 100%; max-height: none; border-radius: 22px; }
+}
+
+@media (max-width: 480px) {
+  .uno-shell {
+    --uno-card-w: 45px;
+    --uno-card-h: 64px;
+    --uno-mini-w: 33px;
+    --uno-mini-h: 47px;
+    /* 375px 托盘内宽约 331px：20 张 = 45 + 19×15 = 330px */
+    --uno-overlap: 13px;
+    --uno-ol-lg: 21px;
+    --uno-ol-sm: 28px;
+    --uno-ol-xs: 33px;
+    --uno-mini-overlap: 16px;
+    --uno-felt-min: 200px;
+    --uno-hand-min: 112px;
+    --uno-pad-top: 24px;
+  }
+  .uno-table { padding: 8px 10px 10px; gap: 6px; border-radius: 18px; }
+  .uno-header { padding: 5px 30px 5px 9px; border-radius: 10px; }
+  /* 三/四席：座位卡已写名字+张数，顶部纸带不再重复（与斗地主同一取舍） */
+  .uno-table[data-players="3"] .uno-players,
+  .uno-table[data-players="4"] .uno-players { display: none; }
+  .uno-header-paw { display: none; }
+  .uno-felt { padding: 10px 9px 14px; gap: 6px; border-radius: 16px; }
+  .uno-table-area { min-height: 104px; gap: 6px; }
+  .uno-sticker-paw { width: 24px; left: 7px; bottom: 5px; }
+  .uno-sticker-sparkle { width: 30px; right: 7px; top: 6px; }
+  .uno-hand { padding: var(--uno-hand-pad-top) 3px 4px; border-radius: 13px; }
+  .uno-actions-row { gap: 5px; }
+  .uno-actions-row .btn { padding-inline: 10px; font-size: 12px; min-height: 30px; }
+  .uno-actions-row .btn.uno-play { min-width: 70px; }
+  .uno-picker { gap: 6px; padding: 5px 8px; }
+  .uno-color-btn { width: 28px; height: 28px; }
+}
+
+@media (max-width: 360px) {
+  .uno-shell {
+    --uno-card-w: 40px;
+    --uno-card-h: 57px;
+    --uno-mini-w: 30px;
+    --uno-mini-h: 43px;
+    /* 320px 桌内可用宽约 272px：20 张 = 40 + 19×12 = 268px */
+    --uno-overlap: 10px;
+    --uno-ol-lg: 19px;
+    --uno-ol-sm: 25px;
+    --uno-ol-xs: 29px;
+    --uno-mini-overlap: 14px;
+    --uno-felt-min: 186px;
+    --uno-hand-min: 104px;
+    --uno-pad-top: 22px;
+  }
+  .uno-table { padding: 7px 8px 8px; border-radius: 16px; }
+  .uno-felt { padding: 8px 7px 12px; }
+  .uno-sticker-sparkle { display: none; }
+  .uno-hand { padding: var(--uno-hand-pad-top) 2px 3px; }
+  .uno-hand-row { padding: 0; }
+  .uno-actions-row .btn { padding-inline: 8px; }
+  .uno-color-btn { width: 26px; height: 26px; font-size: 10px; }
+  .uno-player { max-width: 128px; }
+}
+
+/* 大屏：放大牌面与桌面，减少四周空位（20 张手牌仍舒展） */
+@media (min-width: 1200px) {
+  .uno-shell {
+    --uno-card-w: 76px;
+    --uno-card-h: 108px;
+    --uno-mini-w: 48px;
+    --uno-mini-h: 68px;
+    --uno-overlap: 20px;
+    --uno-ol-lg: 32px;
+    --uno-ol-sm: 42px;
+    --uno-ol-xs: 48px;      /* 20 张 = 76 + 19×42 = 646px，1200 视口桌内放得下 */
+    --uno-mini-overlap: 26px;
+    --uno-felt-min: 350px;
+    --uno-hand-min: 150px;
+    --uno-pad-top: 34px;
+  }
+  .uno-table { max-width: 980px; gap: 10px; padding: 12px 16px 14px; }
+  .uno-sticker-sparkle { width: 48px; }
+}
+
+@media (min-width: 1600px) and (min-height: 1000px) {
+  .uno-shell {
+    --uno-card-w: 88px;
+    --uno-card-h: 126px;
+    --uno-mini-w: 56px;
+    --uno-mini-h: 79px;
+    --uno-overlap: 22px;
+    --uno-ol-lg: 36px;
+    --uno-ol-sm: 48px;
+    --uno-ol-xs: 56px;      /* 20 张 = 88 + 19×48 = 772px */
+    --uno-mini-overlap: 30px;
+    --uno-felt-min: 410px;
+    --uno-hand-min: 180px;
+    --uno-pad-top: 38px;
+  }
+  .uno-table { max-width: 1180px; }
+}
+
+/* 手牌张数档位：牌越少越舒展、越多越紧（375/320 也不横向溢出）。
+ * xl ≤8 / lg ≤12 / sm ≤18 / xs ≤24 / xxs 25+（极端长局只露 7px/张）。 */
+.uno-table[data-fit="lg"] { --uno-overlap: var(--uno-ol-lg); }
+.uno-table[data-fit="sm"] { --uno-overlap: var(--uno-ol-sm); }
+.uno-table[data-fit="xs"] { --uno-overlap: var(--uno-ol-xs); }
+.uno-table[data-fit="xxs"] { --uno-overlap: calc(var(--uno-card-w) - 7px); }
+
+/* 长手牌（19 张以上）取消扇形倾斜：叠压已经很密，再倾斜会互相遮住角标 */
+.uno-table[data-fit="xs"] .uno-hand-row .uno-card,
+.uno-table[data-fit="xxs"] .uno-hand-row .uno-card {
+  transform: translateY(var(--lift, 0px));
+}
+.uno-table[data-fit="xs"] .uno-hand-row .uno-card:hover:not(:disabled),
+.uno-table[data-fit="xxs"] .uno-hand-row .uno-card:hover:not(:disabled) {
+  transform: translateY(calc(var(--lift, 0px) - 7px));
+}
+
+/* ---------------- 矮视口（笔记本 1280×800/900） ----------------
+ * 桌面布局里牌桌高度受 #board-shell 约束；按视口高度收起毡面与手牌托盘的最小高度，
+ * 让提示行与操作行都完整可见（不靠内部滚动去够按钮）。放在所有宽度断点之后，
+ * 这样 1200px 宽屏的默认值会被矮视口覆盖。 */
+@media (min-width: 881px) and (max-height: 940px) {
+  .uno-shell {
+    --uno-felt-min: 290px;
+    --uno-hand-min: 128px;
+    --uno-pad-top: 28px;
+  }
+}
+
+@media (min-width: 881px) and (max-height: 820px) {
+  .uno-shell {
+    --uno-felt-min: 220px;
+    --uno-hand-min: 112px;
+    --uno-pad-top: 22px;
+  }
+}

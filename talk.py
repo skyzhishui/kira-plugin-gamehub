@@ -692,7 +692,7 @@ class TableTalk:
         mover_name = (
             names[mover] if 0 <= mover < len(names) else names[0] if names else "玩家"
         )
-        if match.kind == "doudizhu":
+        if games.hides_private_hand(match.kind):
             human = modes.human_seat_index(match)
             if human is None:
                 human = 0
@@ -711,8 +711,8 @@ class TableTalk:
             else:
                 event_text = f"{mover_name} 完成公开动作"
             return {
-                "opponent": "、".join(names[i] for i in range(3) if i != human),
-                "game": "斗地主", "seat": f"{names[human]} 的场边队友（不占席位）",
+                "opponent": "、".join(name for i, name in enumerate(names) if i != human),
+                "game": mod.name["zh"], "seat": f"{names[human]} 的场边队友（不占席位）",
                 "event": event_text,
                 "board": mod.describe(match.state, None, names), "plan": "未设定",
             }

@@ -18,6 +18,12 @@ status and the selected checkpoint fields against the checked-in expectations.
 | `doudizhu-redeal-series` | Seed 7, three hands, first three bids forced to pass; remaining moves originally chosen by `engine.bot_move` at the waiting seat and committed as explicit moves. Landlord 0 wins bids 2 and 3 (second with a rocket), then loses bid 2 to seat 2. The deltas sum to `[4,-2,-2] + [12,-6,-6] + [-4,2,2] = [12,-6,-6]`. |
 | `chess-fools-mate` | Explicit UCI moves end with Black's `Qh4#` on ply four. Digests generated with rain-go `06e4b75`. |
 | `chess-special-repetition` | Explicit SAN moves exercise en passant, short castling and threefold repetition. Digests generated with rain-go `06e4b75`. |
+| `uno-seed-0` | Two seats with seed 0; explicit canonical moves check that drawing a playable card keeps the turn and `end` advances it. Seat 0 empties its hand. |
+| `uno-seed-42` | Four seats with seed 42; explicit canonical moves cover reverse direction, `draw`/`end`, and Wild Draw Four challenge resolution. Seat 0 empties its hand. |
+
+The two UNO fixtures are mirrored unchanged across the Nori and KiraAI
+worktrees. Only the rule state is hashed: the canonical outer `Match.log`
+is not part of the digest. Checkpoints can assert the logged move separately.
 
 Replays test rules, not the current bot strategy; they do not call bots to
 regenerate moves. State digests are baseline snapshots, not an independent

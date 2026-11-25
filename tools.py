@@ -258,7 +258,7 @@ def _plan_lines(match: Any, *, role: str = "opponent") -> list[str]:
 
 
 def _spectator_text(match: Any) -> str:
-    if match.kind == "doudizhu":
+    if games.hides_private_hand(match.kind):
         return games.get(match.kind).describe(
             match.state, None, [s.name for s in match.seats]
         )
@@ -379,10 +379,12 @@ def _viewer_seat(match: Any, actor: str) -> int | None:
     unseated caller in games without hidden information; doudizhu has no such
     fallback because every hand is private.
     """
+    if match.kind == "uno":
+        return None
     seat = _seat_of_caller(match, actor)
     if seat is not None:
         return seat
-    if match.kind != "doudizhu" and role_of(match) == ROLE_TEAMMATE:
+    if not games.hides_private_hand(match.kind) and role_of(match) == ROLE_TEAMMATE:
         return _human_seat_of(match)
     return None
 
@@ -407,7 +409,7 @@ def _state_text(plugin: Any, match: Any, seat: int | None) -> str:
     return "\n\n".join(parts)
 
 
-async def _bound_state_text(plugin: Any, bound: dict[str, Any]) -> str:
+async def _bound_state_text(plugin: Any, bound: dict[str, Any], event: Any) -> str:
     """Read-only view for a bound notice turn (no actor lookup)."""
     rooms = plugin.rooms
     match_id = str(bound.get("match_id") or "")
@@ -416,7 +418,7 @@ async def _bound_state_text(plugin: Any, bound: dict[str, Any]) -> str:
     if room is None:
         return "通知回合绑定的对局不存在或已结束。"
     match = room.match
-    if match.kind == "doudizhu":
+    if games.hides_private_hand(match.kind):
         director = getattr(plugin, "_director", None)
         grant = director.grant_of(match.id) if director is not None else None
         if (
@@ -424,6 +426,13 @@ async def _bound_state_text(plugin: Any, bound: dict[str, Any]) -> str:
             or grant.state != "active"
             or grant.key != bound.get("grant")
             or grant.seat != bound.get("seat")
+        ):
+            return "本局私有视角授权已结束，请等待下一次行动回合。"
+        if match.kind == "uno" and (
+            not _event_sid(event) or grant.session_id != _event_sid(event)
+            or not grant.notice_sent or time.monotonic() >= grant.deadline
+            or grant.match_id != match.id or grant.move_count != len(match.log)
+            or grant.seat not in status_of(match).waiting_on
         ):
             return "本局私有视角授权已结束，请等待下一次行动回合。"
     seat = bound_seat(bound, match)
@@ -470,6 +479,7 @@ async def game_new(
 
     kind = str(kind or "gomoku").strip()
     opponent = str(opponent or "").strip().lower()
+    explicit_opponent = opponent
     mode = str(mode or "").strip().lower()
     role = str(role or "").strip().lower()
     if opponent == "nori":
@@ -493,7 +503,9 @@ async def game_new(
     seat_args: dict[str, Any] = {}
     preset_options: dict[str, Any] | None = None
     if presets:
-        if (
+        if kind == "uno" and (difficulty or explicit_opponent == "bot" or role == modes.ROLE_TEAMMATE):
+            return "UNO 的对手由 preset 决定；规则陪练请使用 preset=duel_bot。"
+        if kind != "uno" and (
             opponent == "bot" or difficulty or mode == modes.MODE_BOT
             or role == modes.ROLE_TEAMMATE
         ):
@@ -501,12 +513,35 @@ async def game_new(
                 f"{module.name['zh']}没有仅规则陪练的阵容，不使用 bot/difficulty 或 teammate。"
                 f"请确认需要的阵容后用 preset 开局：{'、'.join(presets)}。"
             )
+        if kind == "uno" and mode == modes.MODE_BOT and (
+            kwargs.get("players") is None or type(kwargs.get("players")) is int
+        ):
+            # mode=bot 只在存在同人数 bot 预设时才有意义；不能静默落到
+            # turn 预设（players=3/4 + mode=bot 曾被无声忽略）。
+            raw_players = kwargs.get("players")
+            wanted_preset = str(kwargs.get("preset") or "")
+            total_players = (
+                int(raw_players)
+                if type(raw_players) is int
+                else int(presets[wanted_preset]["players"])
+                if wanted_preset in presets
+                else int(module.players.default)
+            )
+            if not any(
+                int(spec.get("players") or 0) == total_players
+                and spec.get("mode") == modes.MODE_BOT
+                for spec in presets.values()
+            ):
+                return (
+                    "UNO 的规则陪练阵容只有两人的 duel_bot；"
+                    f"{total_players} 人请改用 preset 开局（trio/four）。"
+                )
         try:
             players, preset_options = resolve_seat_preset(
                 module,
                 presets,
                 kwargs.get("players"),
-                {"preset": kwargs.get("preset", "")},
+                {"preset": kwargs.get("preset", ""), **({"mode": mode} if kind == "uno" else {})},
             )
         except ValueError as exc:
             return f"开局失败：{exc}"
@@ -626,7 +661,7 @@ async def game_state(
     """State of the current match (or of ``match_id``) from the caller's seat."""
     bound = _bound_from_event(event)
     if bound is not None:
-        return await _bound_state_text(plugin, bound)
+        return await _bound_state_text(plugin, bound, event)
     if _is_notice_turn(event):
         return _NOTICE_TURN_GAME_STATE_REPLY
     actor, _session_id = _resolve(event)
@@ -758,7 +793,7 @@ class GameStateTool(BaseTool):
             return "对局服务未就绪，无法查看对局。"
         bound = _bound_from_event(event) or self._bound
         if bound is not None:
-            return await _bound_state_text(plugin, bound)
+            return await _bound_state_text(plugin, bound, event)
         return await game_state(plugin, event, match_id, **kwargs)
 
 

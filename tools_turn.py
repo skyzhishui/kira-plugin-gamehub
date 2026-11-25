@@ -346,10 +346,18 @@ async def submit_play_from_actions(
     if not bool(getattr(result, "ok", False)):
         status = str(getattr(result, "status", "") or "")
         error = str(getattr(result, "error", "") or "")
-        logger.warning(
-            "turn director: play tag rejected (%s seat %s <- %s: %s)",
-            grant.match_id, grant.seat, move, status or error or "unknown",
-        )
+        # UNO errors quote hand cards ("你没有 B9"，"B9 不能压在 R5 上")；
+        # 插件日志只记状态与原因，不落私牌/原始提交。
+        if str(getattr(grant, "match_kind", "") or "") == "uno":
+            logger.warning(
+                "turn director: play tag rejected (%s seat %s status=%s)",
+                grant.match_id, grant.seat, status or "unknown",
+            )
+        else:
+            logger.warning(
+                "turn director: play tag rejected (%s seat %s <- %s: %s)",
+                grant.match_id, grant.seat, move, status or error or "unknown",
+            )
         if status == "invalid":
             await _reject(plugin, director, sid, grant, move, error, reason="invalid")
         return False

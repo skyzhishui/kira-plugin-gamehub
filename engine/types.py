@@ -119,12 +119,17 @@ class GameModule(ABC):
     # 声明能力的游戏保守走旧的 game_agent 路径，不会继承棋类 S2 语义。
     supports_turn_driver: bool = False
     supports_levels: bool = False
+    hidden_information: bool = False
 
     @abstractmethod
     def create(self, ctx: CreateContext) -> Any: ...
 
     @abstractmethod
     def apply(self, state: Any, seat: Seat, move: str) -> MoveResult: ...
+
+    def normalize_move(self, move: str) -> str:
+        """Optional canonical command for games that use it in the public log."""
+        return move
 
     @abstractmethod
     def waiting_on(self, state: Any) -> list[Seat]: ...
@@ -139,7 +144,7 @@ class GameModule(ABC):
     def view(self, state: Any, viewer: Seat | None) -> Any: ...
 
     @abstractmethod
-    def describe(self, state: Any, seat: Seat, names: list[str]) -> str: ...
+    def describe(self, state: Any, seat: Seat | None, names: list[str]) -> str: ...
 
     # ── 可选钩子 ──────────────────────────────────────────────────
     def bot(self, state: Any, seat: Seat) -> str | None:

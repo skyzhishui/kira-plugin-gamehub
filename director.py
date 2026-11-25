@@ -168,6 +168,7 @@ class TurnGrant:
     resolved_at: float = 0.0
     notice_sent: bool = False
     notice_session_id: str = ""
+    match_kind: str = ""
     # True when the notice target is the shared game session: lifecycle hooks
     # then scope every signal by ``match_id`` (never by the bare session).
     shared_session: bool = False
@@ -484,6 +485,15 @@ def build_turn_notice(
         return (
             f"[System: 对局通知 · 飞行棋：{roll_fact}{_turn_phrase('现在', suffix=phase)}。"
             f"同桌：{table}。盘面与规则见本轮 gamehub_context 注入块；"
+            f"若缺失，先调用 {state_tool} 查看局面再行动。]"
+        )
+
+    if getattr(match, "kind", "") == "uno":
+        log = getattr(match, "log", ()) or ()
+        situation = f"第{move_count}手：{log[-1].move}" if log else "开局"
+        return (
+            f"[System: 对局通知 · UNO：{situation}，{_turn_phrase('现在')}。"
+            "局势与规则见本轮 gamehub_context 注入块；"
             f"若缺失，先调用 {state_tool} 查看局面再行动。]"
         )
 
@@ -1073,7 +1083,8 @@ class TurnDirector:
         if self._stopping or not self._is_current(grant):
             return
         # Record first: even a budgeted-out rejection keeps its context trail.
-        grant.last_rejection = (str(move or "").strip(), str(error or "").strip())
+        if (grant.match_kind or self._match_kind(grant.match_id)) != "uno":
+            grant.last_rejection = (str(move or "").strip(), str(error or "").strip())
         cap = int(_cfg(self._plugin, "turn_text_retry_max", 2))
         if grant.tag_retries >= max(0, cap):
             return
@@ -1300,6 +1311,7 @@ class TurnDirector:
                 move_count=int(snap.get("move_count", 0) or 0),
                 reason=reason,
                 deadline=time.monotonic() + max(0.5, timeout_s),
+                match_kind=room.match.kind,
             )
             grant.session_id = await self._resolve_session(room, match_id)
             grant.shared_session = grant.session_id == GAME_SID
@@ -1522,7 +1534,8 @@ class TurnDirector:
                 ok=False,
                 terminal=False,
                 status="invalid",
-                text=f"落子 {text} 失败：{error}。不要重复同样的非法落子。",
+                text=(f"落子失败：{error}。不要重复同样的非法落子。" if grant.match_kind == "uno"
+                      else f"落子 {text} 失败：{error}。不要重复同样的非法落子。"),
                 error=error,
             )
         log = getattr(applied, "log", None) or ()

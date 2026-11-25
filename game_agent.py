@@ -523,7 +523,7 @@ class GameAgent:
                             "game_agent 模型 %s 决策异常（继续 failover）: %s",
                             model,
                             room.match.id,
-                            exc_info=True,
+                            exc_info=snap.match.kind != "uno",
                         )
                         last_reason = "error"
                         continue
@@ -712,8 +712,10 @@ class GameAgent:
                 break
 
         if state.applied:
-            # 成功：transcript 已完整配对；写入跨手历史后立即结束。
-            self._record_history(snap.match.id, seat, transcript, history_rounds)
+            # UNO retries/assistant text can contain a private card. Carry the
+            # latest seat snapshot and public log, not this transcript.
+            if snap.match.kind != "uno":
+                self._record_history(snap.match.id, seat, transcript, history_rounds)
         elif state.illegal:
             state.reason = "illegal"
         elif state.executed == 0:
@@ -1184,7 +1186,7 @@ class GameAgent:
             active=bool(data["active"]),
             move_count=int(data["move_count"]),
             plan_seq=seq,
-            board_hash=_board_hash(match.state),
+            board_hash="" if match.kind == "uno" else _board_hash(match.state),
             seat=seat,
         )
 
@@ -1224,13 +1226,14 @@ class GameAgent:
             # An empty model id means "host default LLM"; label it for the log.
             "model": str(model or "default"),
             "plan_seq": snap.plan_seq,
-            "move": str(move or ""),
+            "move": "" if snap.match.kind == "uno" and source not in ("agent", "bot") else str(move or ""),
             "source": str(source or ""),
             "fallback": str(fallback or ""),
             "retries": int(retries),
             "elapsed_ms": int((time.monotonic() - started) * 1000),
-            "board_hash": snap.board_hash,
         }
+        if snap.match.kind != "uno":
+            entry["board_hash"] = snap.board_hash
         line = json.dumps(entry, ensure_ascii=False) + "\n"
         path = self._log_path()
         try:

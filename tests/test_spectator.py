@@ -3,12 +3,15 @@
 import asyncio
 import json
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 from aiohttp import ClientSession, CookieJar
 from aiohttp.test_utils import TestClient, TestServer
 
+from engine.games.uno import uno
+from engine.games.uno.cards import DECK as UNO_DECK
 from host.settings import Settings
 from host.spectator import SpectatorServer, listener_port
 from host.web import ApiError, GamehubApi, serve_ws, ws_hub
@@ -16,11 +19,16 @@ from test_web_api import FakeWS, make_plugin, wait_for
 
 
 @pytest.fixture
-async def spectator(tmp_path, request):
+async def spectator(tmp_path, request, monkeypatch):
     plugin = make_plugin(tmp_path)
     plugin.api = GamehubApi(plugin)
     plugin.host_agent_name = "AI"
-    created = (await plugin.api.create_match({"kind": getattr(request, "param", "gomoku")}))["data"]
+    kind = getattr(request, "param", "gomoku")
+    options = {"kind": kind}
+    if kind == "uno":
+        monkeypatch.setattr(uno, "ready", True)
+        options["mode_options"] = {"preset": "four"}
+    created = (await plugin.api.create_match(options))["data"]
     server = SpectatorServer(plugin)
     match_id = created["match"]["id"]
     token = await server.invitation(match_id)
@@ -115,6 +123,57 @@ async def test_aeroplane_spectator_http_and_ws_never_project_rng(spectator):
         updated = (await ws.receive_json(timeout=2))["match"]
         assert updated["version"] == snapshot["version"] + 1
         check_public(updated)
+
+
+@pytest.mark.parametrize("spectator", ["uno"], indirect=True)
+async def test_uno_spectator_http_and_ws_keep_same_seat_draw_private(spectator):
+    plugin, _, client, match_id, invite, _ = spectator
+    room = await plugin.rooms.get_or_load(match_id)
+    # Draw the other physical R5: check private fields, not the duplicate ID.
+    deck = list(UNO_DECK)
+    hands = [["Y1"], ["G2"], ["B3"], ["R4"]]
+    top = {"card": "R5", "color": "R"}
+    for card in ("Y1", "G2", "B3", "R4", "R5", "R5"):
+        deck.remove(card)
+    state = {**room.match.state, "hands": hands, "top": top, "discard": [top], "deck": [*deck, "R5"]}
+    assert uno.validate_state(state) == ""
+    room.match = replace(room.match, state=state)
+    identity = await enter(client, match_id, invite)
+    credential = identity["credential"]
+
+    def check_public(match, counts):
+        view = match["view"]
+        assert match["kind"] == "uno" and match["mode_options"]["preset"] == "four"
+        assert match["me"] is view["you"] is None
+        assert view["players"] == 4 and view["counts"] == counts
+        assert view["current"] == 0 and match["status"]["waitingOn"] == [0]
+        assert view["top"] == top and view["discardTop"] == [top]
+        assert view["hand"] == view["legal"] == []
+        assert view["drawn"] is None and view["myTurn"] is False
+        assert "state" not in match
+        raw = json.dumps(match)
+        assert not any(f'"{key}"' in raw for key in ("hands", "deck", "seed", "rng", "token"))
+
+    path = f"/api/plugin/kira-plugin-gamehub/matches/{match_id}"
+    response = await client.get(path, headers={"Authorization": f"Bearer {credential}"})
+    assert response.status == 200
+    opening = (await response.json())["data"]["match"]
+    check_public(opening, [1, 1, 1, 1])
+    assert opening["log"] == []
+
+    async with client.ws_connect(f"/ws/plugin/kira-plugin-gamehub/matches/{match_id}/ws?access={credential}") as ws:
+        assert (await ws.receive_json(timeout=2)) == {"type": "match", "match": opening}
+        await room.apply(0, {"type": "move", "move": "  DRAW  "}, client_version=opening["version"])
+        frame = await ws.receive_json(timeout=2)
+        assert frame["type"] == "match"
+        updated = frame["match"]
+        assert updated["version"] == opening["version"] + 1
+        check_public(updated, [2, 1, 1, 1])
+        [entry] = updated["log"]
+        assert entry == {"seat": 0, "move": "draw", "t": updated["updated_at"]}
+        own = room.view(0)["view"]
+        assert own["drawn"] == {"seat": 0, "card": "R5"}
+        assert "play R5" in own["legal"]
 
 
 @pytest.mark.parametrize("spectator", ["chess"], indirect=True)
