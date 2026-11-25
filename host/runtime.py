@@ -92,17 +92,9 @@ class GamehubRuntime:
 
         self.rooms.event_hook = self._dispatch_event
         self.rooms.drive_ai_hook = self._drive_ai
-        await self.rooms.restore()
-        if self.director is not None:
-            try:
-                await self.director.restore_active()
-            except Exception as e:  # noqa: BLE001 - restore is best-effort
-                logger.warning(f"gamehub: turn restore failed: {e}")
 
-        self.talk.start()
-        self.judge.start()
-        set_outbound_sink(self._on_outbound)
-
+        # Restored rooms can immediately schedule drives and notices. Publish
+        # the runtime services and notice resolver before those tasks start.
         plugin.stopping = False
         plugin._rooms = self.rooms
         plugin._talk = self.talk
@@ -116,6 +108,15 @@ class GamehubRuntime:
         # so an *active grant* (not just the mode flags) decides ownership.
         if self.director is not None:
             plugin.turn_owns = self.director.owns
+        await self.rooms.restore()
+        if self.director is not None:
+            try:
+                await self.director.restore_active()
+            except Exception as e:  # noqa: BLE001 - restore is best-effort
+                logger.warning(f"gamehub: turn restore failed: {e}")
+        self.talk.start()
+        self.judge.start()
+        set_outbound_sink(self._on_outbound)
         self._started = True
         logger.info("gamehub runtime started")
 

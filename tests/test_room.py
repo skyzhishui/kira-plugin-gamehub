@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from engine import games
 from engine.match import Match, NewMatchOptions, NewSeat, create_match
 from host.settings import Settings
 from host.store import MatchStore
@@ -627,6 +628,37 @@ async def test_set_mode_options_delegation_only_preserves_advanced_difficulty() 
     merged = await room.set_mode_options(mode="nori", difficulty="")
     assert merged["mode"] == "nori"
     assert merged["driver"] == "turn"
+
+
+@pytest.mark.parametrize("stored_level", [None, "advanced"])
+async def test_set_mode_options_keeps_level_when_capability_lookup_raises(
+    monkeypatch, stored_level
+) -> None:
+    match = create_match(
+        NewMatchOptions(
+            id="m-chess-capability",
+            kind="chess",
+            seats=[NewSeat("human", "t0"), NewSeat("ai", "")],
+            seed=1,
+            now=1000,
+            mode_options={"level": stored_level} if stored_level else {},
+        )
+    )
+    repo = FakeRepo()
+    room = GameRoom(match, repository=repo)
+
+    def unavailable(kind):
+        raise RuntimeError("capability lookup unavailable")
+
+    monkeypatch.setattr(games, "maybe_get", unavailable)
+
+    merged = await room.set_mode_options(mode="nori", level="beginner")
+
+    assert merged["mode"] == "nori"
+    assert merged.get("level") == stored_level
+    if stored_level is None:
+        assert "level" not in merged
+    assert repo.snapshots[match.id].mode_options == merged
 
 
 async def test_ai_seat_name_comes_from_core_bot_name() -> None:

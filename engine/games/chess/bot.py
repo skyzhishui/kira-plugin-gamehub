@@ -267,7 +267,8 @@ def _repeats(halfmove: int, history: frozenset[str], pos: Pos, next_pos: Pos, mo
     if _is_capture(pos.board, move) or pos.board[move.frm].lower() == "p":
         return False
     if halfmove >= 99:
-        return True
+        # Checkmate takes precedence over the fifty-move draw.
+        return not in_check(next_pos) or bool(legal_moves(next_pos))
     key = f"{''.join(next_pos.board)} {next_pos.turn} {next_pos.castling or '-'} -"
     return key in history
 

@@ -77,6 +77,10 @@ class FakeNode {
     if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this);
     this.parent = null;
   }
+  contains(node) {
+    for (; node; node = node.parent) if (node === this) return true;
+    return false;
+  }
   addEventListener(type, fn) {
     if (!this.listeners.has(type)) this.listeners.set(type, new Set());
     this.listeners.get(type).add(fn);
@@ -85,7 +89,9 @@ class FakeNode {
     this.listeners.get(type)?.delete(fn);
   }
   dispatch(type, event = {}) {
+    const parent = this.parent;
     for (const fn of this.listeners.get(type) || []) fn(event);
+    if (event.bubbles && !event.stopped) parent?.dispatch(type, event);
   }
   setAttribute(name, value) {
     this.attributes[name] = String(value);
@@ -329,6 +335,24 @@ function promoPanel(host) {
 
 /* ---------------- 用例 ---------------- */
 
+test("all sixteen gutter labels are drawn in the current theme's coordinate color", async () => {
+  const { canvas, ctl, dom } = await mountChess();
+  try {
+    const drawn = [];
+    canvas.ctx.fillText = (text) => drawn.push([text, canvas.ctx.fillStyle]);
+    for (const color of ["rgb(46, 84, 120)", "rgb(214, 230, 248)"]) {
+      globalThis.getComputedStyle = () => ({ getPropertyValue: (name) => name === "--ch-coord" ? color : "" });
+      drawn.length = 0;
+      ctl.update(MATCH(openView()), { canAct: true, busy: false, over: false });
+      const gutter = drawn.filter(([text]) => /^[a-h1-8]$/.test(text));
+      assert.deepEqual(gutter.map(([text]) => text).sort(), [..."12345678abcdefgh"]);
+      assert.ok(gutter.every(([, actual]) => actual === color));
+    }
+  } finally {
+    dom.restore();
+  }
+});
+
 test("挂载：8×8 棋盘 + 20 个合法着法 + 信息条两行（执色/行棋方/回合/子力）", async () => {
   const { canvas, ctl, dom } = await mountChess();
   try {
@@ -415,6 +439,7 @@ test("升变：a7→a8 弹 q/r/b/n（默认后、焦点在「后」），选马�
     buttons[3].dispatch("click", {});
     assert.deepEqual(places, [{ x: 0, y: 0, move: "a7a8n" }]);
     assert.equal(promoPanel(host), undefined, "提交后面板关闭");
+    assert.equal(globalThis.document.activeElement, canvas);
     assert.equal(canvas.dataset.promo, "");
 
     // 再次打开 → Esc 关闭，焦点回到棋盘
@@ -423,11 +448,93 @@ test("升变：a7→a8 弹 q/r/b/n（默认后、焦点在「后」），选马�
     clickCell(canvas, 0);
     const again = promoPanel(host);
     assert.ok(again);
-    const esc = { key: "Escape", preventDefault() {} };
+    const esc = { key: "Escape", bubbles: true, preventDefault() {}, stopPropagation() { this.stopped = true; } };
     again.children.find((c) => c.className.includes("ch-promo-row")).children[0].dispatch("keydown", esc);
     assert.equal(promoPanel(host), undefined);
     assert.equal(globalThis.document.activeElement, canvas);
     assert.equal(places.length, 1, "Esc 不提交");
+  } finally {
+    dom.restore();
+  }
+});
+
+test("升变文本输入：面板内直接键入 a7a8b 并提交（保留文本路径）", async () => {
+  const { host, canvas, places, ctl, dom } = await mountChess();
+  try {
+    const view = openView({
+      board: ".".repeat(8) + "P......." + ".".repeat(40) + ".......p" + "K.....k.",
+      turn: "w",
+      castling: "",
+      plies: 78,
+      moveNumber: 40,
+      legal: ["a7a8q", "a7a8r", "a7a8b", "a7a8n", "a1a2", "a1b1", "a1b2"],
+      material: { w: 1, b: 1 },
+      you: "w",
+    });
+    ctl.update(MATCH(view), { canAct: true, busy: false, over: false });
+    clickCell(canvas, 8);
+    clickCell(canvas, 0);
+    const panel = promoPanel(host);
+    const form = panel.children.find((c) => c.className.includes("ch-promo-text"));
+    const input = form.children[0].children[0];
+    assert.equal(input.placeholder, "a7a8q", "占位示例默认后");
+    input.value = "a7a8b";
+    form.dispatch("submit", { preventDefault() {} });
+    assert.deepEqual(places, [{ x: 0, y: 0, move: "a7a8b" }]);
+    assert.equal(promoPanel(host), undefined);
+    assert.equal(globalThis.document.activeElement, canvas);
+    // 非法输入：面板保留、标记 aria-invalid、不提交
+    ctl.update(MATCH(view), { canAct: true, busy: false, over: false });
+    clickCell(canvas, 8);
+    clickCell(canvas, 0);
+    const panel2 = promoPanel(host);
+    const form2 = panel2.children.find((c) => c.className.includes("ch-promo-text"));
+    const input2 = form2.children[0].children[0];
+    input2.value = "a7a8k";
+    form2.dispatch("submit", { preventDefault() {} });
+    assert.equal(places.length, 1, "非法后缀不提交");
+    assert.equal(input2.getAttribute("aria-invalid"), "true");
+    assert.ok(promoPanel(host), "面板保留让用户改");
+    input2.dispatch("keydown", { key: "ArrowLeft", bubbles: true, preventDefault: () => assert.fail("leave input navigation alone") });
+    assert.equal(globalThis.document.activeElement, input2);
+    input2.dispatch("keydown", { key: "Escape", bubbles: true, preventDefault() {}, stopPropagation() { this.stopped = true; } });
+    assert.equal(promoPanel(host), undefined);
+    assert.equal(globalThis.document.activeElement, canvas);
+    assert.equal(places.length, 1);
+    clickCell(canvas, 8);
+    clickCell(canvas, 0);
+    assert.ok(promoPanel(host));
+    ctl.update(MATCH(view), { canAct: false, busy: true, over: false });
+    assert.equal(promoPanel(host), undefined, "a replacement frame can cancel the picker");
+    assert.equal(globalThis.document.activeElement, canvas);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("typed promotion accepts only q/r/b/n in slot five and sends the exact UCI", async () => {
+  const { host, canvas, places, ctl, dom } = await mountChess();
+  try {
+    const view = openView({ legal: ["a7a8q", "a7a8r", "a7a8b", "a7a8n"] });
+    ctl.update(MATCH(view), { canAct: true, busy: false, over: false });
+    const key = (key) => canvas.dispatch("keydown", { key, preventDefault() {} });
+    for (const ch of "qrnb") key(ch);
+    assert.equal(canvas.dataset.typed, "b", "b is a coordinate file here; other promotion letters are ignored");
+    key("Backspace");
+    for (const ch of "a7a8k1c") key(ch);
+    assert.equal(canvas.dataset.typed, "a7a8", "reject other fifth characters");
+    key("Enter");
+    assert.ok(promoPanel(host), "four-character promotion opens the picker");
+    assert.deepEqual(places, [], "the picker must not implicitly submit a queen");
+    promoPanel(host).dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} });
+    key("Escape"); // clear the four-character input after closing the picker
+    for (const suffix of "qrbn") {
+      for (const ch of `a7a8${suffix}`) key(ch);
+      assert.equal(canvas.dataset.typed, `a7a8${suffix}`);
+      key("Enter");
+      assert.equal(promoPanel(host), undefined);
+    }
+    assert.deepEqual(places.map(({ move }) => move), ["a7a8q", "a7a8r", "a7a8b", "a7a8n"]);
   } finally {
     dom.restore();
   }

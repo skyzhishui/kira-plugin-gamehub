@@ -1,0 +1,14 @@
+{
+  "model": "gpt-image-2.5",
+  "endpoint_note": "internal image service (URL and credential intentionally omitted)",
+  "generated": "2026-11-24",
+  "size_requested": "1536x864 (16:9)",
+  "delivered": "864x486 optimized PNG (full-resolution originals kept off-repo)",
+  "images": [
+    {
+      "file": "card-chess.png",
+      "role": "lobby cover",
+      "prompt": "日系数字插画，16:9 横版网页游戏封面。清新浅冰蓝色调：一张浅色木桌上摆着国际象棋棋盘，棋盘为浅冰蓝与奶油白配色，黑白棋子排布成开局阵势，几枚棋子有柔和的高光与轻微景深。桌旁散落着星星形亮片与柔和光斑，背景是干净的浅冰蓝与奶油白渐变。低饱和冰蓝配柔粉，细腻纸面颗粒，柔和分层阴影与清晰轮廓光，干净明亮，氛围优雅治愈。主体集中在画面中部，四周留出裁切余量。画面中不要任何人物或角色，不要文字、数字、字母、品牌、商标、水印，不要可识别的现有游戏角色，不要写实照片风格。"
+    }
+  ]
+}

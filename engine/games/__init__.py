@@ -15,6 +15,7 @@ from .gomoku import gomoku
 from .reversi import reversi
 from .doudizhu import doudizhu
 from .chess import chess
+from .aeroplane import aeroplane
 
 _MODULES: dict[str, GameModule] = {}
 
@@ -40,6 +41,16 @@ def all_modules() -> list[GameModule]:
 
 def create_context(*, seed: int, players: int, options: dict[str, str]) -> CreateContext:
     return CreateContext(seed=seed, players=players, options=options)
+
+
+def _module_seat_presets(module: GameModule) -> list[dict[str, Any]]:
+    """Project the internal preset table to the public catalog list."""
+    raw = getattr(module, "seat_presets", None)
+    if not isinstance(raw, dict):
+        return []
+    default = next((key for key, spec in raw.items()
+                    if spec["players"] == module.players.default), None)
+    return [{**spec, "id": key, "default": key == default} for key, spec in raw.items()]
 
 
 NEUTRAL_HOST_NAME = "对手"
@@ -91,6 +102,13 @@ def catalog(host_name: str = "", agent_name: str = "") -> list[dict[str, Any]]:
             # 不再维护 ``kind === "gomoku"`` 白名单。
             "supports_turn": bool(getattr(m, "supports_turn_driver", False)),
             "supports_levels": bool(getattr(m, "supports_levels", False)),
+            # 席位预设（能力声明）：有预设的游戏下发整表，前端按能力渲染
+            # 预设选择器并隐藏 1v1 modeBlock。
+            **(
+                {"seat_presets": presets, "seat_join": {"supported": False}}
+                if (presets := _module_seat_presets(m))
+                else {}
+            ),
             **({"lineups": lineup_labels(host_name, agent_name)} if m.kind == "doudizhu" else {}),
         }
         for m in all_modules()
@@ -102,6 +120,7 @@ register(gomoku)
 register(reversi)
 register(doudizhu)
 register(chess)
+register(aeroplane)
 
 __all__ = [
     "all_modules",

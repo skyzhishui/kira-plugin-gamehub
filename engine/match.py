@@ -707,6 +707,13 @@ def bot_move(match: Match, seat: Seat) -> str | None:
     return move
 
 
+def _append_log(match: Match, entry: LogEntry) -> list[LogEntry]:
+    entries = [*match.log, entry]
+    # These games can exceed MAX_LOG. The log length is also the action index
+    # used for stale-turn checks, so it must keep increasing even in long games.
+    return entries if match.kind in ("doudizhu", "aeroplane") else entries[-MAX_LOG:]
+
+
 def autoplay(match: Match, now: int) -> Match:
     """让 bot 座位连续走子，直到轮到人/AI 或终局；不 bump version。"""
     mod = _module_or_none(match.kind)
@@ -734,9 +741,7 @@ def autoplay(match: Match, now: int) -> Match:
             t=now,
             cards=_log_cards(cur.kind, cur.state, result.state, seat, move),
         )
-        entries = [*cur.log, entry]
-        # 牌类 6 局可超过 500 个动作；授权以 len(log) 防迟到，不能饱和。
-        cur = replace(cur, state=result.state, log=entries if cur.kind == "doudizhu" else entries[-MAX_LOG:])
+        cur = replace(cur, state=result.state, log=_append_log(cur, entry))
     return cur
 
 
@@ -785,17 +790,15 @@ def apply_match_action(
         result = games.get(match.kind).apply(match.state, seat, move)
         if isinstance(result, MoveResultErr):
             return MatchActionErr("illegal", result.error)
-        log = [
-            *match.log,
+        log = _append_log(
+            match,
             LogEntry(
                 seat=seat,
                 move=result.log or move,
                 t=now,
                 cards=_log_cards(match.kind, match.state, result.state, seat, move),
             ),
-        ]
-        if match.kind != "doudizhu":
-            log = log[-MAX_LOG:]
+        )
         moved = bump({"state": result.state, "log": log})
         # 原子 say：只有合法落子才追加；与落子共用同一个 version/updated_at。
         moved = _append_chat(moved, seat, action.get("say"), now, len(log), by=say_by)
@@ -804,9 +807,7 @@ def apply_match_action(
     if kind == "resign":
         if status.outcome is not None:
             return MatchActionErr("game_over", "对局已经结束")
-        log = [*match.log, LogEntry(seat=seat, move="resign", t=now)]
-        if match.kind != "doudizhu":
-            log = log[-MAX_LOG:]
+        log = _append_log(match, LogEntry(seat=seat, move="resign", t=now))
         return MatchActionOk(bump({"resigned": seat, "log": log}))
 
     if kind == "say":

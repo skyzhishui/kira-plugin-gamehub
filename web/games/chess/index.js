@@ -8,7 +8,7 @@
  * 用户可见文案不出现技术词；对手身份由 match.js 按模式渲染。
  */
 
-import { ChessBoard } from "./board.js";
+import { ChessBoard } from "./board.js?v=2";
 import { metaText, youOf } from "./logic.js";
 
 export * from "./logic.js";

@@ -626,7 +626,11 @@ def _assistance_sections(
                 sections.append(
                     "局面分析（仅信息参考，不覆盖规则与计划）：\n" + analysis
                 )
-    recommendation = recommendation_text(match, viewer_seat)
+    try:
+        recommendation = recommendation_text(match, viewer_seat)
+    except Exception:
+        logger.debug("gamehub recommendation failed, omitting recommendations", exc_info=True)
+        recommendation = None
     if recommendation:
         sections.append(recommendation)
     return sections

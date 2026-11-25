@@ -83,6 +83,7 @@ try:  # production: plugin package (``<plugin>.tools``)
     from .engine.match import SOURCE_CHAT
     from .modes import ROLE_TEAMMATE, bound_seat, role_of
     from .naming import host_agent_name
+    from .room import resolve_seat_preset
     from .plan import (
         ai_seat_index,
         normalize_plan_text,
@@ -96,6 +97,7 @@ except ImportError:  # standalone tests import this module as top-level
     from engine.match import SOURCE_CHAT
     from modes import ROLE_TEAMMATE, bound_seat, role_of
     from naming import host_agent_name
+    from room import resolve_seat_preset
     from plan import ai_seat_index, normalize_plan_text, plan_move_count, plan_summary
     from targets import is_private_session
 
@@ -487,6 +489,28 @@ async def game_new(
     module = games.maybe_get(kind)
     if module is None:
         return f"没有这个游戏：{kind}。可以用 game_list 查看。"
+    presets = modes.seat_presets_of(module)
+    seat_args: dict[str, Any] = {}
+    preset_options: dict[str, Any] | None = None
+    if presets:
+        if (
+            opponent == "bot" or difficulty or mode == modes.MODE_BOT
+            or role == modes.ROLE_TEAMMATE
+        ):
+            return (
+                f"{module.name['zh']}没有仅规则陪练的阵容，不使用 bot/difficulty 或 teammate。"
+                f"请确认需要的阵容后用 preset 开局：{'、'.join(presets)}。"
+            )
+        try:
+            players, preset_options = resolve_seat_preset(
+                module,
+                presets,
+                kwargs.get("players"),
+                {"preset": kwargs.get("preset", "")},
+            )
+        except ValueError as exc:
+            return f"开局失败：{exc}"
+        seat_args["players"] = players
     if kind == "doudizhu" and difficulty:
         # Doudizhu difficulty is derived from the lineup (agent/bot seats);
         # a difficulty knob would silently contradict the chosen lineup.
@@ -533,7 +557,18 @@ async def game_new(
         if not lineup:
             lineup = "bot_bot" if opponent == "bot" else "nori_agent"
         mode_options = {"lineup": lineup}
-    if mode_options.get("difficulty") == "advanced" or kind == "doudizhu":
+    if preset_options is not None:
+        mode_options = preset_options
+        if modes.DRIVER_TURN in mode_options["seat_drivers"]:
+            runtime = getattr(plugin, "_runtime", None)
+            refresh = getattr(runtime, "refresh_host_name", None)
+            if callable(refresh):
+                await refresh()
+    if (
+        mode_options.get("difficulty") == "advanced"
+        or modes.DRIVER_AGENT in mode_options.get("seat_drivers", ())
+        or kind == "doudizhu"
+    ):
         opponent_display_name = _agent_configured_name(plugin)
 
     try:
@@ -542,6 +577,7 @@ async def game_new(
             actor=actor,
             session_id=session_id,
             opponent=opponent,
+            **seat_args,
             name=str(kwargs.get("name") or "").strip() or None,
             source=SOURCE_CHAT,
             now=_now(),

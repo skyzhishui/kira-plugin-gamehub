@@ -346,11 +346,14 @@ def _seat_identity(plugin: Any, match: Any, seat: int) -> tuple[str, str]:
     - 配置缺席时用座位落库显示名，再退中性「玩家」。
     """
     try:
-        role = modes.role_of(match)
+        options = modes.options_of(match)
     except Exception:
-        role = modes.ROLE_OPPONENT
+        options = {}
+    role = options.get("role", modes.ROLE_OPPONENT)
+    table_drivers = options.get("seat_drivers")
     if role == modes.ROLE_OPPONENT and not (
-        getattr(match, "kind", "") == "doudizhu" and modes.seat_driver_of(match, seat) == "agent"
+        isinstance(table_drivers, list)
+        and modes.seat_driver_of(match, seat) == modes.DRIVER_AGENT
     ):
         bot_name, persona = _bot_identity(plugin)
         return bot_name or _seat_name(match, seat) or "玩家", persona

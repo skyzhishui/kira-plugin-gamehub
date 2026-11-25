@@ -97,6 +97,14 @@ test("turnSeatOf: two-seat games use view.toPlay, three-seat games use view.turn
   assert.equal(turnSeatOf({ ...three, view: { turn: 2 } }).index, 2);
 });
 
+test("turnSeatOf: chess falls back to view.turn color; waitingOn remains authoritative", () => {
+  const match = { kind: "chess", seats: [{ name: "White" }, { name: "Black" }] };
+  assert.equal(turnSeatOf({ ...match, view: { turn: "w" } }).index, 0);
+  assert.equal(turnSeatOf({ ...match, view: { turn: "b" } }).index, 1);
+  assert.equal(turnSeatOf({ ...match, status: { waitingOn: [1] }, view: { turn: "w" } }).index, 1);
+  assert.equal(turnSeatOf({ ...match, view: { turn: null } }), null);
+});
+
 test("turnSeatOf: match-over null turn is never read as seat 0", () => {
   const seats = [{ kind: "human" }, { kind: "ai" }, { kind: "ai" }];
   const three = { seats, mode_options: { lineup: "nori_agent" } };

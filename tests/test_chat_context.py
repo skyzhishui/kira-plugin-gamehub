@@ -353,6 +353,30 @@ def test_chess_context_follows_level_instead_of_legacy_toggle() -> None:
     assert "Bot top-3 recommendations" in block
 
 
+def test_full_context_keeps_chess_payload_when_ranker_raises(monkeypatch) -> None:
+    match = _match("m-chess-rank-failure", [(0, "e2e4")], kind="chess")
+    match.mode_options["level"] = "advanced"
+    plugin = _Plugin([_room(match)])
+    chess = games.get("chess")
+    calls = []
+
+    def broken_ranker(self, state, seat):
+        calls.append(seat)
+        raise RuntimeError("chess ranking failed")
+
+    monkeypatch.setattr(type(chess), "ranked_moves", broken_ranker)
+
+    block = game_context.build_game_state_context(plugin, "s1")
+
+    assert calls == [1]
+    assert "完整局面（match m-chess-rank-failure · version" in block
+    assert "4  . . . . P . . .  4" in block
+    assert chess.rules in block
+    assert "最近 1 手：Alice e4" in block
+    assert "局面分析（仅信息参考" in block
+    assert "Bot top-3 recommendations" not in block
+
+
 # ----------------------------------------------------------------------
 #  Grant authority: full payload priority + viewer seat
 # ----------------------------------------------------------------------

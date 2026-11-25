@@ -15,7 +15,7 @@ const cache = new Map();
 const SAFE_KIND = /^[a-z][a-z0-9_]*$/;
 
 /** 目录式游戏模块登记表：新增目录模块在此加一行（同时放 games/<kind>/index.js）。 */
-export const DIR_MODULES = new Set(["reversi", "doudizhu", "chess"]);
+export const DIR_MODULES = new Set(["reversi", "doudizhu", "chess", "aeroplane"]);
 
 function normalizeKind(kind) {
   return String(kind == null ? "" : kind).trim().toLowerCase();
@@ -39,6 +39,10 @@ export function gameAssetPath(kind, file) {
   return `./games/${k}/assets/${name}`;
 }
 
+/** 素材换图后的最小缓存失效：同一路径加一版查询串（与模块 ?v= 同思路）。
+ * 只在确实覆盖过旧素材的游戏上加版本，其它棋种 URL 保持不变。 */
+const ASSET_VERSIONS = { aeroplane: "a2", chess: "c1" };
+
 /** 大厅封面候选：游戏目录内专属素材优先（png → svg），回退公共 assets 旧约定。
  * 全部失败时由调用方移除图片（不塌卡、不阻塞功能）。 */
 export function cardCoverCandidates(kind) {
@@ -46,7 +50,8 @@ export function cardCoverCandidates(kind) {
   if (!SAFE_KIND.test(k)) return [];
   const out = [];
   if (DIR_MODULES.has(k)) {
-    out.push(`./games/${k}/assets/card-${k}.png`, `./games/${k}/assets/card-${k}.svg`);
+    const v = ASSET_VERSIONS[k] ? `?v=${ASSET_VERSIONS[k]}` : "";
+    out.push(`./games/${k}/assets/card-${k}.png${v}`, `./games/${k}/assets/card-${k}.svg${v}`);
   }
   out.push(`./assets/card-${k}.png`);
   return out;
@@ -67,6 +72,9 @@ async function importFirst(urls) {
 export function loadGameModule(kind) {
   const k = normalizeKind(kind);
   const urls = moduleUrls(k);
+  if (k === "chess") urls[0] += "?v=2";
+  if (k === "aeroplane") urls[0] += "?v=7";
+  if (k === "doudizhu") urls[0] += "?v=k10";
   if (!urls.length) return Promise.resolve(null);
   if (!cache.has(k)) {
     cache.set(k, importFirst(urls));

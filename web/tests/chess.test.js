@@ -256,7 +256,7 @@ test("模块契约：目录式模块与五子棋/黑白棋同形（kind/moveHint
 test("registry：chess 走目录模块，封面读 games/chess/assets/card-chess.png", async () => {
   assert.ok(DIR_MODULES.has("chess"));
   assert.equal(moduleUrls("chess")[0], new URL("../games/chess/index.js", import.meta.url).href);
-  assert.equal(cardCoverCandidates("chess")[0], "./games/chess/assets/card-chess.png");
+  assert.equal(cardCoverCandidates("chess")[0], "./games/chess/assets/card-chess.png?v=c1");
   assert.equal(gameAssetPath("chess", "wk.png"), "./games/chess/assets/wk.png");
   const mod = await loadGameModule("chess");
   assert.equal(mod.default.kind, "chess");
@@ -265,8 +265,8 @@ test("registry：chess 走目录模块，封面读 games/chess/assets/card-chess
 test("大厅流程：目录声明 supports_turn 时 chess 出模式选择，封面走本游戏目录", () => {
   assert.equal(supportsModes({ kind: "chess", supports_turn: true }), true, "chess 目录支持回合驱动");
   assert.deepEqual(cardCoverCandidates("chess"), [
-    "./games/chess/assets/card-chess.png",
-    "./games/chess/assets/card-chess.svg",
+    "./games/chess/assets/card-chess.png?v=c1",
+    "./games/chess/assets/card-chess.svg?v=c1",
     "./assets/card-chess.png",
   ]);
 });
@@ -281,6 +281,8 @@ test("座位执色：国际象棋 seat 0=白方；labels 缺失才回落传统�
   assert.equal(seatLabelOf([], 2), "座位 3");
   // 名字缺席时才用 labels；服务端真实名字仍然优先
   assert.equal(seatDisplay({ kind: "human", name: "" }, 0, false, ["白方", "黑方"]), "白方");
+  assert.equal(seatDisplay({ kind: "human", name: "" }, 0, false, ["黑", "白"]), "黑方");
+  assert.equal(seatDisplay({ kind: "human", name: "" }, 1, false, ["黑", "白"]), "白方");
   assert.equal(seatDisplay({ kind: "human", name: "阿空" }, 0, false, ["白方", "黑方"]), "阿空");
   assert.equal(seatDisplay({ kind: "bot", name: "" }, 1, true, ["白方", "黑方"]), "陪练");
 });

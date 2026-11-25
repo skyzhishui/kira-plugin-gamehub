@@ -472,6 +472,21 @@ def build_turn_notice(
             f"{_turn_phrase('现在')}。{fallback_line}]"
         )
 
+    if getattr(match, "kind", "") == "aeroplane":
+        public = games.get(match.kind).view(match.state, None)
+        phase = "选择飞机" if public.get("phase") == "choose" else "掷骰子"
+        roll = public.get("roll")
+        roll_fact = f"已掷出 {roll}，" if phase == "选择飞机" and roll is not None else ""
+        table = "、".join(
+            f"座位{index} {name}（{_label(labels, index)}）"
+            for index, name in enumerate(names) if index != seat
+        )
+        return (
+            f"[System: 对局通知 · 飞行棋：{roll_fact}{_turn_phrase('现在', suffix=phase)}。"
+            f"同桌：{table}。盘面与规则见本轮 gamehub_context 注入块；"
+            f"若缺失，先调用 {state_tool} 查看局面再行动。]"
+        )
+
     fallback_line = (
         "盘面与规则见本轮 gamehub_context 注入块；"
         f"若缺失，先调用 {state_tool} 查看局面再行动。"
@@ -497,11 +512,10 @@ def stage_event_text(match: Any, stage: str, *, plugin: Any = None) -> str:
     labels = _seat_labels(match)
     seats = list(getattr(match, "seats", ()) or ())
     names = [_seat_name(s, i, agent) for i, s in enumerate(seats)]
-    nori_seat = modes.nori_seat_index(match)
     parts: list[str] = []
     for index, name in enumerate(names):
         label = _label(labels, index)
-        if index == nori_seat:
+        if modes.seat_driver_of(match, index) == modes.DRIVER_TURN:
             parts.append(f"你（{agent}）执{label}")
         else:
             parts.append(f"{name} 执{label}")
@@ -1129,7 +1143,12 @@ class TurnDirector:
         options: dict[str, Any],
     ) -> None:
         """One tool-free notice per (match, start|over) for directed matches."""
-        if options.get("driver") != modes.DRIVER_TURN:
+        drivers = options.get("seat_drivers")
+        directed = (
+            modes.DRIVER_TURN in drivers if isinstance(drivers, list)
+            else options.get("driver") == modes.DRIVER_TURN
+        )
+        if not directed:
             return
         if event_type == "start":
             stage = "start"
@@ -1186,7 +1205,11 @@ class TurnDirector:
         if status.outcome is not None:
             return None, ""
         waiting = set(status.waiting_on or [])
-        if options.get("driver") == modes.DRIVER_TURN:
+        if isinstance(options.get("seat_drivers"), list):
+            for seat in status.waiting_on:
+                if modes.seat_driver_of(match, seat) == modes.DRIVER_TURN:
+                    return seat, NORI_TURN
+        elif options.get("driver") == modes.DRIVER_TURN:
             seat = modes.nori_seat_index(match)
             if seat is not None and seat in waiting:
                 return seat, NORI_TURN
@@ -1842,12 +1865,6 @@ class TurnDirector:
         if match is None:
             return False
         options = modes.options_of(match)
-        if options.get("driver") != modes.DRIVER_TURN and not (
-            options.get("mode") == modes.MODE_BOT
-            and options.get("role") == modes.ROLE_TEAMMATE
-            and options.get("delegation")
-        ):
-            return False
         seat, kind = self._pending_seat(match, options)
         if seat is None:
             return False

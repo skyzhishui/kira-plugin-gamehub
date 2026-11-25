@@ -223,8 +223,8 @@ export class ChessBoard {
       this.selected = null;
       this._setTyped("");
     }
-    if (this.opts.over || (this.view && this.view.over) || !this.opts.canPlay) {
-      this._closePromo({ restoreFocus: false });
+    if (this._promo && (this.opts.over || (this.view && this.view.over) || !this.opts.canPlay)) {
+      this._closePromo({ restoreFocus: this._promo.panel.contains(document.activeElement) });
     }
 
     this.canvas.dataset.animating = this._anim ? "1" : "0";
@@ -490,6 +490,12 @@ export class ChessBoard {
     panel.setAttribute("role", "dialog");
     panel.setAttribute("aria-label", "选择升变棋子");
     panel.setAttribute("aria-modal", "false");
+    panel.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      this._closePromo({ restoreFocus: true });
+    });
 
     const title = document.createElement("p");
     title.className = "ch-promo-title";
@@ -557,8 +563,8 @@ export class ChessBoard {
       const value = String(input.value || "").trim().toLowerCase();
       const typed = legalMoves(this.view).find((m) => m.uci === value);
       if (typed && typed.from === from && typed.to === to) {
-        this._submit(typed.uci, typed.to);
         this._closePromo({ restoreFocus: true });
+        this._submit(typed.uci, typed.to);
       } else {
         input.setAttribute("aria-invalid", "true");
         input.focus();
@@ -625,17 +631,13 @@ export class ChessBoard {
       }
       return;
     }
-    if (e.key === "Escape") {
-      e.preventDefault();
-      this._closePromo({ restoreFocus: true });
-    }
   }
 
   _choosePromo(suffix) {
     if (!this._promo) return;
     const { from, to } = this._promo;
     const uci = moveName(from, to, suffix);
-    this._closePromo({ restoreFocus: false });
+    this._closePromo({ restoreFocus: true });
     this._submit(uci, to);
   }
 
@@ -671,7 +673,10 @@ export class ChessBoard {
       return;
     }
     if (!this._interactive()) return;
-    if (key.length === 1 && /[a-h1-8]/i.test(key)) {
+    const slot = this.typed.length;
+    const coordinateKey = slot < 4 && (slot % 2 === 0 ? /^[a-h]$/i : /^[1-8]$/).test(key);
+    const promotionKey = /^[a-h][1-8][a-h][1-8]$/.test(this.typed) && /^[qrbn]$/i.test(key);
+    if (coordinateKey || promotionKey) {
       e.preventDefault();
       const next = `${this.typed}${key.toLowerCase()}`;
       this._setTyped(next);
@@ -789,9 +794,7 @@ export class ChessBoard {
 
     const light = cssVar(this.canvas, "--ch-light", "#f2f9ff");
     const dark = cssVar(this.canvas, "--ch-dark", "#a3cbe9");
-    const edge = cssVar(this.canvas, "--ch-edge", "rgba(60,120,170,.35)");
-    const coordOnLight = cssVar(this.canvas, "--ch-coord-on-light", "rgba(70,110,145,.55)");
-    const coordOnDark = cssVar(this.canvas, "--ch-coord-on-dark", "rgba(255,255,255,.8)");
+    const coord = cssVar(this.canvas, "--ch-coord", "rgb(46, 84, 120)");
     const lastCol = cssVar(this.canvas, "--ch-last", "rgba(226,168,246,.6)");
     const checkCol = cssVar(this.canvas, "--ch-check", "rgba(245,127,143,.7)");
     const selectCol = cssVar(this.canvas, "--ch-select", "rgba(93,185,245,.45)");
@@ -936,10 +939,9 @@ export class ChessBoard {
       ctx.font = `${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
+      ctx.fillStyle = coord;
       for (let i = 0; i < 8; i += 1) {
-        ctx.fillStyle = i % 2 === 0 ? coordOnLight : coordOnDark;
         ctx.fillText(String(8 - i), x0 / 2, y0 + (i + 0.5) * cell);
-        ctx.fillStyle = i % 2 === 0 ? coordOnLight : coordOnDark;
         ctx.fillText(String.fromCharCode(97 + i), x0 + (i + 0.5) * cell, y0 + 8 * cell + g.pad / 2);
       }
     }

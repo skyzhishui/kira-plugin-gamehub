@@ -28,6 +28,7 @@ from engine import (
     agent_view_text,
     create_match,
     games,
+    view_match,
 )
 from engine.match import Match
 from game_agent import (
@@ -468,6 +469,66 @@ def _assert_pairs_closed(messages: list[dict[str, Any]]) -> None:
 # ----------------------------------------------------------------------
 #  合法一步 / 非法纠正 / 自定义 prompt
 # ----------------------------------------------------------------------
+async def test_aeroplane_agent_duel_uses_current_view_colours(tmp_path) -> None:
+    # A synthetic historical utterance, not a palette entry or rule.
+    old_speech = "乳白飞机还在机库"
+    router = FakeRouter(
+        [
+            {"type": "tool", "move": "roll", "text": old_speech},
+            {"type": "tool", "move": "launch 1"},
+        ]
+    )
+    plugin = FakePlugin(router, _cfg(agent_name="Raiy", agent_persona="机敏猫娘。"), tmp_path)
+    match = create_match(
+        NewMatchOptions(
+            id="ap-agent-duel",
+            kind="aeroplane",
+            seats=[
+                NewSeat(kind="human", token="t0", name="Alice", joined=True, actor="alice"),
+                NewSeat(kind="ai", token="", name="Raiy"),
+            ],
+            seed=9,  # Alice rolls 2 (passes); Raiy rolls 6 (can choose a plane).
+            now=1000,
+            mode_options={"preset": "duel_agent", "players": 2},
+            autoplay_bots=False,
+        )
+    )
+    room = GameRoom(match, repository=FakeRepo(), now_fn=lambda: 1000)
+    await room.apply(0, {"type": "move", "move": "roll"}, client_version=match.version)
+    players = view_match(room.match, 0)["view"]["players"]
+    assert [(p["seat"], p["colour"], p["label"]) for p in players] == [
+        (0, 0, "粉"),
+        (1, 2, "金"),
+    ]
+
+    agent = GameAgent(plugin)
+    await agent.play(room, 1)
+    assert room.match.state["phase"] == "choose"
+    roll_log = room.match.log[-1].move
+    await agent.play(room, 1)
+    assert view_match(room.match, 1)["view"]["players"][1]["planes"][0]["progress"] == 0
+    assert len(router.calls) == 2
+
+    first, second = router.calls
+    assert "你是Raiy" in first["system_prompt"]
+    assert "机敏猫娘。" in first["system_prompt"]
+    assert _history_messages(first) == []
+    assert "乳" not in json.dumps(first, ensure_ascii=False)
+    assert "Milk (white)" not in json.dumps(first, ensure_ascii=False)
+    for call in (first, second):
+        position = _current_user(call)["content"].split("Recent messages:", 1)[0]
+        assert f"Seat 0 Alice · Rose (pink) {players[0]['label']}" in position
+        assert f"Seat 1 Raiy (you) · Gold {players[1]['label']}" in position
+        assert f"You are seat 1, Gold {players[1]['label']}:" in position
+        assert "乳" not in position and "Milk (white)" not in position
+    history = _history_messages(second)
+    assert [message["role"] for message in history] == ["assistant", "tool"]
+    assert history[0]["content"] == old_speech
+    assert history[1]["content"] == f"已执行动作 {roll_log}。"
+    assert "乳" not in history[1]["content"]
+    assert old_speech in _current_user(second)["content"].split("Recent messages:", 1)[1]
+
+
 async def test_legal_one_move_no_wasted_round(tmp_path) -> None:
     router = FakeRouter([{"type": "tool", "move": "J9", "text": "开局我先占中路"}])
     _, agent, _manager, room = await _setup(tmp_path, router, _cfg())

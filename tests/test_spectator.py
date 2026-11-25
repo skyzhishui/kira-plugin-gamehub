@@ -90,6 +90,33 @@ async def test_listener_shutdown_closes_websockets(spectator):
     assert frame.type.name in {"CLOSE", "CLOSED"}
 
 
+@pytest.mark.parametrize("spectator", ["aeroplane"], indirect=True)
+async def test_aeroplane_spectator_http_and_ws_never_project_rng(spectator):
+    plugin, _, client, match_id, invite, seat_token = spectator
+    room = await plugin.rooms.get_or_load(match_id)
+    identity = await enter(client, match_id, invite)
+    credential = identity["credential"]
+    path = f"/api/plugin/kira-plugin-gamehub/matches/{match_id}"
+    response = await client.get(path, headers={"Authorization": f"Bearer {credential}"})
+    assert response.status == 200
+    snapshot = (await response.json())["data"]["match"]
+
+    def check_public(match):
+        assert match["me"] is match["view"]["you"] is None
+        assert match["mode_options"]["preset"] == "four"
+        assert len(match["view"]["players"]) == 4
+        assert "state" not in match and '"rng"' not in json.dumps(match)
+        assert seat_token not in json.dumps(match)
+
+    check_public(snapshot)
+    async with client.ws_connect(f"/ws/plugin/kira-plugin-gamehub/matches/{match_id}/ws?access={credential}") as ws:
+        assert (await ws.receive_json(timeout=2)) == {"type": "match", "match": snapshot}
+        await room.apply(0, {"type": "move", "move": "roll"}, client_version=snapshot["version"])
+        updated = (await ws.receive_json(timeout=2))["match"]
+        assert updated["version"] == snapshot["version"] + 1
+        check_public(updated)
+
+
 @pytest.mark.parametrize("spectator", ["chess"], indirect=True)
 async def test_chess_spectator_opening_and_final_projection(spectator):
     plugin, _, client, match_id, invite, seat_token = spectator

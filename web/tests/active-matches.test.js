@@ -25,8 +25,20 @@ import {
   matchHref,
   enterControl,
 } from "../shared/matches.js";
-import { HOST_PLACEHOLDER } from "../shared/mode.js";
+import { HOST_PLACEHOLDER, stoneClass } from "../shared/mode.js?v=k7";
 import { fetchUiConfig, isChatReadOnly, noticeTargetFromConfig } from "../shared/chat.js";
+
+test("active-match labels map chess seats to white then black without changing legacy colors", () => {
+  const players = [{ seat: 0 }, { seat: 1 }];
+  const rows = parseActiveMatches([
+    { id: "chess", kind: "chess", players, labels: ["白方", "黑方"] },
+    { id: "gomoku", kind: "gomoku", players, labels: ["黑", "白"] },
+    { id: "cached", kind: "chess", players },
+  ]);
+  assert.deepEqual(rows.map((m) => m.labels), [["白方", "黑方"], ["黑", "白"], []]);
+  assert.deepEqual(rows.map((m) => m.players.map((p) => stoneClass(m.labels, p.seat))),
+    [["s2", "s1"], ["s1", "s2"], ["s1", "s2"]]);
+});
 
 /* ---------------- 1) 契约解析 ---------------- */
 

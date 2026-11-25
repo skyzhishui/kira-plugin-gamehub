@@ -38,6 +38,7 @@ try:  # production: plugin package (``plugins.<plugin>.host.web``)
     from .. import modes
     from ..engine import games
     from ..engine.match import SOURCE_CHAT, SOURCE_WEBUI, seat_by_token, status_of
+    from ..room import resolve_seat_preset
     from ..identity import MAX_NICKNAME_LEN
     from ..talk import _bot_nickname
     from ..targets import platform_of_session_id
@@ -45,6 +46,7 @@ except ImportError:  # standalone tests import plugin-root modules as top-level
     import modes
     from engine import games
     from engine.match import SOURCE_CHAT, SOURCE_WEBUI, seat_by_token, status_of
+    from room import resolve_seat_preset
     from identity import MAX_NICKNAME_LEN
     from talk import _bot_nickname
     from targets import platform_of_session_id
@@ -776,6 +778,25 @@ class GamehubApi:
             {**entry, "agent_name": agent_name, "practice_name": practice_name}
             for entry in games.catalog(host_name, agent_name)
         ]
+        for entry in catalog:
+            module = games.get(entry["kind"])
+            presets = modes.seat_presets_of(module)
+            if not presets:
+                continue
+            default = modes.default_seat_preset(presets, module.players.default)
+            entry["seat_presets"] = [
+                {
+                    **spec,
+                    "id": preset,
+                    "default": preset == default,
+                    "label": str(spec.get("label") or preset)
+                    .replace("诺里", "{host}")
+                    .replace("agent", agent_name)
+                    .replace("{host}", host_name or games.NEUTRAL_HOST_NAME),
+                }
+                for preset, spec in presets.items()
+            ]
+            entry["seat_join"] = {"supported": False}
         return envelope(
             {
                 "host_agent_name": host_name,
@@ -798,10 +819,13 @@ class GamehubApi:
 
     async def _match_summary(self, room: Any) -> dict[str, Any]:
         match = room.match
+        game_name = str(match.kind)
         try:
-            game_name = games.get(match.kind).name["zh"]
-        except Exception:  # noqa: BLE001 - retired kinds stay listable
-            game_name = str(match.kind)
+            module = games.get(match.kind)
+            game_name = module.name["zh"]
+            labels = module.seat_labels(match.state)
+        except Exception:  # noqa: BLE001 - retired kinds and corrupt snapshots stay listable
+            labels = []
         status = room.status_info()
         names = [s.name for s in match.seats]
         if status.outcome is not None:
@@ -821,6 +845,7 @@ class GamehubApi:
             "id": match.id,
             "kind": match.kind,
             "game_name": game_name,
+            "labels": labels,
             "players": [
                 {"seat": i, "kind": s.kind, "actor": s.actor, "name": s.name}
                 for i, s in enumerate(match.seats)
@@ -854,15 +879,45 @@ class GamehubApi:
             raise _fail(f"没有这个游戏：{kind}", 400, code="bad_kind")
 
         nested = body.get("mode_options")
-        mode_options, opponent = self._normalize_create_options(
-            body, nested, kind, supports_levels=bool(getattr(module, "supports_levels", False))
-        )
+        presets = modes.seat_presets_of(module)
+        seat_args: dict[str, Any] = {}
+        if presets:
+            if "mode_options" in body and not isinstance(nested, dict):
+                raise _fail("mode_options 必须是对象", 400, code="bad_request")
+            players = body.get("players")
+            if "players" in body and type(players) is not int:
+                raise _fail("players 必须是整数", 400, code="bad_request")
+            preset_input = dict(nested or {})
+            if not preset_input:
+                legacy_mode = str(body.get("mode") or "").strip().lower()
+                legacy_opponent = str(body.get("opponent") or "").strip().lower()
+                if not legacy_mode and legacy_opponent == "bot":
+                    legacy_mode = modes.MODE_BOT
+                preset_input["mode"] = legacy_mode
+                if "seat_drivers" in body:
+                    preset_input.update({
+                        key: body[key]
+                        for key in ("seat_drivers", "preset", "nori_seat", "nori_role")
+                        if key in body
+                    })
+            try:
+                players, mode_options = resolve_seat_preset(module, presets, players, preset_input)
+            except ValueError as exc:
+                raise _fail(str(exc), 400, code="bad_request") from exc
+            opponent = ""
+            seat_args["players"] = players
+        else:
+            mode_options, opponent = self._normalize_create_options(
+                body, nested, kind, supports_levels=bool(getattr(module, "supports_levels", False))
+            )
 
         raw_options = body.get("options", {})
         if raw_options is None:
             raw_options = {}
         if not isinstance(raw_options, dict):
             raise _fail("options 必须是对象", 400, code="bad_request")
+        if kind == "aeroplane" and raw_options.get("takeoff", "6") not in ("6", "56"):
+            raise _fail('takeoff 只能是 "6" 或 "56"', 400, code="bad_request")
 
         name = str(body.get("name") or "").strip() or self._display_name()
 
@@ -872,8 +927,15 @@ class GamehubApi:
             return self._existing_match_response(existing)
 
         opponent_display_name = ""
-        if mode_options.get("difficulty") == modes.DIFF_ADVANCED or kind == "doudizhu":
+        if (
+            mode_options.get("difficulty") == modes.DIFF_ADVANCED
+            or modes.DRIVER_AGENT in mode_options.get("seat_drivers", ())
+            or kind == "doudizhu"
+        ):
             opponent_display_name = self._agent_name()
+
+        if presets and modes.DRIVER_TURN in mode_options["seat_drivers"]:
+            await self._refresh_host_agent_name()
 
         try:
             room, seat, token = await rooms.create(
@@ -886,6 +948,7 @@ class GamehubApi:
                 mode_options=mode_options,
                 opponent_name=opponent_display_name or None,
                 options=raw_options,
+                **seat_args,
             )
         except Exception as exc:  # noqa: BLE001 - RoomError mapping
             if str(getattr(exc, "code", "") or "") == "actor_busy":

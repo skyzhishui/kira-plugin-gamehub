@@ -179,6 +179,28 @@ def _event(sid: str = "webchat:dm:u1") -> _Event:
     return _Event(sid)
 
 
+@pytest.mark.parametrize(("args", "wanted"), [
+    ({}, "four"),
+    ({"players": 3}, "trio"),
+    ({"preset": "duel_agent"}, "duel_agent"),
+    ({"preset": "duel_agent", "players": 4}, None),
+])
+async def test_chat_aeroplane_uses_the_same_preset_contract(args, wanted):
+    from test_room import make_manager
+
+    rooms = make_manager()
+    text = await game_new(_plugin(rooms), _event(), kind="aeroplane", **args)
+    if wanted is None:
+        assert "开局失败" in text and not rooms.active_rooms()
+        return
+    [room] = rooms.active_rooms()
+    try:
+        assert "已开局：飞行棋" in text
+        assert modes.options_of(room.match)["preset"] == wanted
+    finally:
+        await room.close_all()
+
+
 # ----------------------------------------------------------------------
 #  game_list
 # ----------------------------------------------------------------------

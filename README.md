@@ -1,9 +1,10 @@
 # kira-plugin-gamehub
 
-KiraAI game center plugin: gomoku (五子棋), reversi (黑白棋), chess (国际象棋), doudizhu (斗地主).
+KiraAI game center plugin: gomoku (五子棋), reversi (黑白棋), chess (国际象棋), doudizhu (斗地主), and aeroplane chess (飞行棋).
 
 - Chat-side: play against the host AI, ask for the board, resign.
-- WebUI: lobby + live match page (gomoku / reversi / chess / doudizhu).
+- WebUI: lobby and live match pages for all supported games.
+- Aeroplane chess: one human at a two-, three-, or four-seat table. The default table adds the host AI, `game_agent`, and the rule bot. In a duel against `game_agent`, the host AI can play on the human's behalf. Roll, then choose a plane to launch or move. Spectator invitations do not grant a player seat.
 - Chess: white moves first; play on the board or use UCI (`e2e4`, `e7e8n`) or SAN (`Nf3`, `O-O`) with the game tools. The host and sparring agent receive text board state and use the same three assistance levels.
 - Invite-only spectators can watch an active match and, if match chat is enabled,
   join its chat without a KiraAI account or player seat.
@@ -27,7 +28,7 @@ The plugin then appears in the WebUI sidebar as **游戏中心 / Game Hub**.
 | Path | Purpose |
 |---|---|
 | `main.py` | Plugin lifecycle, chat tools and hooks, page/API/WS registration, adapter provisioning |
-| `engine/` | Host-independent game logic (gomoku / reversi / chess / doudizhu) |
+| `engine/` | Host-independent rules and bots for the supported games |
 | `room.py` | Authoritative in-memory match state |
 | `modes.py` | Pure mode / role / driver helpers (`nori` vs `bot`, `turn`/`agent`/`bot` drivers) |
 | `director.py` | Notice-driven turn director, grants and watchdog |
@@ -41,7 +42,10 @@ The plugin then appears in the WebUI sidebar as **游戏中心 / Game Hub**.
 ## Driving the match
 
 - **Chat**: the host AI can use `game_list`, `game_new`, `game_state` and
-  `game_resign` to list games, start a match, inspect it or resign.
+  `game_resign` to list games, start a match, inspect it or resign. Aeroplane
+  chess uses `preset` to select the lineup (`four` when both preset and player
+  count are omitted). `duel_agent` explicitly selects a model opponent; there
+  is no rule-only lineup, so don't pass `bot`, `difficulty`, or `role=teammate`.
 - **Opponent seat**:
   - `driver=turn` — the host agent is driven by an action notice and answers with
     the request-scoped `play_<match>` tool (the notice arrives in the session the
@@ -51,6 +55,11 @@ The plugin then appears in the WebUI sidebar as **游戏中心 / Game Hub**.
   - `driver=bot` — the rule bot plays.
 - **Teammate mode**: the host agent can comment without moving, or play for the
   human seat when delegated.
+
+For aeroplane chess WebUI creation, `options.takeoff` defaults to `"6"` when
+omitted; any explicit value other than `"6"` or `"56"` returns 400. Without
+`preset`, a legacy `seat_drivers` list is accepted only if it uniquely identifies
+a built-in lineup with the requested player count (four by default).
 
 Two identities are kept apart: the **host agent** (the persona KiraAI runs,
 e.g. Seki) plays `driver=turn` seats and speaks the table talk; the plugin's

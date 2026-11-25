@@ -1,5 +1,12 @@
-# 国际象棋素材
+# Chess art
 
-棋子和封面由内部图像服务生成。棋子图按图集拆分、去除绿幕并统一基线；封面仅缩放，均在运行时静态加载。
+Piece sprites and the cover were generated with the internal `gpt-image-2.5` service.
+Piece sprites are atlas-split, green-screened and baseline-normalized; the cover is only
+scaled. Both load statically at runtime. Model and cover prompt are recorded in
+`chess-art-request.json` (no endpoint or credential); full-resolution originals are kept
+off-repo at `~/workspace/gamehub-image-output/aeroplane-20261124/`.
 
-文件名 `{w,b}{p,n,b,r,q,k}.png` 分别表示白/黑方的兵、马、象、车、后、王。`card-chess.png` 用于大厅封面。
+File names `{w,b}{p,n,b,r,q,k}.png` are the white/black pawn, knight, bishop, rook, queen
+and king. `card-chess.png` is the 864×486 lobby cover, redone on 2026-11-24: same fresh
+ice-blue / cream / soft-pink illustration style as the Nori-side art, but generalized with
+**no Nori character** — a pastel chessboard scene only.
