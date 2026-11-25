@@ -162,7 +162,8 @@ def validate_aeroplane_state(state: Any) -> str:
     total = len(colours)
     if not _seat_ok(state.get("toMove"), total):
         return "state.toMove 非法"
-    if state.get("phase") not in ("roll", "choose", "over"):
+    phase = state.get("phase")
+    if phase not in ("roll", "choose", "over"):
         return "state.phase 非法"
     planes = state.get("planes")
     if (
@@ -202,8 +203,10 @@ def validate_aeroplane_state(state: Any) -> str:
     ):
         return "state.last 非法"
     winner = state.get("winner")
-    if winner is not None and not _seat_ok(winner, total):
+    if "winner" not in state or (winner is not None and not _seat_ok(winner, total)):
         return "state.winner 非法"
+    if (phase == "over") != (winner is not None):
+        return "state.phase 与 state.winner 不一致"
     return ""
 
 
@@ -465,12 +468,13 @@ class Aeroplane(GameModule):
                 + " brought all 4 planes home."
             )
             return "\n".join(out)
-        t = threats(state, me, owner)
-        out.append(
-            f"Danger (opponents up to 12 squares behind): {'; '.join(t)}."
-            if t
-            else "Danger: no opponent is within 12 squares behind your planes."
-        )
+        if me is not None:
+            t = threats(state, me, owner)
+            out.append(
+                f"Danger (opponents up to 12 squares behind): {'; '.join(t)}."
+                if t
+                else "Danger: no opponent is within 12 squares behind your planes."
+            )
         if state["toMove"] != me:
             if state["phase"] == "roll":
                 detail = "to roll"

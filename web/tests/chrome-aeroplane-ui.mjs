@@ -288,9 +288,6 @@ try {
     }
   }, expression);
   const viewport = (width, height) => cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 560 });
-  const media = (motion = "reduce", theme = "light") => cdp("Emulation.setEmulatedMedia", { features: [
-    { name: "prefers-reduced-motion", value: motion }, { name: "prefers-color-scheme", value: theme },
-  ] });
   const goto = (path) => cdp("Page.navigate", { url: `${base}${PAGE}/${path}` });
   const shot = async (name) => {
     if (!process.env.AEROPLANE_SHOT_DIR) return;
@@ -360,7 +357,10 @@ try {
   await cdp("Runtime.enable");
   await cdp("Page.enable");
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
-  await media("reduce", "light");
+  await cdp("Emulation.setEmulatedMedia", { features: [
+    { name: "prefers-reduced-motion", value: "reduce" },
+    { name: "prefers-color-scheme", value: "light" },
+  ] });
 
   /* 1) 四席布局：320×568（竖屏短视口）、667×375 / 844×390（横屏）、
    *    896×414 / 932×430 / 1000×450（宽带短视口，≥881px）、1280×720（桌面）。 */
@@ -370,11 +370,13 @@ try {
   await openMatch(fourId, token);
   for (const [w, h, theme] of [[320, 568, "light"], [667, 375, "dark"], [844, 390, "light"], [896, 414, "light"], [932, 430, "dark"], [1000, 450, "light"], [1280, 720, "dark"]]) {
     await viewport(w, h);
-    await media("reduce", theme);
+    await evaluate(`localStorage.setItem('theme', '${theme}')`);
     await cdp("Page.reload");
     await until(`!!document.querySelector('[data-aero-die]') && document.querySelectorAll('#seats .seat').length === 4`);
     await settle();
-    const m = await assertLayout(`${w}×${h}`);
+    const label = `${w}×${h} ${theme}`;
+    assert.equal(await evaluate("document.documentElement.classList.contains('dark')"), theme === "dark", `${label}: 主题跟随 localStorage`);
+    const m = await assertLayout(label);
     assert.deepEqual(m.hangars, ["你", "阿岚", "nori", "陪练"], `${w}×${h}: 四席停机坪保留玩家名`);
     await shot(`four-${w}x${h}-${theme}`);
   }
@@ -382,7 +384,7 @@ try {
   /* 1b) 选飞机阶段：横屏与宽带短视口下编号按钮与棋盘同时可用。 */
   const chooseMatch = await createMatch();
   await viewport(844, 390);
-  await media("reduce", "light");
+  await evaluate("localStorage.setItem('theme', 'light')");
   await openMatch(chooseMatch.match.id, chooseMatch.token);
   await evaluate("document.querySelector('.aero-actions [data-move=roll]').click()");
   await until("document.querySelectorAll('.aero-actions button[data-move^=\"launch\"]').length === 4");
@@ -400,7 +402,6 @@ try {
 
   /* 2) 掷骰在途 / 回包：单一 live region、减少动效、焦点暂存与恢复。 */
   await viewport(320, 568);
-  await media("reduce", "light");
   await openMatch(fourId, token);
   await until(`document.querySelectorAll('.aero-actions button[data-move="roll"]').length === 1`);
   await cdp("Fetch.enable", { patterns: [{ urlPattern: "*/actions*", requestStage: "Request" }] });
@@ -461,7 +462,6 @@ try {
   /* 4) 同格叠机：320px 下两架可选，编号徽标/按钮/键盘三路一致。 */
   const stackA = await createMatch({ stack: true });
   await viewport(320, 568);
-  await media("reduce", "light");
   await openMatch(stackA.match.id, stackA.token);
   await until("document.querySelectorAll('.aero-actions button[data-stack=true]').length === 2");
   const overlap = await evaluate(`(() => {
@@ -505,7 +505,6 @@ try {
   for (const [w, h] of [[1280, 720], [1440, 900]]) {
     const plain = await createMatch();
     await viewport(w, h);
-    await media("reduce", "light");
     await openMatch(plain.match.id, plain.token);
     await settle();
     const rollH = await evaluate(boardSize);
@@ -524,7 +523,6 @@ try {
   for (const [w, h] of [[896, 414], [932, 430], [1000, 450]]) {
     const m0 = await createMatch();
     await viewport(w, h);
-    await media("reduce", "light");
     await openMatch(m0.match.id, m0.token);
     await settle();
     const g = await evaluate(`(() => {

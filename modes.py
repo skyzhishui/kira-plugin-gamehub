@@ -312,8 +312,8 @@ def _preset_options(
     显式 ``players`` 非法（bool/字符串/≤0）或与实际座位数冲突不悄悄回退。
     ``external_human``/``external_ai`` 明确报错（§6.4）。``strict=True``
     （新开局写入路径）对非法输入抛 ``ValueError``；``strict=False``（读取
-    路径）归一为与**实际 seats** 一致的可玩默认并告警一次，绝不让坏数据
-    炸掉读取，也不用与座位不符的预设误派驱动。
+    路径）按**实际 seats** 恢复同人数预设并告警；没有对应预设时仍可读取
+    对局，但不指派驱动或授权。
     """
     seat_list = _seats_of(seats)
     explicit_players = "players" in source
@@ -329,7 +329,7 @@ def _preset_options(
             raise ValueError("players 必须是正整数")
         _preset_warn_once("players 非法->按实际座位数读取")
     players = raw_players if players_valid else len(seat_list)
-    if players_valid and seat_list and len(seat_list) != players:
+    if players_valid and seats is not None and len(seat_list) != players:
         # 显式人数与实际座位数冲突：写入拒绝；读取以实际 seats 为准。
         if strict:
             raise ValueError(f"players={players} 与实际座位数 {len(seat_list)} 不符")
@@ -341,18 +341,25 @@ def _preset_options(
         if strict:
             raise ValueError(message)
         # 读路径兜底：实际座位数优先（persisted 数据必须按真实 seats 派生）。
-        count = len(seat_list) if seat_list else (players or 0)
-        preset_id = (
-            default_seat_preset(table, count, mode=mode_hint) or _smallest_preset(table)
+        count = len(seat_list) if seats is not None else players
+        preset_id = default_seat_preset(
+            {pid: spec for pid, spec in table.items() if len(spec["seat_drivers"]) == count},
+            count, mode=mode_hint,
         )
-        _preset_warn_once(f"{message}->{preset_id}")
-        return _preset_result(table[preset_id], preset_id, source)
+        if preset_id:
+            _preset_warn_once(f"{message}->{preset_id}")
+            return _preset_result(table[preset_id], preset_id, source)
+        _preset_warn_once(f"{message}->无 {count or '未知'} 人预设，仅读取对局")
+        return {"schema": 2, "preset": "", "driver": "", "nori_seat": None, "delegation": False}
 
     def check(spec: dict[str, Any], preset_id: str) -> str:
         problem = _preset_redundancy_conflict(preset_id, spec, source)
         if problem:
             return problem
-        if seat_list and len(seat_list) != len(spec["seat_drivers"]):
+        if seats is not None and (
+            len(seat_list) != len(spec["seat_drivers"])
+            or len(seat_list) != int(spec.get("players") or 0)
+        ):
             return f"预设 {preset_id} 与实际座位数不符"
         return ""
 
@@ -399,13 +406,6 @@ def _preset_options(
     return _preset_result(table[preset_id], preset_id, source)
 
 
-def _smallest_preset(table: dict[str, dict[str, Any]]) -> str:
-    """兜底预设：座位数最少者（并列取声明顺序第一个）。"""
-    return min(
-        table.items(), key=lambda item: int(item[1].get("players") or 0)
-    )[0]
-
-
 def seat_driver_of(match: Any, seat: int) -> str:
     options = options_of(match)
     drivers = options.get("seat_drivers")
@@ -416,6 +416,9 @@ def seat_driver_of(match: Any, seat: int) -> str:
         kind = getattr(seats[seat], "kind", "")
         if kind in ("human", "bot"):
             return kind
+    if options.get("preset") == "":
+        # The room drive task catches this before invoking an arbitrary agent.
+        raise ValueError("没有与实际座位数匹配的席位预设，无法指派驱动")
     return str(options["driver"])
 
 
@@ -496,11 +499,9 @@ def normalize_mode_options(
     顶层 ``mode``/``driver``/``difficulty`` 从 ``seat_drivers[1]``（或预设
     声明）派生；``external_human``/``external_ai`` 明确报错。
 
-    ``strict`` only affects the dou-dizhu lineup: ``True`` (the write entry
-    point for new matches) raises ``ValueError`` for an invalid lineup;
-    ``False`` (the read path ``options_of``) normalises an already-persisted
-    bad lineup to a playable default and logs a warning, so a bad row can
-    never break view/state derivation.
+    ``strict=True`` rejects invalid lineups and seat presets on writes.
+    ``False`` recovers a usable default where possible and otherwise leaves a
+    preset match unassigned so it remains readable without guessing drivers.
     """
     if kind == "doudizhu":
         return _table_options(raw, seats=seats, strict=strict)
@@ -611,7 +612,8 @@ def role_of(match: Any) -> str:
 
 
 def driver_of(match: Any) -> str:
-    return str(options_of(match).get("driver") or DRIVER_AGENT)
+    options = options_of(match)
+    return "" if options.get("preset") == "" else str(options.get("driver") or DRIVER_AGENT)
 
 
 def difficulty_of(match: Any) -> str:
@@ -781,6 +783,8 @@ def validate_mode_switch(
             return None, "斗地主阵容开局后不可切换，请重开一局"
         return current, ""
     if seat_presets_of(_game_module(getattr(match, "kind", None))):
+        if not current.get("preset"):
+            return None, "没有与本局座位数匹配的席位预设，请重开一局"
         # 席位预设游戏：阵容与 mode/difficulty 在开局时固定，中途只允许
         # 切委托。当前选项**原样返回**（含 seat_drivers/nori_seat/preset）：
         # 若按 mode/difficulty 重建 raw，``room.set_mode_options`` 会把全席

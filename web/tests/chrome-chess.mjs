@@ -8,8 +8,9 @@ import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { promisify } from "node:util";
 
-const chrome = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-assert.ok(existsSync(chrome), "Chrome not found; set CHROME to its executable path");
+const chrome = [process.env.CHROME, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/chromium", "/usr/bin/google-chrome"]
+  .find((path) => path && existsSync(path));
+assert.ok(chrome, "Set CHROME to the Chrome/Chromium executable");
 const api = "/api/plugin/kira-plugin-gamehub";
 const page = "/page/plugin/kira-plugin-gamehub/hub";
 const players = [{ seat: 0, name: "First" }, { seat: 1, name: "Second" }];
@@ -23,7 +24,7 @@ const activeMatches = [
 ];
 const server = createServer(async (req, res) => {
   try {
-    const { pathname } = new URL(req.url, "http://localhost");
+    const { pathname, searchParams } = new URL(req.url, "http://localhost");
     if (pathname.startsWith(`${api}/`)) {
       const endpoint = pathname.slice(api.length);
       const match = /^\/matches\/(chess|legacy)$/.exec(endpoint);
@@ -51,7 +52,14 @@ const server = createServer(async (req, res) => {
     const type = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" }[extname(file.pathname)];
     if (type) res.setHeader("content-type", type);
     const probe = probes[pathname.slice(page.length + 1)];
-    res.end(probe ? (await readFile(file, "utf8")).replace("</body>", `${probe}</body>`) : await readFile(file));
+    if (!probe) { res.end(await readFile(file)); return; }
+    let html = await readFile(file, "utf8");
+    const theme = searchParams.get("theme");
+    if (theme === "light" || theme === "dark") {
+      // Seed the host preference before the real app's theme script runs.
+      html = html.replace("<head>", `<head><script>localStorage.setItem('theme', '${theme}')</script>`);
+    }
+    res.end(html.replace("</body>", `${probe}</body>`));
   } catch {
     res.statusCode = 404;
     res.end();
@@ -82,13 +90,10 @@ const probes = {
     const state = document.querySelector('#status-line');
     if (!meta || !state) return null;
     const board = document.querySelector('canvas.ch-board, canvas.rv-board');
-    const color = () => getComputedStyle(board).getPropertyValue('--ch-coord').trim();
-    document.documentElement.classList.remove('dark');
-    const light = board ? color() : '';
-    document.documentElement.classList.add('dark');
-    const dark = board ? color() : '';
     return { status: state.textContent, width: meta.getBoundingClientRect().width,
-      cap: getComputedStyle(meta).maxWidth, height: meta.getBoundingClientRect().height, light, dark,
+      cap: getComputedStyle(meta).maxWidth, height: meta.getBoundingClientRect().height,
+      dark: document.documentElement.classList.contains('dark'),
+      coordColor: board ? getComputedStyle(board).getPropertyValue('--ch-coord').trim() : '',
       ghost: document.querySelector('.ghost-seat')?.textContent || '', name: document.querySelector('.seat-name')?.textContent || '' };
   }`),
 };
@@ -101,14 +106,16 @@ try {
     ["chess", ["s2", "s1"]], ["gomoku", ["s1", "s2"]], ["cached", ["s1", "s2"]], ["lineup", ["1", "2", "3"]],
   ]);
   for (const [width, cap] of [[1280, 760], [1920, 880]]) {
-    const row = await render(`${base}/match.html?id=chess&t=test`, join(dir, String(width)), width);
-    assert.match(row.status, /轮到你走棋/);
-    assert.match(row.cap, new RegExp(`${cap}px`));
-    assert.ok(row.width > 560 && row.width <= cap + 1, JSON.stringify(row));
-    assert.equal(row.height, 40);
-    assert.equal(row.light, "rgb(46, 84, 120)");
-    assert.equal(row.dark, "rgb(214, 230, 248)");
-    assert.equal(row.name, "白方");
+    for (const [theme, coordColor] of [["light", "rgb(46, 84, 120)"], ["dark", "rgb(214, 230, 248)"]]) {
+      const row = await render(`${base}/match.html?id=chess&t=test&theme=${theme}`, join(dir, `${width}-${theme}`), width);
+      assert.match(row.status, /轮到你走棋/);
+      assert.match(row.cap, new RegExp(`${cap}px`));
+      assert.ok(row.width > 560 && row.width <= cap + 1, JSON.stringify(row));
+      assert.equal(row.height, 40);
+      assert.equal(row.dark, theme === "dark", `${width} ${theme}: theme follows localStorage`);
+      assert.equal(row.coordColor, coordColor);
+      assert.equal(row.name, "白方");
+    }
   }
   const legacy = await render(`${base}/match.html?id=legacy&t=test`, join(dir, "legacy"), 1920);
   assert.equal(legacy.ghost, "黑方虚位以待");

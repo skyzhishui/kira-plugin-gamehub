@@ -711,7 +711,7 @@ def _append_log(match: Match, entry: LogEntry) -> list[LogEntry]:
     entries = [*match.log, entry]
     # These games can exceed MAX_LOG. The log length is also the action index
     # used for stale-turn checks, so it must keep increasing even in long games.
-    return entries if match.kind in ("doudizhu", "aeroplane") else entries[-MAX_LOG:]
+    return entries if match.kind in ("doudizhu", "aeroplane", "chess") else entries[-MAX_LOG:]
 
 
 def autoplay(match: Match, now: int) -> Match:

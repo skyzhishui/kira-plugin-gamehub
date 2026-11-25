@@ -157,6 +157,29 @@ NORI = {"mode": "nori", "driver": "turn"}
 DELEGATED = {"mode": "bot", "difficulty": "easy", "delegation": True}
 
 
+async def test_aeroplane_duel_turn_director_selects_only_waiting_host(monkeypatch):
+    monkeypatch.setattr("room.secrets.randbits", lambda _bits: 110)  # human rolls 1
+    rooms, _plugin, recorder, director = _harness_bound(turn_play_timeout_s=10)
+    room, _, _ = await rooms.create(
+        kind="aeroplane", actor="u1", session_id="private-u1", name="玩家",
+        mode_options={"preset": "duel_turn"},
+    )
+    try:
+        assert room.match.mode_options["seat_drivers"] == ["human", "turn"]
+        assert room.status_info().waiting_on == [0]
+        assert not await director.refresh_turn(room)
+        assert director.grant_of(room.match.id) is None
+
+        await room.apply(0, {"type": "move", "move": "roll"}, client_version=1)
+        assert room.status_info().waiting_on == [1]
+        await _wait(lambda: bool(recorder.sent))
+        grant = director.grant_of(room.match.id)
+        assert grant is not None and (grant.seat, grant.kind) == (1, "nori_turn")
+    finally:
+        await director.stop()
+        await room.close_all()
+
+
 async def test_aeroplane_roll_and_choose_are_driven_by_the_owning_seat(monkeypatch):
     # Seed 110 rolls 1, 5, 5, 5: human passes, all other seats get a choice.
     monkeypatch.setattr("room.secrets.randbits", lambda _bits: 110)
