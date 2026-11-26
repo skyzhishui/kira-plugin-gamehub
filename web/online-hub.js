@@ -1115,6 +1115,11 @@ function seatGrid(room, readiness) {
   return grid;
 }
 
+/** 宿主仅允许在活跃房间发言或回填聊天，终局只展示已有记录。 */
+function liveRoomChat(room) {
+  return ["waiting", "starting", "playing"].includes(room?.status);
+}
+
 function renderRoom(slot, room) {
   slot.textContent = "";
   // 换了房间就丢掉上一间的「已邀请/错误/回填」残留
@@ -1158,7 +1163,7 @@ function renderRoom(slot, room) {
   chat.appendChild(chatList(chatRows, "房间里还没人说话"));
   if (spectate) {
     chat.appendChild(el("p", "online-empty", "观战席只能看，不能发言。"));
-  } else {
+  } else if (liveRoomChat(room)) {
     // 服务端只为最近一小段聊天保鲜；需要时再按 since=0 回填完整记录。
     const loaded = ONLINE.historyRoom === room.id;
     const history = el(
@@ -1584,7 +1589,8 @@ async function takeOverAgentSeat(room) {
  * （事件按 seq 去重由服务端保证，前端只做展示）。
  */
 async function loadChatHistory(room) {
-  if (ONLINE.historyBusy || !room.id) return;
+  const current = ONLINE.data?.room;
+  if (ONLINE.historyBusy || !ONLINE.data?.writable || !room.id || current?.id !== room.id || !liveRoomChat(current)) return;
   ONLINE.historyBusy = true;
   ONLINE.roomError = "";
   renderOnline();

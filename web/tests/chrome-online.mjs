@@ -42,6 +42,7 @@ async function createMock() {
   let connected = false;
   let room = null;
   const moves = [];
+  const historyRequests = [];
   let origin;
   const state = () => ({
     configured: connected, connected, writable: true, base_url: connected ? origin : null,
@@ -85,6 +86,7 @@ async function createMock() {
           case "POST /online/command": {
             if (!connected) return json(401, null, "not enrolled");
             const { type, room: target, payload } = await readBody(req);
+            if (type === "room.chat.history") historyRequests.push(room?.status);
             if (type !== "room.create" && (!room || target !== room.room_id)) {
               return json(409, null, "missing room");
             }
@@ -130,8 +132,14 @@ async function createMock() {
                 Object.assign(room.view, {
                   last: CENTER, moves: 9, toPlay: 2, winLine: Array.from({ length: 5 }, (_, i) => CENTER - 4 + i),
                 });
-                Object.assign(room, { status: "settled", seq: 3, version: 2, turn: null, outcome: { winners: [0] } });
+                Object.assign(room, {
+                  status: "settled", seq: 3, version: 2, turn: null, outcome: { winners: [0] },
+                  chat: { seq: 2, truncated: true, events: [{ seq: 2, sender: HUMAN, text: "终局聊天记录" }] },
+                });
                 break;
+              case "room.chat.history":
+                if (room.status !== "playing") return json(409, null, "not in room");
+                return ok({ events: [{ seq: 1, sender: HUMAN, text: "较早的聊天记录" }] });
               case "room.leave":
                 room = null;
                 break;
@@ -158,7 +166,7 @@ async function createMock() {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   origin = `http://127.0.0.1:${server.address().port}`;
-  return { origin, moves, close: () => new Promise((resolve) => server.close(resolve)) };
+  return { origin, moves, historyRequests, close: () => new Promise((resolve) => server.close(resolve)) };
 }
 
 class Cdp {
@@ -278,6 +286,10 @@ async function smoke() {
       document.getElementById("online-start")?.disabled === false`);
     await click("online-start");
     await waitFor(cdp, "开局后棋盘可落子", `(document.querySelector("#online-room .online-board canvas")?.clientWidth || 0) > 0`);
+    assert.ok(await cdp.eval(`document.getElementById("online-chat-history")?.disabled === false &&
+      document.querySelector("#online-room .online-compose input")?.disabled === false`), "live room chat controls stay enabled");
+    await click("online-chat-history");
+    await waitFor(cdp, "进行中可手动载入聊天", `document.querySelector("#online-room .chat")?.textContent.includes("较早的聊天记录")`);
     await cdp.eval(`(() => {
       const canvas = document.querySelector("#online-room .online-board canvas");
       const rect = canvas.getBoundingClientRect();
@@ -290,8 +302,15 @@ async function smoke() {
     await waitFor(cdp, "一步落子后显示终局", `document.getElementById("online-turn")?.textContent.includes("本局结束") &&
       !!document.querySelector("#online-room .online-result img.result-sticker")`);
     assert.deepEqual(mock.moves, ["H8"]);
+    assert.ok(await cdp.eval(`(() => {
+      const transcript = document.querySelector("#online-room .chat")?.textContent || "";
+      return transcript.includes("终局聊天记录") && transcript.includes("较早的聊天记录");
+    })() &&
+      !document.querySelector("#online-room #online-chat-history, #online-room .online-compose")`),
+      "terminal room keeps the transcript but hides chat controls");
     await click("online-room-leave");
     await waitFor(cdp, "返回大厅", `${visible("online-hall")} && !(${visible("online-room")})`);
+    assert.deepEqual(mock.historyRequests, ["playing"], "truncated terminal transcript must not trigger history backfill");
 
     const { url, stores } = await cdp.eval(`({
       url: location.href, stores: [localStorage, sessionStorage].map((store) => JSON.stringify(store)),
