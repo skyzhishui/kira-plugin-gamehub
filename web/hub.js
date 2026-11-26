@@ -9,10 +9,11 @@
  * 人设名可配置：/games 的 agent_name 决定 game_agent 渲染成什么名字（默认配置标识 nori）。
  */
 
-import { api, readSessionToken, writeSessionToken, PLUGIN_ID } from "./shared/api.js?v=k12";
+import { api, readSessionToken, writeSessionToken, PLUGIN_ID } from "./shared/api.js?v=k15";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
-import { fetchIdentity, saveIdentity } from "./shared/chat.js?v=k12";
+import { fetchIdentity, saveIdentity } from "./shared/chat.js?v=k15";
+import { initOnlineHub } from "./online-hub.js?v=k20";
 import {
   parseActiveMatches,
   isControllable,
@@ -25,7 +26,7 @@ import {
   matchHref,
   enterControl,
   GAME_NAMES,
-} from "./shared/matches.js?v=k12";
+} from "./shared/matches.js?v=k15";
 import {
   supportsModes,
   createMatchPayload,
@@ -55,8 +56,8 @@ import {
   supportsLevels,
   modeHint,
   AGENT_AVATAR_URL,
-} from "./shared/mode.js?v=k12";
-import { cardCoverCandidates } from "./games/registry.js?v=k12";
+} from "./shared/mode.js?v=k15";
+import { cardCoverCandidates } from "./games/registry.js?v=k15";
 import { onRadioKey, applyRadioState } from "./shared/radiogroup.js";
 import "./shared/atmo.js";
 
@@ -1164,6 +1165,7 @@ renderSkeleton();
 init();
 bindIdentity();
 bindAvatar();
+initOnlineHub();
 loadIdentity();
 
 /* ---------------- 玩家身份（hero 右侧折叠卡 · 只有显示名） ----------------

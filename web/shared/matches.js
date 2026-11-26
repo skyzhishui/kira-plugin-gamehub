@@ -25,7 +25,7 @@
  * 本模块零浏览器全局依赖（Node --test 直测）；IO 一律由调用方注入。
  */
 
-import { normalizeMode, driverOf, getHostAgentName } from "./mode.js?v=k12";
+import { normalizeMode, driverOf, getHostAgentName } from "./mode.js?v=k15";
 
 /** Kind -> Chinese display name. The lobby (cards/title) and the match page share one
  * copy so the previously triplicated literals cannot drift; a server-provided

@@ -17,13 +17,20 @@ here because adapter registration resolves the calling plugin module.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
+
+from fastapi import Request
 
 from core.plugin import BasePlugin, PageMenu, PluginPage, Priority, on, register, logger
 
 from . import modes
 from . import tools as game_tools
 from .host.settings import Settings
+from .host.online_web import OnlineWeb
+from .host.remote_chat import OnlineChat, bypass_game_hooks
+from .online import OnlineError, OnlineLink
+from .remote_agent import RemoteAgent, RemoteDecision
 
 PLUGIN_ID = "kira-plugin-gamehub"
 
@@ -131,6 +138,10 @@ class GamehubPlugin(BasePlugin):
         self._adapter_ready = False
         self._ready = False
         self.spectator_server = None
+        self.online_link: OnlineLink | None = None
+        self._online_agent: RemoteAgent | None = None
+        self._online_web = OnlineWeb(self)
+        self._online_chat = OnlineChat(self)
 
     @property
     def rooms(self):
@@ -161,6 +172,7 @@ class GamehubPlugin(BasePlugin):
 
         await self._provision_adapter()
         await self._start_runtime()
+        await self._start_online()
         if self.settings.spectator_enabled and self.rooms is not None:
             from .host.spectator import SpectatorServer
 
@@ -231,9 +243,43 @@ class GamehubPlugin(BasePlugin):
                     pass
             logger.error(f"{PLUGIN_ID}: runtime start failed: {e}", exc_info=True)
 
+    async def _start_online(self) -> None:
+        if self.data_dir is None or self.online_link is not None:
+            return
+        try:
+            link = OnlineLink(Path(self.data_dir))
+        except OnlineError:
+            logger.warning("GameHub online host policy is invalid; online play disabled")
+            return
+        agent = RemoteAgent(link, RemoteDecision(self))
+        agent.start()
+        try:
+            await link.start()
+        except BaseException:
+            await agent.close()
+            await link.close()
+            raise
+        self.online_link, self._online_agent = link, agent
+
+    async def _stop_online(self) -> None:
+        link, self.online_link = self.online_link, None
+        agent, self._online_agent = self._online_agent, None
+        try:
+            if agent is not None:
+                await agent.close()
+        finally:
+            if link is not None:
+                await link.close()
+
+    async def join_online_agent(self) -> None:
+        if self._online_agent is None:
+            raise OnlineError("online_unavailable", 503)
+        await self._online_agent.join_current_room()
+
     async def terminate(self) -> None:
         """Stop accepting new work and release resources."""
         self._ready = False
+        await self._stop_online()
         if self.spectator_server is not None:
             await self.spectator_server.stop()
             self.spectator_server = None
@@ -292,6 +338,8 @@ class GamehubPlugin(BasePlugin):
         params=GAME_NEW_PARAMS,
     )
     async def tool_game_new(self, event, **kwargs):
+        if bypass_game_hooks(event):
+            return "请在游戏中心页面管理在线对局。"
         return await game_tools.game_new(self, event, **kwargs)
 
     @register.tool(
@@ -304,6 +352,8 @@ class GamehubPlugin(BasePlugin):
         params=GAME_STATE_PARAMS,
     )
     async def tool_game_state(self, event, **kwargs):
+        if bypass_game_hooks(event):
+            return "请在游戏中心页面查看在线对局。"
         return await game_tools.game_state(self, event, **kwargs)
 
     @register.tool(
@@ -315,6 +365,8 @@ class GamehubPlugin(BasePlugin):
         params=GAME_RESIGN_PARAMS,
     )
     async def tool_game_resign(self, event, **kwargs):
+        if bypass_game_hooks(event):
+            return "请在游戏中心页面管理在线对局。"
         return await game_tools.game_resign(self, event, **kwargs)
 
     # ------------------------------------------------------------------
@@ -333,6 +385,8 @@ class GamehubPlugin(BasePlugin):
 
         Thin wrapper: the gate and routing live in ``host/notice_model.py``.
         """
+        if bypass_game_hooks(event):
+            return
         from .host.notice_model import apply as apply_notice_model
 
         apply_notice_model(self, event)
@@ -340,6 +394,8 @@ class GamehubPlugin(BasePlugin):
     @on.llm_request(priority=Priority.MEDIUM)
     async def inject_game_context(self, event, request, tag_set=None):
         """Inject the board block and request-scoped turn tools."""
+        if bypass_game_hooks(event):
+            return
         from .host.prompt import hook_scope, inject_into_request
 
         inject_into_request(self, event, request, tag_set)
@@ -373,6 +429,8 @@ class GamehubPlugin(BasePlugin):
         submission resolves the grant. ``note_response`` also clears the
         previous step's misplaced-tag marker here.
         """
+        if bypass_game_hooks(event):
+            return
         from .host.prompt import hook_scope
 
         director = self._director
@@ -409,6 +467,8 @@ class GamehubPlugin(BasePlugin):
         ``tag_set``), and the grant binding makes a late or duplicate tag
         a safe no-op.
         """
+        if bypass_game_hooks(event):
+            return
         sid = str(getattr(event, "sid", "") or "")
         if not sid or not isinstance(actions, list):
             return
@@ -455,6 +515,11 @@ class GamehubPlugin(BasePlugin):
             return
         if result is not None and not bool(getattr(result, "ok", True)):
             return  # a failed delivery never reached the room, so no window line
+        if bypass_game_hooks(event):
+            chat = getattr(self, "_online_chat", None)
+            if chat is not None:
+                await chat.delivered(event, action)
+            return
         match_id = trigger_match_id(event)
         if not match_id:
             logger.debug("gamehub: reply has no origin match; not mirrored")
@@ -472,6 +537,8 @@ class GamehubPlugin(BasePlugin):
         turn watchdog, which then overwrites the host's move with a rule-bot
         move. The hook is a cheap no-op when no grant is live for the session.
         """
+        if bypass_game_hooks(event):
+            return
         from .host.prompt import hook_scope
 
         director = self._director
@@ -494,6 +561,8 @@ class GamehubPlugin(BasePlugin):
         and the tool-activity timestamp that stands a pending corrective
         nudge down (a mid multi-step turn is not "only talking").
         """
+        if bypass_game_hooks(event):
+            return
         from .host.prompt import hook_scope
 
         director = self._director
@@ -582,6 +651,34 @@ class GamehubPlugin(BasePlugin):
     @register.api(method="GET", path="/page-session")
     async def api_page_session(self):
         return await self._call(self.api.page_session())
+
+    @register.api(method="GET", path="/online", auth=True)
+    async def api_online_status(self, request: Request):
+        return self._online_web.status(request)
+
+    @register.api(method="POST", path="/online/login", auth=True)
+    async def api_online_login(self, request: Request):
+        return await self._online_web.write(request, "login")
+
+    @register.api(method="POST", path="/online/logout", auth=True)
+    async def api_online_logout(self, request: Request):
+        return await self._online_web.write(request, "logout")
+
+    @register.api(method="POST", path="/online/profile", auth=True)
+    async def api_online_profile(self, request: Request):
+        return await self._online_web.write(request, "profile")
+
+    @register.api(method="POST", path="/online/command", auth=True)
+    async def api_online_command(self, request: Request):
+        return await self._online_web.write(request, "command")
+
+    @register.api(method="POST", path="/online/agent/join", auth=True)
+    async def api_online_agent_join(self, request: Request):
+        return await self._online_web.write(request, "agent_join")
+
+    @register.api(method="POST", path="/online/agent/control", auth=True)
+    async def api_online_agent_control(self, request: Request):
+        return await self._online_web.write(request, "agent_control")
 
     @register.api(method="GET", path="/identity")
     async def api_get_identity(self):

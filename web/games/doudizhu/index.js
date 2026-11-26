@@ -8,7 +8,7 @@
  * 气泡由 match.js 统一按座位驱动渲染（seat_drivers / nori_seat）。
  */
 
-import { mountTable } from "./table.js?v=k12";
+import { mountTable } from "./table.js?v=k15";
 
 export * from "./logic.js";
 

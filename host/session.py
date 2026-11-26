@@ -10,6 +10,7 @@ from __future__ import annotations
 
 GAME_ADAPTER_NAME = "gamehub"
 GAME_SID = "gamehub:gm:room"
+LOBBY_SID = "gamehub:gm:lobby"
 PAGE_USER_ID = "admin"
 
 
@@ -30,11 +31,9 @@ async def ensure_game_session(ctx) -> None:
     """Create the dedicated session row if it does not exist yet."""
     from core.plugin import logger
 
-    await ctx.db.save_chat_session(
-        GAME_SID,
-        kind="im",
-        title="游戏中心",
-        description="Game Hub internal session for notice-driven matches",
-        data={"gamehub": True},
-    )
-    logger.info(f"Game Hub session ready: {GAME_SID}")
+    for sid, title, description in (
+        (GAME_SID, "游戏中心", "Game Hub internal session for notice-driven matches"),
+        (LOBBY_SID, "游戏中心大厅", "Game Hub lobby conversation"),
+    ):
+        await ctx.db.save_chat_session(sid, kind="im", title=title, description=description, data={"gamehub": True})
+        logger.info(f"Game Hub session ready: {sid}")

@@ -1,0 +1,121 @@
+"""Authenticated Kira WebUI facade; never exposes the agent's room projection."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from starlette.requests import ClientDisconnect
+
+from ..online import OnlineError, _decode
+
+_BODY_LIMIT = 20 * 1024
+_ERROR_TEXT = {
+    "invalid_origin": "请输入有效的在线服务地址。",
+    "origin_blocked": "宿主不允许连接此在线服务地址。",
+    "invalid_token": "准入口令格式不正确。",
+    "unauthorized": "在线服务拒绝了凭据。",
+    "remote_unavailable": "无法连接在线大厅，请稍后重试。",
+    "online_read_only": "当前 WebUI 不允许在线写入。",
+    "request_rate_limited": "操作太频繁，请稍后再试。",
+}
+
+
+def _response(data: Any = None, *, error: OnlineError | None = None) -> JSONResponse:
+    body = {"ok": error is None, "data": data, "error": ""}
+    if error is not None:
+        body.update(error=_ERROR_TEXT.get(error.code, "在线大厅操作失败"), code=error.code)
+        if error.room_id is not None:
+            body["data"] = {"room_id": error.room_id}
+    return JSONResponse(body, status_code=error.status if error else 200, headers={"Cache-Control": "no-store"})
+
+
+def _can_write(request: Request) -> bool:
+    # Kira's authenticated WebUI grants a single admin role. Its no-auth mode
+    # can issue a sentinel session, which must not authorize online mutations.
+    if getattr(request.app.state, "disable_auth", True) is not False:
+        return False
+    # Cookie-authenticated browser writes must not come from another origin,
+    # including a same-site sibling. JSON-only also blocks form submits.
+    if request.headers.get("sec-fetch-site") in {"cross-site", "same-site"}:
+        return False
+    origin = request.headers.get("origin")
+    url = request.url
+    return origin is None or origin == f"{url.scheme}://{url.netloc}"
+
+
+async def _body(request: Request) -> dict:
+    if (request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json"
+            or "content-encoding" in request.headers):
+        raise OnlineError("invalid_request")
+
+    async def read() -> bytearray:
+        value = bytearray()
+        async for chunk in request.stream():
+            if len(value) + len(chunk) > _BODY_LIMIT:
+                raise OnlineError("invalid_request", 413)
+            value.extend(chunk)
+        return value
+
+    try:
+        raw = await asyncio.wait_for(read(), 5)
+    except (asyncio.TimeoutError, ClientDisconnect, OSError):
+        raise OnlineError("invalid_request") from None
+    try:
+        return _decode(raw)
+    except OnlineError:
+        raise OnlineError("invalid_request") from None
+
+
+class OnlineWeb:
+    def __init__(self, plugin: Any) -> None:
+        self._plugin = plugin
+
+    def status(self, request: Request) -> JSONResponse:
+        # A no-auth sentinel must not see a previously configured account.
+        link = self._plugin.online_link if getattr(request.app.state, "disable_auth", True) is False else None
+        return _response(link.state(allow_write=_can_write(request)) if link is not None else {
+            "configured": False, "connected": False, "writable": False, "base_url": None,
+            "profiles": {"human": None, "agent": None}, "lobby": None, "room": None,
+        })
+
+    async def write(self, request: Request, operation: str) -> JSONResponse:
+        try:
+            if not _can_write(request):
+                raise OnlineError("online_read_only", 403)
+            link = self._plugin.online_link
+            if link is None:
+                raise OnlineError("online_unavailable", 503)
+            body = await _body(request)
+            if operation == "login" and body.keys() == {"url", "token"}:
+                await link.login(body["url"], body["token"])
+                await link.wait_connected()
+            elif operation == "logout" and not body:
+                await link.logout()
+            elif operation == "profile" and body.keys() == {"kind", "display"}:
+                return _response(await link.set_profile(body["kind"], body["display"]))
+            elif operation == "command" and "type" in body and body.keys() <= {"type", "room", "payload", "rid"}:
+                command, room, payload = body["type"], body.get("room"), body.get("payload")
+                if command in ("room.chat", "lobby.chat") and isinstance(payload, dict):
+                    text = payload.get("text")
+                    if isinstance(text, str) and len(text) <= _BODY_LIMIT and not link.safe_chat_text(text):
+                        raise OnlineError("invalid_request")
+                room_chat = command == "room.chat" and isinstance(room, str)
+                if room_chat and (terminal := link.terminal_chat_scope(room)) is not None:
+                    return _response(await self._plugin._online_chat.terminal(link, room, terminal, payload, body.get("rid")))
+                scope = link.room_chat_scope(room) if room_chat else None
+                result = await link.command(command, room=room, payload=payload, rid=body.get("rid"))
+                if command in ("room.chat", "lobby.chat"):
+                    await self._plugin._online_chat.accepted(link, command, room, payload, result, generation=scope)
+                return _response(result)
+            elif operation == "agent_join" and not body:
+                await self._plugin.join_online_agent()
+            elif operation == "agent_control":
+                return _response(await link.control_agent(body))
+            else:
+                raise OnlineError("invalid_request")
+            return _response(link.state())
+        except OnlineError as exc:
+            return _response(error=exc)

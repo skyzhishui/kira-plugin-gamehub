@@ -95,6 +95,16 @@ def _build_request(
     )
 
 
+async def online_tool_calls(
+    client: Any, *, system_prompt: str, user_prompt: str, view_message: str,
+    play_tool: dict, reasoning_effort: str,
+) -> list:
+    """Ask a configured provider for a move without running the host agent loop."""
+    request = _build_request(system_prompt, user_prompt, [{"role": "user", "content": view_message}], [play_tool])
+    response = await client.chat(request, reasoning_effort=reasoning_effort)
+    return getattr(response, "tool_calls", None) or []
+
+
 def _merge_tool_call_deltas(acc: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
     """Merge incremental tool-call fragments into OpenAI tool-call dicts."""
     merged: list[dict[str, Any]] = []

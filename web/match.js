@@ -11,13 +11,13 @@
  *   and collapsed via CSS :empty
  */
 
-import { api, ApiError, MatchConnection, readSessionToken, writeSessionToken } from "./shared/api.js?v=k12";
-import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k12";
+import { api, ApiError, MatchConnection, readSessionToken, writeSessionToken } from "./shared/api.js?v=k15";
+import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k15";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
 import { confettiBurst } from "./shared/confetti.js";
-import { loadGameModule } from "./games/registry.js?v=k12";
-import { createChatPanel } from "./chat-panel.js?v=k12";
+import { loadGameModule } from "./games/registry.js?v=k15";
+import { createChatPanel } from "./chat-panel.js?v=k15";
 import {
   fetchUiConfig,
   isChatReadOnly,
@@ -27,7 +27,7 @@ import {
   createSpeechBubbleFeed,
   COACH_SEAT,
   CHAT_READ_ONLY_HINT,
-} from "./shared/chat.js?v=k12";
+} from "./shared/chat.js?v=k15";
 import {
   createBubbleQueue,
   BUBBLE_MIN_SHOW_MS,
@@ -67,14 +67,14 @@ import {
   setHostAvatar,
   getAgentAvatar,
   getHostAvatar,
-} from "./shared/mode.js?v=k12";
+} from "./shared/mode.js?v=k15";
 import {
   moveText as doudizhuMoveText,
   parseCard as doudizhuParseCard,
   seatRoleLabel as doudizhuRoleLabel,
   seatRoleClass as doudizhuRoleClass,
 } from "./games/doudizhu/logic.js";
-import { cardChip as doudizhuCardChip } from "./games/doudizhu/table.js?v=k12";
+import { cardChip as doudizhuCardChip } from "./games/doudizhu/table.js?v=k15";
 // Aeroplane's colour vocabulary comes from the game module itself (pink/blue/gold/
 // purple). Keeping the same ?v=3 query as games/aeroplane/index.js reuses the one
 // module instance instead of pulling a second, potentially stale copy.
@@ -85,7 +85,7 @@ import {
 // UNO 的日志/牌面口径单独一套：不复用 doudizhuParseCard / doudizhuMoveText，
 // 否则 play/draw/end/challenge 会被翻成斗地主的「过」或原样英文。
 import { logTextOf as unoLogText } from "./games/uno/logic.js?v=2";
-import { GAME_NAMES } from "./shared/matches.js?v=k12";
+import { GAME_NAMES } from "./shared/matches.js?v=k15";
 import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
 import "./shared/atmo.js";
 

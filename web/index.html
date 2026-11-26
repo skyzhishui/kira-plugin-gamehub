@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>游戏中心</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20100%20100'%3E%3Ctext%20y='.9em'%20font-size='90'%3E%E2%99%9F%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="./app.css?v=k9">
+  <link rel="stylesheet" href="./app.css?v=k11">
   <script>
     /* 主题跟随 KiraAI WebUI（本页不提供独立切换），与宿主 stores/app.ts 同一口径：
        localStorage["theme"]（"light"|"dark"）→ documentElement 上的 dark 类；
@@ -82,8 +82,65 @@
               </div>
             </div>
           </details>
+          <!-- 在线大厅：Kira 宿主鉴权后的服务端登录入口。固定令牌只提交一次
+               （不落浏览器存储、不进链接），本机棋桌与对局完全不受影响；
+               读不到在线接口时整张卡隐藏。 -->
+          <details id="online" class="identity online" data-state="idle">
+            <summary>
+              <i class="id-dot" aria-hidden="true"></i>
+              <span>在线大厅<span id="online-state" class="online-state" aria-live="polite">· 未连接</span></span>
+            </summary>
+            <div class="identity-body">
+              <p id="online-meta" class="identity-meta">连上后可以和别的机器的人同坐一桌；本机棋桌不用登录。</p>
+
+              <form id="online-form" class="hidden" novalidate>
+                <p id="online-readonly-note" class="identity-note online-warn hidden">当前 WebUI 是只读部署，不能在这里登录。</p>
+                <p id="online-server-note" class="identity-note online-fixed hidden">服务器地址已由插件配置固定，只需填写令牌。</p>
+                <label class="id-field" for="online-url">服务器地址</label>
+                <input id="online-url" type="url" inputmode="url" autocomplete="off" spellcheck="false"
+                       placeholder="https://lobby.example.com 或 127.0.0.1:8081"
+                       aria-describedby="online-url-err">
+                <p id="online-url-err" class="id-err hidden" role="alert"></p>
+
+                <div class="id-field"><label for="online-token">登录令牌</label></div>
+                <div class="online-token-row">
+                  <input id="online-token" type="password" autocomplete="new-password" spellcheck="false"
+                         autocapitalize="off" autocorrect="off" placeholder="服务端配置的固定令牌"
+                         aria-describedby="online-token-note online-token-err">
+                  <button id="online-token-eye" class="online-eye" type="button"
+                          aria-pressed="false" aria-controls="online-token">显示</button>
+                </div>
+                <p id="online-token-err" class="id-err hidden" role="alert"></p>
+                <p id="online-login-err" class="id-err hidden" role="alert"></p>
+                <p id="online-token-note" class="identity-note">令牌只用于登录这一次，不会保存在浏览器或链接里。</p>
+                <button id="online-connect" class="btn primary sm" type="submit">登录大厅</button>
+              </form>
+
+              <div id="online-body" class="hidden">
+                <p id="online-offline-note" class="identity-note online-warn hidden">已经登记过这台服务器，但现在连不上。会自动重试；也可以手动刷新。</p>
+                <div id="online-profiles" class="online-profiles"></div>
+                <p id="online-summary" class="identity-meta"></p>
+                <div class="online-actions">
+                  <button id="online-refresh" class="btn ghost sm" type="button">刷新</button>
+                  <button id="online-forget" class="btn ghost sm" type="button">忘记</button>
+                </div>
+                <p class="identity-note">忘记只会清掉这台机器保存的登录，服务器上的登记还在。</p>
+              </div>
+            </div>
+          </details>
         </div>
       </header>
+
+      <!-- 在线大厅（连接后才出现）：在线名单 / 房间目录 / 大厅聊天；进了房间就换成房间视图。
+           放独立一整行而不是塞进 hero 折叠卡，避免展开后把棋桌列表挤到屏幕外。 -->
+      <section id="online-hall" class="online-hall hidden" aria-label="在线大厅">
+        <div class="hall-head">
+          <p class="hall-eyebrow"><i class="live-dot"></i><span id="hall-title">在线大厅</span></p>
+          <span id="hall-count" class="chip"></span>
+        </div>
+        <div id="online-lobby" class="hall-grid"></div>
+        <div id="online-room" class="online-room hidden"></div>
+      </section>
 
       <section id="continue-slot" class="hidden" aria-label="进行中的对局"></section>
 
@@ -105,6 +162,6 @@
       </footer>
     </div>
   </main>
-  <script type="module" src="./hub.js?v=k12"></script>
+  <script type="module" src="./hub.js?v=k20"></script>
 </body>
 </html>

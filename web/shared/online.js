@@ -1,0 +1,1258 @@
+/* shared/online.js — 在线大厅共享纯逻辑层（无 DOM、无 fetch、无宿主耦合）。
+ *
+ * ⚠️ 逐字节冻结点：本文件在 Nori 与 Kira 各有一份完全相同的拷贝
+ * （nori_plugin_gamehub/web/shared/online.js 与 kira-plugin-gamehub/web/shared/online.js），
+ * 由 gamehub-server 的 scripts/engine_sync_check.py --compare 连同 28 个引擎文件
+ * 一起守卫（共 29 项）。改动必须两边同时落同一字节，再各自 `--update` 清单。
+ *
+ * 宿主入口现在是薄 re-export（本文件落地前的历史路径都保留）：
+ * - Nori: web/online.js              → `export * from "./shared/online.js"`，再把 Nori 变体绑回原名；
+ * - Kira : web/shared/online-core.js → `export * from "./online.js"`，再把 Kira 变体绑回原名。
+ *
+ * 只做「看得见的决定」，全部可在 node:test 直接断言：
+ * - 服务器地址规范化与脱敏（口令/查询串绝不进 URL、日志或界面）；
+ * - 状态与错误文案（中文在页面；失败原因不回声令牌）；
+ * - 头像地址白名单（只认同源或同一 server 基址，其余一律走兜底）；
+ * - 头像兜底（按 identity_id 稳定配色，同一人每次登录颜色一致）；
+ * - 大厅花名册 / 房间卡片 / 聊天行 / 房间视图的防御性归一；
+ * - 命令帧 shape（type/room/payload/rid）。
+ *
+ * 不发请求、不读存储：真正调后端的是各宿主页面（Nori hub.js / Kira online-hub.js）
+ * 与各自的插件 REST。
+ *
+ * 同名不同实现：两个宿主历史行为确有差异的五个入口
+ * （errorCopy / canStart / waitingReadiness / noticeText / normalizeOnlineState）
+ * 在这里以 `*Nori` / `*Kira` 后缀各自导出，由宿主 shim 绑定回原名，保证任何一侧
+ * 页面行为都不变；其余函数只保留一份实现（取两边更防御或超集的那个）。
+ */
+
+/** 页面顶部状态片的六种状态（与 app.css 的 [data-state] 一一对应）。 */
+export const ONLINE_STATES = ["idle", "busy", "ok", "bad", "readonly", "unauth"];
+
+const STATE_LABEL = {
+  idle: "· 未连接",
+  busy: "· 连接中",
+  ok: "· 已连接",
+  bad: "· 连接失败",
+  readonly: "· 只读",
+  unauth: "· 不可用",
+};
+
+/** 角色标签：同一个人名在两侧出现时，靠它区分「你」和「AI」。 */
+const ROLE_LABEL = { human: "人类玩家", agent: "AI 队友" };
+
+/* 文案键与服务端错误码一一对应（Nori web_api.py `_ONLINE_ERROR_COPY` /
+ * Kira 插件 REST 的 online 错误码），客户端自检再补几个 online_* 前缀的本地码。
+ * 两个宿主的同一码历史文案有差别：都保留，分别由 errorCopyNori / errorCopyKira
+ * 使用，未知码仍回服务端文案并先过 scrubSecret。 */
+const ERROR_TEXT_NORI = {
+  // 本地自检（还没发请求）
+  online_bad_url: "地址要写成 http:// 或 https:// 开头，例如 https://lobby.example.com",
+  online_bad_scheme: "只支持 http:// 和 https:// 地址",
+  online_url_credentials: "地址里不要带用户名或密码；令牌只填在下面的输入框",
+  online_url_path: "只填站点地址（协议 + 主机 + 端口），不要带路径或参数",
+  online_insecure_url: "请用 https://；只有宿主插件显式开启本机调试时，才允许对 127.0.0.1 或 [::1] 使用 http://",
+  online_token_missing: "请填写登录令牌",
+  online_profile_bad: "昵称 1-128 个字，不能只有空格",
+  online_no_kind: "先选一个要玩的游戏",
+  online_already_in_room: "你已经在房间里了，先离开再开新房",
+  online_not_host: "只有房主能开始这一局",
+  online_board_unsupported: "这个棋种在网页上还没有棋盘，先在大厅里等人齐、由房主开局",
+  // 服务端错误码
+  invalid_origin: "只填站点地址（协议 + 主机 + 端口），不要带路径、参数或凭据",
+  origin_blocked: "宿主安全策略不允许连接这个地址",
+  unauthorized: "服务端不接受这个令牌，确认用的是服务端配置的固定令牌",
+  invalid_token: "令牌格式不对：请粘贴服务端生成的完整固定令牌",
+  already_configured: "这台机器已经登记过在线大厅；换服务器请先「忘记」",
+  not_configured: "这台机器还没登记在线大厅",
+  not_connected: "还没连上在线大厅，稍后再试",
+  remote_unavailable: "连不上这个地址，确认服务端已启动、地址和端口没写错",
+  remote_protocol: "这个地址不像在线服务端，或双方版本对不上",
+  online_unavailable: "在线大厅模块还没启用",
+  online_read_only: "当前 WebUI 是只读部署，不能在这里登录",
+  auth_rate_limited: "尝试太频繁了，过一分钟再试",
+  unsupported_command: "服务端不接受这个操作",
+  // 邀请主 AI 入席（服务端会校验：只在等待中的房间里可入席）
+  room_not_joinable: "房间现在不能入席：要在等待开局的状态下邀请，已经开打就不行了",
+  agent_unavailable: "主 AI 现在上不了桌（模型或对局服务不可用）",
+  already_in_room: "主 AI 已经在这个房间里了",
+  not_ready: "房间还没准备好：要人齐、而且每个座位都点了准备",
+  room_full: "房间已经满座",
+  not_host: "只有房主能开始这一局",
+  no_room: "你现在不在任何房间里",
+  room_not_found: "房间已经不在了",
+  invalid_kind: "服务端没有这个游戏",
+  invalid_request: "请求没被服务端接受，刷新后重试",
+  online_internal: "在线大厅出了点问题，稍后再试",
+  // 观战 / 接管 / 代打 / 聊天回补（服务端公开命令）
+  spectator_readonly: "观战席位只能看，不能落子或发言",
+  spectator_rate_limited: "观战请求太频繁，稍等一下再开",
+  not_in_room: "你不在这个房间里（可能已经离开或换了房间）",
+  stale_epoch: "座位已经变化，刷新后再试",
+  stale_version: "局面已经更新，稍等同步后再试",
+  stale_turn: "这一步已经过期，等新的回合",
+  turn_expired: "这一回合超时了",
+  forbidden: "服务端不允许这个操作",
+  rid_conflict: "同一次操作带了两份不同内容，刷新后重试",
+  session_conflict: "当前房间归属已经变化，刷新后重试",
+  rate_limited: "操作太频繁，过一会儿再试",
+  // 自己的 AI 队友（宿主 AI 控制端点）
+  online_agent_create: "先选一个棋种再让 AI 开桌",
+  online_agent_join: "房间号是 16 位小写字母数字（如 ab2c4d6e8f1g3h5i）",
+  online_agent_unsupported: "这台机器的服务端还没开放 AI 房间控制",
+  online_spectate_unsupported: "这个服务端还没开放网页观战",
+};
+
+const ERROR_TEXT_KIRA = {
+  // 本地自检（还没发请求）
+  online_bad_url: "地址要写成 http:// 或 https:// 开头，例如 https://lobby.example.com",
+  online_bad_scheme: "只支持 http:// 和 https:// 地址",
+  online_url_credentials: "地址里不要带用户名或密码；令牌只填在下面的输入框",
+  online_url_path: "只填站点地址（协议 + 主机 + 端口），不要带路径或参数",
+  online_insecure_url: "请用 https://；只有宿主插件显式开启本机调试时，才允许对 127.0.0.1 或 [::1] 使用 http://",
+  online_token_missing: "请填写登录令牌",
+  online_profile_bad: "昵称 1-128 个字，不能只有空格",
+  online_no_kind: "先选一个要玩的游戏",
+  online_room_id_bad: "房间号是 16 位小写字母/数字（服务端生成的那串），确认没粘错",
+  online_already_in_room: "你已经在房间里了，先离开再开新房",
+  online_not_host: "只有房主能开始这一局",
+  online_board_unsupported: "这个棋种在网页上还没有棋盘；可以先去大厅看看别的桌，或让本机 AI 上桌",
+  // 服务端错误码
+  invalid_origin: "只填站点地址（协议 + 主机 + 端口），不要带路径、参数或凭据",
+  origin_blocked: "宿主安全策略不允许连接这个地址",
+  unauthorized: "服务端不接受这个令牌，确认用的是服务端配置的固定令牌",
+  invalid_token: "令牌格式不对：请粘贴服务端生成的完整固定令牌",
+  already_configured: "这台机器已经登记过在线大厅；换服务器请先「忘记」",
+  not_configured: "这台机器还没登记在线大厅",
+  not_connected: "还没连上在线大厅，稍后再试",
+  remote_unavailable: "连不上这个地址，确认服务端已启动、地址和端口没写错",
+  remote_protocol: "这个地址不像在线服务端，或双方版本对不上",
+  remote_error: "在线服务端处理这个请求时出错了，稍后再试",
+  remote_redirect: "这个地址把请求转到了别处，请填最终站点地址",
+  online_unavailable: "在线大厅模块还没启用",
+  online_read_only: "当前 WebUI 是只读部署，不能在这里登录",
+  invalid_host_policy: "宿主没有配置可用的在线网络策略，在线大厅暂时不可用",
+  credential_storage: "本机无法安全保存在线大厅凭据（需要 0600 私有文件），请检查插件数据目录权限",
+  auth_rate_limited: "尝试太频繁了，过一分钟再试",
+  unsupported_command: "服务端不接受这个操作",
+  // 邀请 AI 入席（服务端会校验：只在等待中的房间里可入席）
+  room_not_joinable: "房间现在不能入席：要在等待开局的状态下邀请，已经开打就不行了",
+  agent_unavailable: "AI 队友现在上不了桌（模型或对局服务不可用）",
+  already_in_room: "AI 队友已经在这个房间里了",
+  not_ready: "房间还没准备好：要人齐、而且每个座位都点了准备",
+  room_full: "房间已经满座",
+  not_host: "只有房主能开始这一局",
+  not_in_room: "你现在不在这个房间里了",
+  forbidden: "服务端拒绝了这次操作（没有权限或房间状态不符）",
+  spectator_readonly: "观战席位只能看，不能落子或发言",
+  illegal_move: "这一步不符合规则，换一手试试",
+  stale_turn: "回合已经变了（可能对手先落子），棋局已刷新",
+  stale_version: "棋局版本已更新，棋盘已刷新",
+  stale_epoch: "座位状态已变化，看看座位再落子",
+  turn_expired: "这一手的时限到了，等服务器给下一手",
+  seat_taken: "这个座位已经被占了",
+  no_room: "你现在不在任何房间里",
+  room_not_found: "房间已经不在了",
+  rid_conflict: "这次操作重复了，刷新后重试",
+  session_conflict: "你的另一个身份已经在这间房里了",
+  rate_limited: "操作太频繁，稍后再试",
+  unavailable: "在线服务暂时不可用，稍后再试",
+  internal_error: "在线服务内部出错了，稍后再试",
+  invalid_kind: "服务端没有这个游戏",
+  invalid_request: "请求没被服务端接受，刷新后重试",
+  online_internal: "在线大厅出了点问题，稍后再试",
+};
+
+const DEV_HTTP_AUTHORITY = /^(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?$/;
+
+/** 稳定 32 位哈希（头像兜底配色用；同一 identity_id 每次结果相同）。 */
+function hash32(text) {
+  let h = 5381;
+  for (let i = 0; i < text.length; i += 1) h = ((h << 5) + h + text.charCodeAt(i)) >>> 0;
+  return h >>> 0;
+}
+
+/** 首个用户可见字符（按码点，避免把代理对切成乱码）。 */
+function firstCharacter(text) {
+  const chars = Array.from(String(text == null ? "" : text).trim());
+  const head = chars.find((ch) => !/\s/.test(ch)) || "";
+  return head ? head.toUpperCase() : "?";
+}
+
+/** 令牌等敏感串的兜底擦除：任何要显示出来的服务端文案都先过这里。 */
+export function scrubSecret(text, secret) {
+  const value = String(text == null ? "" : text);
+  const needle = String(secret == null ? "" : secret).trim();
+  if (!needle || needle.length < 8) return value;
+  return value.split(needle).join("…");
+}
+
+/**
+ * 规范化服务器地址。
+ *
+ * - 没写协议时，只有字面地址 127.0.0.1 和 [::1] 默认走 http（需宿主开启本机调试），其余默认 https；
+ * - 只接受 http/https；带用户名/密码的直接拒绝（令牌只能走输入框）；
+ * - 查询串与锚点静默丢弃（永不让 `?token=` 之类的东西进界面或存储）；
+ * - 路径不允许（服务端只认 origin），结尾斜杠去掉。
+ *
+ * @returns {{url: string, error: string}}
+ */
+export function normalizeServerUrl(raw) {
+  const text = String(raw == null ? "" : raw).trim();
+  if (!text) return { url: "", error: "online_bad_url" };
+  // 显式写出来的协议仍然要校验：`javascript:` / `data:` / `ftp://` 直接拒绝。
+  const explicitScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(text);
+  const schemeMatch = text.match(/^([a-z][a-z0-9+.-]*):/i);
+  const looksLikeHostPort = /^[a-z0-9.-]+:\d/i.test(text);
+  let candidate = text;
+  if (!explicitScheme) {
+    if (schemeMatch && !looksLikeHostPort) {
+      const scheme = schemeMatch[1].toLowerCase();
+      if (scheme !== "http" && scheme !== "https") {
+        return { url: "", error: "online_bad_scheme" };
+      }
+    } else {
+      const authority = text.split(/[/?#]/, 1)[0];
+      const scheme = DEV_HTTP_AUTHORITY.test(authority) ? "http" : "https";
+      candidate = `${scheme}://${text}`;
+    }
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return { url: "", error: "online_bad_url" };
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== "http:" && protocol !== "https:") {
+    return { url: "", error: "online_bad_scheme" };
+  }
+  if (parsed.username || parsed.password) {
+    return { url: "", error: "online_url_credentials" };
+  }
+  if (!parsed.hostname) return { url: "", error: "online_bad_url" };
+
+  // 服务端只接受 origin（scheme://host[:port]），路径/参数一律不带。
+  if (parsed.pathname && parsed.pathname !== "/") {
+    return { url: "", error: "online_url_path" };
+  }
+  const url = `${protocol}//${parsed.host}`;
+  if (protocol === "http:") {
+    // WHATWG URL 会把简写 IPv4、百分号编码等归一成回环地址；只接受输入中的字面地址。
+    const authority = /^http:\/\/([^/?#]*)/i.exec(candidate)?.[1];
+    if (!DEV_HTTP_AUTHORITY.test(authority || "")) {
+      return { url: "", error: "online_insecure_url" };
+    }
+    if (parsed.port === "0") return { url: "", error: "online_bad_url" };
+  }
+  return { url, error: "" };
+}
+
+/** 只保留 scheme + host + port + path：给界面和日志用，永不含口令/查询串。 */
+export function redactServerUrl(raw) {
+  if (!raw) return "";
+  try {
+    const parsed = new URL(String(raw));
+    const path = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.protocol}//${parsed.host}${path}`;
+  } catch {
+    return "";
+  }
+}
+
+/** 顶部状态片文案。 */
+export function stateLabel(state) {
+  return STATE_LABEL[state] || STATE_LABEL.idle;
+}
+
+/** 错误码 → 中文（Nori 文案表；未知码直接回服务端文案，仍先过 scrubSecret）。 */
+export function errorCopyNori(code, fallback = "", secret = "") {
+  const text = ERROR_TEXT_NORI[code];
+  if (text) return text;
+  return scrubSecret(fallback || ERROR_TEXT_NORI.online_internal, secret);
+}
+
+/** 错误码 → 中文（Kira 文案表；未知码直接回服务端文案，仍先过 scrubSecret）。 */
+export function errorCopyKira(code, fallback = "", secret = "") {
+  const text = ERROR_TEXT_KIRA[code];
+  if (text) return text;
+  return scrubSecret(fallback || ERROR_TEXT_KIRA.online_internal, secret);
+}
+
+/** 角色标签：人类/AI 必须一眼分开，哪怕昵称一模一样。 */
+export function profileLabel(kind) {
+  return ROLE_LABEL[kind] || ROLE_LABEL.human;
+}
+
+/**
+ * 归一一个公开身份（服务端 public shape：identity_id/display/kind/avatar_url/client_family）。
+ * 任何缺字段都不抛错，界面按「未登记」处理。
+ */
+export function normalizePerson(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const identityId = String(raw.identity_id || "").trim();
+  const display = String(raw.display || "").trim();
+  const kind = String(raw.kind || "").toLowerCase() === "agent" ? "agent" : "human";
+  if (!identityId && !display) return null;
+  return {
+    identity_id: identityId,
+    display: display || "未命名",
+    kind,
+    avatar_url: typeof raw.avatar_url === "string" ? raw.avatar_url : "",
+    client_family: String(raw.client_family || "").trim(),
+  };
+}
+
+/** `profiles` 固定两行：human / agent；缺席是 null（界面显示「未登记」）。
+ * 角色一律按 key 定（这一层就是「谁是这台机器的人、谁是 AI 队友」），
+ * 不依赖服务端在档案里重复的 kind 字段。 */
+export function normalizeProfiles(raw) {
+  const source = raw && typeof raw === "object" ? raw : {};
+  const of = (kind) => {
+    const person = normalizePerson(source[kind]);
+    return person ? { ...person, kind } : null;
+  };
+  return { human: of("human"), agent: of("agent") };
+}
+
+/** 两侧昵称撞名时，界面要额外说明「靠角色区分」。 */
+export function profilesShareName(profiles) {
+  const human = profiles && profiles.human;
+  const agent = profiles && profiles.agent;
+  if (!human || !agent) return false;
+  return human.display.trim().toLowerCase() === agent.display.trim().toLowerCase();
+}
+
+/** 花名册：去重、截断、跳过坏行；顺序保持服务端给的顺序。 */
+export function normalizeRoster(raw, limit = 50) {
+  if (!Array.isArray(raw)) return [];
+  const max = Number(limit) > 0 ? Math.floor(Number(limit)) : 0;
+  if (!max) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    const person = normalizePerson(item);
+    if (!person) continue;
+    const key = person.identity_id || person.display;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(person);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+/**
+ * 房间卡片。服务端 wire：`{room_id, kind, joinable, status, visibility,
+ * member_count, capacity, host_identity?}`——没有标题字段，标题由 kind 推。
+ */
+export function normalizeRooms(raw, limit = 30) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const id = String(item.room_id || item.id || "").trim();
+    const count = Number.isFinite(Number(item.member_count))
+      ? Number(item.member_count)
+      : Array.isArray(item.participants)
+        ? item.participants.length
+        : Number(item.count) || 0;
+    const capacity = Number.isFinite(Number(item.capacity)) ? Number(item.capacity) : 0;
+    out.push({
+      id,
+      title: String(item.title || item.name || "").trim(),
+      kind: String(item.kind || "").trim(),
+      status: String(item.status || "").trim(),
+      visibility: String(item.visibility || "").trim(),
+      count,
+      capacity,
+      host: String(item.host_identity || "").trim(),
+      joinable: item.joinable === true,
+    });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/**
+ * 聊天/事件行。服务端 wire 的 sender 是对象：
+ * `{identity_id, kind, display, avatar_url, client_family}`；
+ * 也兼容旧的纯字符串 sender / display。`uid` 按服务端身份归属，
+ * 头像/名字按 UID 归属：同一身份换昵称不会串行。
+ */
+export function normalizeEvents(raw, limit = 50) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const text = String(item.text || item.message || "").trim();
+    if (!text) continue;
+    const sender = item.sender && typeof item.sender === "object" ? item.sender : null;
+    const display = String(
+      (sender && sender.display) || item.display || (typeof item.sender === "string" ? item.sender : "") || "大厅"
+    ).trim() || "大厅";
+    const kind = String((sender && sender.kind) || item.kind || item.role || "").toLowerCase();
+    const seq = Number(item.seq);
+    out.push({
+      key: String(item.msg_id || item.id || item.seq || out.length),
+      seq: Number.isInteger(seq) ? seq : null,
+      // 头像/名字按 UID 归属：同一身份换昵称不会串行
+      uid: String((sender && sender.identity_id) || item.identity_id || "").trim(),
+      display,
+      kind: kind === "agent" ? "agent" : "",
+      text,
+    });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/**
+ * 网页端已有在线棋盘的棋种（= 本地对局页同一套 games/* 模块）。
+ *
+ * 六个棋种全部复用本机对局同一套 `games/<kind>/index.js` 模块契约
+ * （mount/update/destroy）：本机怎么下，在线就怎么下，页面里不复制规则。
+ * 登记即获得建房、加入、棋盘挂载与 CAS 落子；未登记的新棋种仍然诚实降级。
+ */
+export const BOARD_KINDS = Object.freeze(["gomoku", "reversi", "chess", "uno", "doudizhu", "aeroplane"]);
+
+/** 棋盘/牌桌布局：方块棋盘 vs 整宽牌桌（决定挂载容器样式，不参与规则）。 */
+export function boardLayout(kind) {
+  const k = String(kind || "").trim();
+  return k === "uno" || k === "doudizhu" ? "table" : "board";
+}
+
+/** 这个棋种在本页能不能真的下（不是「服务端支不支持」）。 */
+export function boardSupport(kind) {
+  return BOARD_KINDS.includes(String(kind || "").trim());
+}
+
+/**
+ * 各棋种的座位上下限（与服务端 engine/games 的 PlayerSpec 同口径）。
+ * 只用于「还没拿到 chairs 时该画几个座位」和「开局按钮何时可点」的提示，
+ * 真正的座次/人数仍由服务端决定。
+ */
+export const GAME_SEATS = Object.freeze({
+  gomoku: Object.freeze({ min: 2, max: 2 }),
+  reversi: Object.freeze({ min: 2, max: 2 }),
+  chess: Object.freeze({ min: 2, max: 2 }),
+  uno: Object.freeze({ min: 2, max: 4 }),
+  doudizhu: Object.freeze({ min: 3, max: 3 }),
+  aeroplane: Object.freeze({ min: 2, max: 4 }),
+});
+
+/** 座位上下限；未知棋种按 2-4 人处理（只影响占位，不影响任何提交）。 */
+export function seatBounds(kind) {
+  return GAME_SEATS[String(kind || "").trim()] || { min: 2, max: 4 };
+}
+
+/**
+ * 座位行：按 seat 索引补齐到「至少 min 个、最多 max 个」。
+ * 服务端 chairs 可能为空（等待房准备前）或只给已占座位，界面不能因此少画座位。
+ */
+export function seatLayout(room) {
+  const rows = room && Array.isArray(room.seats) ? room.seats : [];
+  const bounds = seatBounds(room && room.kind);
+  const highest = rows.reduce((max, row) => (Number.isInteger(row.seat) ? Math.max(max, row.seat) : max), -1);
+  const target = Math.max(bounds.min, Math.min(bounds.max, Math.max(rows.length, highest + 1)));
+  const bySeat = new Map(rows.filter((row) => Number.isInteger(row.seat)).map((row) => [row.seat, row]));
+  const out = [];
+  for (let seat = 0; seat < target; seat += 1) {
+    out.push(bySeat.get(seat) || { seat, occupied: false, ready: false, person: null });
+  }
+  return out;
+}
+
+/** 座位在各自棋种里的叫法：棋类按棋色，牌桌按第几席。 */
+const SEAT_LABEL = {
+  gomoku: ["黑方", "白方"],
+  reversi: ["黑方", "白方"],
+  chess: ["白方", "黑方"],
+};
+
+export function seatLabel(kind, seat) {
+  if (!Number.isInteger(seat) || seat < 0) return "座位";
+  const named = SEAT_LABEL[String(kind || "").trim()];
+  if (named && named[seat]) return named[seat];
+  return `第 ${seat + 1} 席`;
+}
+
+/** 座位→人：只认 profile 里的结构化身份，绝不从昵称猜角色。 */
+function roomSeats(raw) {
+  if (!Array.isArray(raw.chairs)) return null;
+  return raw.chairs
+    .filter((chair) => chair && typeof chair === "object")
+    .map((chair) => ({
+      seat: Number.isInteger(chair.seat) ? chair.seat : null,
+      occupied: chair.occupied === true,
+      ready: chair.ready === true,
+      person: chair.profile ? normalizePerson(chair.profile) : null,
+    }))
+    .filter((row) => row.seat !== null);
+}
+
+/** 服务端 `chat` 帧 → `{events, seq, truncated}`（兼容裸数组与旧 messages 字段）。 */
+function normalizeChat(raw) {
+  const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const events = normalizeEvents(Array.isArray(raw) ? raw : source.events);
+  const seq = Number(source.seq);
+  return { events, seq: Number.isInteger(seq) && seq >= 0 ? seq : 0, truncated: source.truncated === true };
+}
+
+/**
+ * `room.notice`：`{code:"turn_reminder"|"turn_final", deadline:<epoch 秒>}`。
+ * 只保留认识的码和有限数值；其余一律当没有提醒（不编造倒计时）。
+ * 玩家视角专属（服务端只挂给该出手的人）；观战/代下时一律没有。
+ */
+export function normalizeNotice(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const code = String(raw.code || "").trim();
+  if (code !== "turn_reminder" && code !== "turn_final") return null;
+  const deadline = Number(raw.deadline);
+  if (!Number.isFinite(deadline) || deadline <= 0) return null;
+  return { code, deadline };
+}
+
+/**
+ * 回合提醒的人话（Nori 版）：deadline 是服务端秒级时间戳，
+ * `nowMs` 用本地毫秒时钟折算剩余秒数。
+ */
+export function noticeTextNori(notice, nowMs = Date.now()) {
+  if (!notice) return "";
+  const left = Math.max(0, Math.round(notice.deadline - nowMs / 1000));
+  const label = notice.code === "turn_final" ? "最后一次提醒" : "回合提醒";
+  return left > 0 ? `${label} · 还剩 ${left} 秒` : `${label} · 时间到了`;
+}
+
+/**
+ * 回合提醒文案（Kira 版）：`turn_reminder` 先提醒，`turn_final` 说最后几秒。
+ * `remaining` 由页面按本地时钟算（服务端 deadline 是权威的秒级时间戳）。
+ */
+export function noticeTextKira(notice, { remaining = null, mine = false } = {}) {
+  if (!notice || !notice.code) return "";
+  const secs = Number.isFinite(remaining) ? Math.max(0, Math.round(remaining)) : null;
+  if (!mine) return "";
+  if (notice.code === "turn_final") {
+    return secs === null ? "这一手快到时限了，尽快落子" : `这一手只剩 ${secs} 秒`;
+  }
+  return secs === null ? "轮到你行动，请注意时限" : `轮到你行动 · 还有 ${secs} 秒`;
+}
+
+/** 观战席的说明：只读、不能落子/发言，以及怎么退出。 */
+export const SPECTATE_NOTE = "正在观战：只能看，不能落子或发言。";
+
+/** 观战/公开视图绝不能出现的字段（服务端投影已剥离，这里再兜一层）。 */
+const PRIVATE_VIEW_KEYS = Object.freeze([
+  "hand", "hands", "drawn", "legal", "legalBids", "hints", "canPass", "myTurn", "choices", "you",
+]);
+
+/** 公开视图消毒：只删私有字段，其余原样保留（不解释牌面）。 */
+export function publicGameView(view) {
+  if (!view || typeof view !== "object" || Array.isArray(view)) return view;
+  const out = { ...view };
+  for (const key of PRIVATE_VIEW_KEYS) delete out[key];
+  return out;
+}
+
+/**
+ * 房间视图。服务端 `room.state` 投影：
+ * `{room_id, kind?, status, seq, version, viewer_role, host_identity, seat,
+ *   chair_epoch, chairs[{seat,occupied,ready,profile}], turn{seat,turn_id,deadline,phase?},
+ *   outcome{winners,reason?}, view, notice?, delegate?, chat{seq,events,truncated}}`。
+ * - `chairs` 里的空位不编造名字；
+ * - `view` 原样带下去给棋盘渲染，不做二次解释；
+ * - 只保留「落子需要的 CAS 三件套」：version / chair_epoch / turn.turn_id；
+ * - `host` 来自服务端权威的 host_identity（等待房还没椅子时，这是「我在房里」的唯一证据）；
+ * - 代打标记同时落 `delegated` 与 `delegate`（两宿主页面的历史字段名）；
+ * - 聊天带 `chat` / `chatSeq` / `chatTruncated`（seq 是房间总序号，events 是保留窗口）。
+ */
+export function normalizeRoom(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.room_id || raw.id || "").trim();
+  const seats = roomSeats(raw);
+  const participants = normalizeRoster(seats ? seats.map((row) => row.person) : raw.participants || raw.players);
+  const chat = normalizeChat(raw.chat || raw.messages);
+  const view = raw.view && typeof raw.view === "object" ? raw.view : null;
+  if (!id && !participants.length && !chat.events.length && !raw.title && !raw.kind) return null;
+
+  const turn = raw.turn && typeof raw.turn === "object" ? raw.turn : null;
+  const outcome = raw.outcome && typeof raw.outcome === "object" ? raw.outcome : null;
+  // 代打：AI 正在替这个座位行棋（玩家视角）。两个宿主的历史字段名都保留。
+  const delegated = raw.delegate === true;
+  return {
+    id,
+    title: String(raw.title || raw.name || "").trim(),
+    // 等待房的服务端投影没有 kind：能从大厅卡片/view 补最好，补不到时保持空。
+    kind: String(raw.kind || (view && view.kind) || "").trim(),
+    status: String(raw.status || "").trim(),
+    seat: Number.isInteger(raw.seat) ? raw.seat : null,
+    viewerRole: raw.viewer_role === "player" ? "player" : "spectator",
+    // 成员资格：服务端明确给了才采信；没给时由等待房判定自己推。
+    member: raw.member === true,
+    // 房主：room.state 里的 host_identity 是权威值（大厅卡片可能已经消失）。
+    host: String(raw.host_identity || "").trim(),
+    delegated,
+    delegate: delegated,
+    version: Number.isInteger(raw.version) ? raw.version : 0,
+    chairEpoch: Number.isInteger(raw.chair_epoch) ? raw.chair_epoch : null,
+    turn: turn && Number.isInteger(turn.seat) && Number.isInteger(turn.turn_id)
+      ? {
+          seat: turn.seat,
+          turnId: turn.turn_id,
+          deadline: typeof turn.deadline === "number" ? turn.deadline : null,
+          phase: typeof turn.phase === "string" ? turn.phase : "",
+        }
+      : null,
+    outcome: outcome && Array.isArray(outcome.winners)
+      ? { winners: outcome.winners.filter((s) => Number.isInteger(s)), reason: String(outcome.reason || "") }
+      : null,
+    notice: normalizeNotice(raw.notice),
+    view,
+    seats: seats || [],
+    participants,
+    chat: chat.events,
+    chatSeq: chat.seq,
+    chatTruncated: chat.truncated,
+  };
+}
+
+/** 我这把椅子（没坐下就 null）：只按 seat 索引找，不按名字。 */
+export function mySeat(room) {
+  if (!room || room.seat === null || room.seat === undefined) return null;
+  return room.seats.find((row) => row.seat === room.seat) || null;
+}
+
+/** 当前是否轮到我落子（座位、回合同口径，不掺昵称）。 */
+export function myTurn(room) {
+  return !!(room && room.status === "playing" && room.viewerRole === "player"
+    && room.seat !== null && room.turn && room.turn.seat === room.seat);
+}
+
+/**
+ * 现在能不能由「人」操作：轮到我、而且没有把这一席交给 AI 代下。
+ * 代下中棋盘只读，状态行会说明由 AI 接手（服务端仍是唯一裁判）。
+ */
+export function humanTurn(room) {
+  return myTurn(room) && !(room && room.delegate === true);
+}
+
+/** 会话是否已结束（终局/离场都算；用于关掉棋盘交互）。 */
+export function roomOver(room) {
+  return !!(room && (room.status === "settled" || room.status === "archived"
+    || room.status === "abandoned" || room.outcome));
+}
+
+/** 可以让 AI 代打：对局中、我是玩家、座位/epoch 都齐（服务端仍复核）。 */
+export function canDelegate(room) {
+  return !!(room && room.status === "playing" && room.viewerRole === "player"
+    && room.seat !== null && room.chairEpoch !== null);
+}
+
+/** 可以替 AI 接管：这间房是我的 AI 的、它坐着、我只是观战（服务端仍复核 allow_takeover）。 */
+export function canTakeover(room, agentRoom) {
+  return !!(room && agentRoom && room.status === "playing" && room.viewerRole === "spectator"
+    && room.id === agentRoom.id && agentRoom.owned === true);
+}
+
+/** 人齐且都准备了，房主才能开局（Nori 判据；服务端仍会再校验一次）。 */
+export function canStartNori(room) {
+  if (!room || room.status !== "waiting") return false;
+  const seated = room.seats.filter((row) => row.occupied && row.person);
+  return seated.length >= 2 && seated.length === room.seats.filter((row) => row.occupied).length
+    && seated.every((row) => row.ready);
+}
+
+/**
+ * 人齐且都准备了，房主才能开局（Kira 判据；服务端仍会再校验一次）。
+ * 座位数不够（如斗地主 3 人只坐了 2 人）时不给开局入口；
+ * 上限/人数仍由服务端复核，这里只决定按钮是否可点。
+ */
+export function canStartKira(room) {
+  if (!room || room.status !== "waiting") return false;
+  const rows = room.seats.filter((row) => row.seat !== null);
+  const need = Math.max(2, seatBounds(room.kind).min);
+  if (rows.length < need) return false;
+  const seated = rows.filter((row) => row.occupied);
+  return seated.length === rows.length && seated.every((row) => row.person && row.ready);
+}
+
+/**
+ * 观战/成员判定（Nori 版）。服务端 `room.state` 在「已加入但还没准备」时
+ * **没有椅子**，投影出来与纯观战同形（seat=null、viewer_role=spectator）；
+ * 因此 `member` 必须由调用方给出（本会话受理记录 / room.host_identity），
+ * 这里只负责把它和投影合成一个统一形态，绝不靠昵称或角色猜。
+ */
+export function seatState(room, { member = false } = {}) {
+  const seat = mySeat(room);
+  if (!room) return { seated: false, member: false, canReady: false, seat: null, row: null };
+  return {
+    seated: !!seat,
+    member: !!seat || !!member,
+    // 准备只对「在房里的人」开放：已坐下，或确认加入过（含房主）
+    canReady: room.status === "waiting" && (!!seat || !!member),
+    seat: room.seat,
+    row: seat,
+  };
+}
+
+/**
+ * 等待房里的入席状态（Nori 版；权威顺序：create/join 先写成员资格，
+ * 第一次 ready 才绑椅子）。`row` 是我的椅子行（未坐下为 null）。
+ *
+ * 四条成员依据，缺一不可为观战者开口：
+ * 1. 投影里有我的椅子（最权威）；
+ * 2. `room.host === myId`：房主必然是成员（服务端 host_identity 是权威值）；
+ * 3. 服务端明确给了 `member: true`；
+ * 4. 本会话 create/join 已被受理（`admitted`，刷新页面后失效）。
+ */
+export function waitingReadinessNori(room, { myId = "", admitted = false } = {}) {
+  if (!room || room.status !== "waiting") return null;
+  const seat = mySeat(room);
+  if (seat) return { seated: true, ready: seat.ready === true, member: true, row: seat };
+  const host = !!(myId && room.host && room.host === myId);
+  return {
+    seated: false,
+    ready: false,
+    member: host || room.member === true || admitted === true,
+    row: null,
+  };
+}
+
+/**
+ * 等待房里「我」的入席状态（Kira 版；不带 row 字段）。
+ *
+ * 权威服务端的顺序是：`room.create` / `room.join` 只写 occupancy（成员资格），
+ * 第一次 `room.ready` 才 `_bind` 一把椅子。所以等待房在准备之前会这样投影：
+ * `viewer_role: "spectator"`、`seat: null`、`chairs: []` —— 成员和旁观者长得一样。
+ *
+ * 因此「能否点准备」不能只看 mySeat，必须区分「已受理的成员」和「旁观者」：
+ * 1. 有椅子 → 成员（最权威）；
+ * 2. `host_identity` 是我 → 房主必然是成员；
+ * 3. 服务端明确给了 `member: true` → 成员（后端补字段时直接采信）；
+ * 4. 本会话亲手 create/join 且已受理（`admitted`）→ 成员。
+ * 旁观者这四条都不成立，所以永远拿不到准备入口。
+ * 正在观战（`spectating`）时就算服务端投影里带了 member 也不能准备：
+ * 观战是只读席位，准备按钮会变成一句诚实说明。
+ *
+ * @param {object|null} room 归一后的房间
+ * @param {{myId?: string, admitted?: boolean, spectating?: boolean}} opts
+ * @returns {{seated: boolean, ready: boolean, member: boolean}|null} 非等待房返回 null
+ */
+export function waitingReadinessKira(room, { myId = "", admitted = false, spectating = false } = {}) {
+  if (!room || room.status !== "waiting") return null;
+  if (spectating) return { seated: false, ready: false, member: false };
+  const seat = mySeat(room);
+  if (seat) return { seated: true, ready: seat.ready === true, member: true };
+  const host = !!(myId && room.host && room.host === myId);
+  return {
+    seated: false,
+    ready: false,
+    member: host || room.member === true || admitted === true,
+  };
+}
+
+/**
+ * room.state 投影 → 现有游戏渲染器消费的 MatchView 形状（Nori 版）。
+ *
+ * 只做**结构搬运**，不推导规则、不补私有字段：
+ * - `view` 原样透传（服务端已按座位投影，含本人合法手/手牌，不含对手私有信息）；
+ * - `me` 用座位号；`seats` 由 chairs 的公开 profile 拼，座位名不猜；
+ * - `status.waitingOn` 取服务端 turn.seat，不按昵称/角色推断；
+ * - 观战（seat=null）不伪造 `you`。
+ *
+ * 这样单机 `match.js` 与在线房间共用同一批 games/* 模块，Kira 也能直接复用。
+ */
+export function roomToMatchView(room) {
+  if (!room) return null;
+  const seats = room.seats.map((row) => ({
+    kind: row.person && row.person.kind === "agent" ? "ai" : "human",
+    name: row.person ? row.person.display : `座位 ${row.seat + 1}`,
+    joined: !!row.person,
+    ready: row.ready,
+  }));
+  return {
+    id: room.id,
+    kind: room.kind,
+    version: room.version,
+    me: room.seat === null ? null : room.seat,
+    seats,
+    labels: [],
+    mode_options: {},
+    supports_levels: false,
+    status: {
+      waitingOn: room.turn ? [room.turn.seat] : [],
+      outcome: room.outcome ? { winners: [...room.outcome.winners], text: "" } : null,
+      resultText: "",
+    },
+    view: room.view,
+    // 代打中：棋盘不接人类点击（AI 正在替这个座位行棋）。
+    delegated: room.delegated === true,
+    spectator: room.viewerRole !== "player",
+    chat: [],
+    log: [],
+  };
+}
+
+/**
+ * 交给本机渲染器（games/<kind>/）的 match 形状（Kira 版）。
+ *
+ * 渲染器只读这几样：`view`（服务端局面）、`me`（座位号，观战为 -1）、
+ * `seats`（按座位索引的名字/角色，牌桌用来称呼对手）、`labels`（飞行棋兜底名）。
+ * 这里是「服务端投影 → 渲染器」唯一的转换点，不在页面里按棋种分叉。
+ */
+export function rendererMatch(room) {
+  const seats = seatLayout(room);
+  return {
+    id: room.id,
+    kind: room.kind,
+    version: room.version,
+    status: room.status,
+    me: room.seat === null ? -1 : room.seat,
+    view: room.view,
+    seats: seats.map((row) => ({
+      seat: row.seat,
+      kind: row.person ? row.person.kind : "",
+      name: row.person ? row.person.display : "",
+    })),
+    labels: seats.map((row) => (row.person ? row.person.display : "")),
+    turn: room.turn,
+  };
+}
+
+/**
+ * 落子/出牌请求体（Nori 版，fail-closed CAS）：一个字段不全就不发。
+ * 服务端仍是唯一裁判（座位归属、回合、版本、epoch 都在服务端复核）。
+ *
+ * @returns {{payload?: object, error?: string}}
+ */
+export function actionPayload(room, move) {
+  const text = String(move == null ? "" : move).trim();
+  if (!text) return { error: "empty_move" };
+  if (!room || room.status !== "playing") return { error: "not_playing" };
+  if (room.viewerRole !== "player" || room.seat === null) return { error: "not_seated" };
+  if (!room.turn || room.turn.seat !== room.seat) return { error: "not_your_turn" };
+  if (room.chairEpoch === null) return { error: "no_epoch" };
+  return {
+    payload: {
+      seat: room.seat,
+      action: { type: "move", move: text },
+      turn_id: room.turn.turnId,
+      expected_version: room.version,
+      expected_chair_epoch: room.chairEpoch,
+    },
+  };
+}
+
+/**
+ * `room.action` 的请求体（Kira 版）：只从服务端快照读 CAS，绝不自算。
+ *
+ * 服务端 `command(..., own_agent_move=True)` 会逐项核对 `seat` /
+ * `turn_id` / `expected_version` / `expected_chair_epoch`，任何一项对不上
+ * 就回 `stale_turn`。因此这里不做「尽力而为」：快照缺哪一项就返回 null，
+ * 调用方必须诚实地不提交（而不是发一个必定被拒的请求）。
+ *
+ * @param {object|null} room 归一后的房间
+ * @param {{type?: string, move?: string}} action 渲染器给出的动作
+ * @returns {object|null} 可直接作为 payload 的对象
+ */
+export function roomActionPayload(room, action) {
+  if (!room || room.seat === null || room.chairEpoch === null) return null;
+  if (!room.turn || !Number.isInteger(room.turn.turnId)) return null;
+  const type = String((action && action.type) || "move").trim();
+  if (!type) return null;
+  const move = action && action.move;
+  const text = typeof move === "string" ? move.trim() : "";
+  // 渲染器给的是「一步棋/一张牌/一次掷骰」：move 为空的 move 动作没有意义
+  if (type === "move" && !text) return null;
+  const body = { seat: room.seat, action: { type } };
+  if (text) body.action.move = text;
+  body.turn_id = room.turn.turnId;
+  body.expected_version = room.version;
+  body.expected_chair_epoch = room.chairEpoch;
+  return body;
+}
+
+/**
+ * 头像地址白名单。
+ *
+ * 服务端下发的 avatar_url 是**大厅/在线服务器**上的根路径
+ * （`/v1/avatars/{uid}/{sha256}`），不是插件站点的资源；所以根路径按
+ * `baseUrl` 解析，只有解析出来的 origin 属于「本插件站点」或「当前大厅
+ * 服务器」时才允许加载，其余（外部域名、data:、协议相对、带凭据）一律
+ * 返回空串让调用方走兜底 —— 不给外部主机留下请求痕迹。
+ *
+ * @param {string} raw 服务端给的 avatar_url
+ * @param {{origin?: string, baseUrl?: string}} opts origin=本页 origin
+ */
+export function safeAvatarUrl(raw, opts = {}) {
+  const text = String(raw == null ? "" : raw).trim();
+  if (!text) return "";
+  if (text.startsWith("//")) return "";
+  if (/^(data|javascript|vbscript|blob|file):/i.test(text)) return "";
+
+  const parse = (value) => {
+    if (!value) return null;
+    try {
+      const url = new URL(value);
+      return url.protocol === "http:" || url.protocol === "https:" ? url : null;
+    } catch {
+      return null;
+    }
+  };
+  const page = parse(opts.origin);
+  const server = parse(opts.baseUrl);
+
+  let resolved;
+  if (text.startsWith("/")) {
+    const anchor = server || page;
+    if (!anchor) return "";
+    try {
+      resolved = new URL(text, anchor);
+    } catch {
+      return "";
+    }
+  } else {
+    const anchor = page || server;
+    if (!anchor) return "";
+    try {
+      resolved = new URL(text, anchor);
+    } catch {
+      return "";
+    }
+  }
+  if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return "";
+  if (resolved.username || resolved.password) return "";
+  if (!resolved.pathname || resolved.pathname === "/") return "";
+  const trusted = [page, server].some((anchor) => anchor && resolved.origin === anchor.origin);
+  if (!trusted) return "";
+  // 查询串里可能有令牌：头像只用 origin + path。
+  return `${resolved.origin}${resolved.pathname}`;
+}
+
+/**
+ * 兜底头像：颜色按 UID（identity_id）定，字取昵称首字，同一人每次登录长得一样。
+ * 没有 UID 时退回昵称当种子，保证永远有东西可画。
+ */
+export function avatarFallback(uid, display = "") {
+  const seed = String(uid == null ? "" : uid).trim() || String(display || "").trim() || "?";
+  const hash = hash32(seed);
+  return {
+    initial: firstCharacter(display || seed),
+    hue: hash % 360,
+    lightness: 44 + ((hash >>> 9) % 3) * 5,
+  };
+}
+
+/** 命令帧：只带服务端认识的四个键，rid 由调用方给（幂等键）。 */
+export function commandFrame({ type, room, payload, rid } = {}) {
+  const frame = { type: String(type || "").trim() };
+  if (room) frame.room = String(room).trim();
+  if (payload && typeof payload === "object") frame.payload = payload;
+  if (rid) frame.rid = String(rid);
+  return frame;
+}
+
+/** 客户端幂等键：短、够随机、不含任何凭据。 */
+export function newRid(now = Date.now(), random = Math.random) {
+  const tail = Math.floor(random() * 0xffffff).toString(36).padStart(4, "0").slice(-4);
+  return `c-${Number(now).toString(36)}-${tail}`;
+}
+
+/** 服务端房间号：16 位小写 base32（`[a-z2-7]`，与 online.py 的 `_ROOM` 同口径）。 */
+export function validRoomId(value) {
+  return /^[a-z2-7]{16}$/.test(String(value == null ? "" : value).trim());
+}
+
+/** 房间号看起来是否像服务端会接受的形状（不是授权，只防手滑/粘贴错）。 */
+export function looksLikeRoomId(value) {
+  return typeof value === "string" && /^[a-z2-7]{16}$/.test(value.trim());
+}
+
+/** AI 控制帧（Nori 版）：create 不带 room；其余必须 16 位房间号；rid 可选。 */
+export function agentControlFrame({ op, room = "", payload = {}, rid } = {}) {
+  const action = String(op || "").trim();
+  if (!["create", "join", "ready", "start", "leave"].includes(action)) {
+    return { error: "online_agent_create" };
+  }
+  const body = { op: action };
+  if (action !== "create") {
+    if (!validRoomId(room)) return { error: "online_agent_join" };
+    body.room = String(room).trim();
+  }
+  // 浏览器只说「做什么」：座位号、chair_epoch、身份由宿主持有，绝不从这里发。
+  body.payload = agentControlPayload(action, payload);
+  if (rid) body.rid = String(rid);
+  return { body };
+}
+
+/**
+ * 每个 op 允许的 payload 键（与后端 `_agent_control_request` 同一张表）。
+ * 其余键一律丢掉：seat/chair_epoch/uid/kind 之类不从这里上行。
+ */
+export function agentControlPayload(op, payload = {}) {
+  const source = payload && typeof payload === "object" ? payload : {};
+  if (op === "create") {
+    const out = { kind: String(source.kind || "").trim() };
+    if (source.visibility === "unlisted") out.visibility = "unlisted";
+    return out;
+  }
+  if (op === "ready") return { ready: source.ready === true };
+  if (op === "start") {
+    const out = { mode: "casual" };
+    if (source.mode === "ranked") out.mode = "ranked";
+    return out;
+  }
+  return {};
+}
+
+/**
+ * 本机 AI 控制端点的请求体（Kira 版）：`{op, room?, payload, rid?}`。
+ *
+ * 与浏览器无关的部分（房间号、座位、凭据）一律不拼：`create` 只带 kind、
+ * 其余只带服务端会校验的开关。非法组合在本地就拒绝，不发注定失败的请求。
+ */
+export const AGENT_CONTROL_OPS = Object.freeze(["create", "join", "ready", "start", "leave"]);
+
+export function agentControlBody(op, { room = "", kind = "", visibility = "", payload } = {}) {
+  const verb = String(op || "").trim();
+  if (!AGENT_CONTROL_OPS.includes(verb)) return null;
+  if (verb === "create") {
+    const game = String(kind || "").trim();
+    if (!game) return null;
+    // create 只带 kind，可见性按服务端默认（public）；unlisted 是可选项
+    const body = { op: verb, payload: { kind: game } };
+    if (visibility === "unlisted") body.payload.visibility = "unlisted";
+    return body;
+  }
+  const id = String(room || "").trim();
+  // join/leave/ready/start 都要一个服务端认得的房间号（create 反而不能带 room）
+  if (!looksLikeRoomId(id)) return null;
+  const body = { op: verb, room: id, payload: {} };
+  if (verb === "ready") {
+    // 服务端要求 payload.keys() == {"ready"} 且必须是布尔
+    if (!payload || typeof payload.ready !== "boolean") return null;
+    body.payload = { ready: payload.ready };
+  } else if (verb === "start") {
+    // 只允许这几个键；其余由服务端取默认值
+    const src = payload && typeof payload === "object" ? payload : {};
+    const picked = {};
+    if (src.mode === "casual" || src.mode === "ranked") picked.mode = src.mode;
+    if (["bot", "forfeit", "pause"].includes(src.timeout_policy)) picked.timeout_policy = src.timeout_policy;
+    if (Number.isInteger(src.turn_seconds) && src.turn_seconds > 0) picked.turn_seconds = src.turn_seconds;
+    if (typeof src.allow_takeover === "boolean") picked.allow_takeover = src.allow_takeover;
+    body.payload = picked;
+  }
+  // join / leave 服务端要求空 payload
+  return body;
+}
+
+/** 每个公开命令允许的 payload 键（浏览器不送身份/座位/头像等字段）。 */
+export function publicCommandPayload(type, payload = {}) {
+  const source = payload && typeof payload === "object" ? payload : {};
+  if (type === "room.delegate") return { delegate: source.delegate === true };
+  if (type === "room.chat.history") {
+    // 只接受真正的整数（后端 type(since) is int）：字符串/小数一律回 0
+    const since = source.since;
+    return { since: Number.isInteger(since) && since >= 0 ? since : 0 };
+  }
+  return {};
+}
+
+/** 两页聊天按 seq 合并（Nori 版；同一 seq 以后到的为准，保持时间顺序）。 */
+export function mergeChatPages(current, incoming) {
+  const bySeq = new Map();
+  const order = [];
+  const add = (line) => {
+    const key = line && Number.isInteger(line.seq) ? `s:${line.seq}` : `k:${line && line.key}`;
+    if (!bySeq.has(key)) order.push(key);
+    bySeq.set(key, line);
+  };
+  for (const line of Array.isArray(current) ? current : []) add(line);
+  for (const line of Array.isArray(incoming) ? incoming : []) add(line);
+  return order.map((key) => bySeq.get(key)).filter(Boolean).sort((a, b) => {
+    const sa = Number.isInteger(a.seq) ? a.seq : Infinity;
+    const sb = Number.isInteger(b.seq) ? b.seq : Infinity;
+    return sa - sb;
+  });
+}
+
+/** 更早的聊天是否可能被服务端截断（seq 是房间总序号，events 是保留窗口）。 */
+export function chatHasEarlier(room) {
+  if (!room || !room.chat || !room.chat.length) return false;
+  return room.chatTruncated || (room.chatSeq > 0 && room.chatSeq > room.chat.length);
+}
+
+/**
+ * 合并聊天页（Kira 版）：服务端实时投影只带最近一段，回填页带完整历史。
+ * 按 key 去重、有 seq 的按 seq 排序（同 seq 再按 key，保证稳定），
+ * 没有 seq 的旧行保持原有相对顺序排在后面。
+ */
+export function mergeChatEvents(...lists) {
+  const rows = [];
+  const seen = new Set();
+  for (const list of lists) {
+    for (const row of Array.isArray(list) ? list : []) {
+      if (!row || typeof row !== "object") continue;
+      const key = String(row.key == null ? "" : row.key);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      rows.push(row);
+    }
+  }
+  const numbered = rows.filter((row) => Number.isInteger(row.seq));
+  const rest = rows.filter((row) => !Number.isInteger(row.seq));
+  numbered.sort((a, b) => (a.seq === b.seq ? String(a.key).localeCompare(String(b.key)) : a.seq - b.seq));
+  return [...numbered, ...rest];
+}
+
+/**
+ * `GET /online` 的能力提示（Nori 版）：后端没说时返回 null（未知，界面按「先试一次」处理）。
+ */
+export function normalizeCapabilities(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const flag = (key) => (src[key] === true ? true : src[key] === false ? false : null);
+  return {
+    agentControl: flag("agent_control"),
+    spectate: flag("spectate"),
+    delegate: flag("delegate"),
+    takeover: flag("takeover"),
+    chatHistory: flag("chat_history"),
+    notice: flag("notice"),
+  };
+}
+
+/** 服务端 `agent_room`：只有六个安全标量，多余字段一律不下传。
+ * 它是「提示」，不是授权：开局/入席仍由服务端复核。 */
+export function normalizeAgentRoom(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.id || "").trim();
+  if (!id) return null;
+  return {
+    id,
+    kind: String(raw.kind || "").trim(),
+    status: String(raw.status || "").trim(),
+    owned: raw.owned === true,
+    ready: raw.ready === true,
+    canStart: raw.can_start === true,
+  };
+}
+
+/**
+ * 观战视图（Nori 版）：服务端 `spectator_room` 已是公开投影，这里再强制降权
+ * （seat/chair_epoch 归零、私有棋类字段剥离），保证观战永远拿不到落子权。
+ */
+export function normalizeSpectatorRoom(raw) {
+  const room = normalizeRoom(raw);
+  if (!room) return null;
+  return {
+    ...room,
+    viewerRole: "spectator",
+    seat: null,
+    chairEpoch: null,
+    member: false,
+    delegated: false,
+    notice: null,
+    view: publicGameView(room.view),
+    spectator: true,
+  };
+}
+
+/**
+ * `GET /online` 的防御性归一（Nori 版）：后端旧版本/字段缺失都不该让落地页报错。
+ * `writable === false` 是只读部署；`connected` 才是真的连上了。
+ * 额外字段（都可缺席）：
+ * - `agent_room`：自己的 AI 队友那间房的六个安全标量（不是权威房间数据）；
+ * - `spectator_room`：正在观战的公开投影（已强制降权）；
+ * - `capabilities`：后端显式声明的能力；缺席时界面按「先试一次」处理。
+ */
+export function normalizeOnlineStateNori(raw) {
+  const data = raw && typeof raw === "object" ? raw : {};
+  const connected = data.connected === true;
+  const writable = data.writable !== false;
+  const capabilities = normalizeCapabilities(data.capabilities);
+  const agentRoom = normalizeAgentRoom(data.agent_room);
+  const lobby = connected || data.lobby ? normalizeLobby(data.lobby) : null;
+  const room = normalizeRoom(data.room);
+  // 等待房的服务端投影没有 kind：从公开大厅卡片补
+  if (room && !room.kind && lobby) {
+    const card = lobby.rooms.find((item) => item.id === room.id);
+    if (card && card.kind) room.kind = card.kind;
+  }
+  if (Object.prototype.hasOwnProperty.call(data, "agent_room") && capabilities.agentControl === null) {
+    capabilities.agentControl = true;
+  }
+  if (Object.prototype.hasOwnProperty.call(data, "spectator_room") && capabilities.spectate === null) {
+    capabilities.spectate = true;
+  }
+  return {
+    configured: data.configured === true,
+    connected,
+    writable,
+    base_url: redactServerUrl(data.base_url || ""),
+    profiles: normalizeProfiles(data.profiles),
+    lobby,
+    room,
+    agentRoom,
+    spectatorRoom: normalizeSpectatorRoom(data.spectator_room),
+    capabilities,
+  };
+}
+
+/**
+ * 固定服务器地址（Kira 版）：宿主可以把在线服务器写死在插件配置里，页面只收令牌。
+ * 兼容 `server_url` / `fixed_url` / `fixed_server` 三个键；都没有时返回空串，
+ * 页面回退成可编辑的地址输入框（也方便本地联调）。
+ */
+export function fixedServerUrl(raw) {
+  const data = raw && typeof raw === "object" ? raw : {};
+  for (const key of ["server_url", "fixed_url", "fixed_server"]) {
+    const url = redactServerUrl(data[key]);
+    if (url) return url;
+  }
+  return "";
+}
+
+/**
+ * `GET /online` 的防御性归一（Kira 版）：后端旧版本/字段缺失都不该让落地页报错。
+ * `writable === false` 是只读部署；`connected` 才是真的连上了。
+ * `server_url` 是宿主固定配置的服务器地址（只用于展示/登录，不是凭据）。
+ * `agent_room` 是宿主 AI 队友自己那间房的六个安全标量（没有权威房间数据）；
+ * 观战是独立的只读投影（spectator_room），绝不混进 room，避免把观战当成自己的座位；
+ * 它统一走 `normalizeSpectatorRoom`：座位/代次/成员/代打/通知强制降权，view 再剥一层私有字段
+ * （服务端投影已经剥过，这里只是兜底，公开盘面原样留给棋盘渲染）。
+ */
+export function normalizeOnlineStateKira(raw) {
+  const data = raw && typeof raw === "object" ? raw : {};
+  const connected = data.connected === true;
+  const writable = data.writable !== false;
+  return {
+    configured: data.configured === true,
+    connected,
+    writable,
+    base_url: redactServerUrl(data.base_url || ""),
+    server_url: fixedServerUrl(data),
+    profiles: normalizeProfiles(data.profiles),
+    lobby: connected || data.lobby ? normalizeLobby(data.lobby) : null,
+    room: normalizeRoom(data.room),
+    spectatorRoom: normalizeSpectatorRoom(data.spectator_room),
+    agentRoom: normalizeAgentRoom(data.agent_room),
+  };
+}
+
+/** 大厅：花名册 / 房间 / 聊天事件；`null` 表示还没订阅到。 */
+export function normalizeLobby(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const roster = normalizeRoster(raw.roster || raw.online);
+  const rooms = normalizeRooms(raw.rooms);
+  const events = normalizeEvents(raw.events || raw.chat);
+  return { roster, rooms, events };
+}
+
+/** 由状态数据决定顶部该显示哪一档（界面唯一的状态判据）。 */
+export function resolveState(data, current = "idle") {
+  if (!data) return current === "bad" ? "bad" : "idle";
+  if (!data.writable) return "readonly";
+  if (current === "busy" || current === "bad") return current;
+  return data.connected ? "ok" : "idle";
+}
