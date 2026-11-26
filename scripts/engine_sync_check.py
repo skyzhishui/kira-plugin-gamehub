@@ -40,6 +40,7 @@ SHARED = (
     "engine/rng.py",
     "engine/types.py",
     "modes.py",
+    "web/shared/online.js",
 )
 
 

@@ -8,7 +8,7 @@
  *   握手只认 query（token=宿主口令，t=座位口令），浏览器 WebSocket 无法带请求头
  */
 
-import { spectatorMode, spectatorCredential } from "./spectator.js?v=k12";
+import { spectatorMode, spectatorCredential } from "./spectator.js?v=k13";
 
 export const PLUGIN_ID = "kira-plugin-gamehub";
 export const API_BASE = `/api/plugin/${PLUGIN_ID}`;
@@ -51,6 +51,25 @@ export function writeSessionToken(matchId, token) {
   } catch {
     /* 隐私模式等场景忽略 */
   }
+}
+
+/** 宿主 WebUI 口令（只读；观战页的访客凭据不在这里）。 */
+function hostToken() {
+  try {
+    return localStorage.getItem(HOST_TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * 本机管理面调用（在线大厅登录/忘记/改称呼/命令）：永远带宿主口令。
+ *
+ * 与 `api()` 的差别只在语义：这里的 Authorization 只会是宿主 JWT，
+ * 在线服务器的固定令牌只出现在请求体里（后端转发一次），绝不进浏览器存储。
+ */
+export async function hostApi(path, { method = "GET", body, timeoutMs = 15000 } = {}) {
+  return api(path, { method, body, token: hostToken(), timeoutMs });
 }
 
 /** 请求插件 REST。token 缺省取宿主口令；返回信封 data，失败抛 ApiError。 */

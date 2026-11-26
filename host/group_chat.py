@@ -11,7 +11,7 @@ from .session import GAME_SID
 
 def _build_event(
     plugin, uid: str, name: str, text: str, *, role: str, match_id: str = "",
-    is_notice: bool = False,
+    is_notice: bool = False, group_id: str = "room",
 ):
     """Build the native group event for one line (no dispatch).
 
@@ -33,7 +33,7 @@ def _build_event(
         message=KiraIMMessage(
             message_id=uuid.uuid4().hex, self_id="gamehub-ai", timestamp=now,
             sender=User(user_id=uid, nickname=name),
-            group=Group(group_id="room", group_name="游戏房间"),
+            group=Group(group_id=group_id, group_name="游戏大厅" if group_id == "lobby" else "游戏房间"),
             chain=MessageChain([Text(text)]),
             is_notice=is_notice,
             is_mentioned=is_notice or role == "player",
@@ -150,6 +150,22 @@ async def route_group_message(plugin, event):
     if str(event.session) != GAME_SID:
         return
     extra = event.extra or {}
+    from .remote_chat import remote_scope
+
+    scope = remote_scope(event)
+    if scope is not None:
+        bridge = getattr(plugin, "_online_chat", None)
+        # Terminal or revoked scopes use the stock conversation path, not a
+        # local grant. A queued message cannot become a new room's trigger.
+        if bridge is None or not bridge.is_live(scope):
+            return
+        event.flush(force=True, filter_fn=lambda item: remote_scope(item) == scope)
+        return
+
+    # Explicit local match-page lines and diagnostic notices retain the
+    # established per-match routing, including replies to completed games.
+    if not _match_of(event) and not extra.get("gamehub_role") and not event.is_notice:
+        return
     trigger = bool(event.is_notice or extra.get("gamehub_role") == "player")
     # Agent lines are buffered by ``publish_agent_say`` before publication, so
     # the route only stops them and never adds them a second time.
