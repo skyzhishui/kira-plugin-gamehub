@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { commandFrame, normalizeSpectatorRoom } from "../shared/online.js";
+import { commandFrame, normalizeSpectatorRoom, rendererMatch } from "../shared/online.js";
 import { normalizeOnlineState } from "../shared/online-core.js";
 
 const ROOM = "gm3k5m7p4r2tqv6x";
@@ -32,6 +32,47 @@ test("房间投影：AI 房只暴露六个安全标量，观战去掉私有状�
   assert.equal(spectatorRoom.seat, null);
   assert.equal(spectatorRoom.chairEpoch, null);
   assert.deepEqual(spectatorRoom.view, { discard: "R1" });
+});
+
+test("观战（生产归一）：spectator_room 的私有字段被剥掉，公开盘面照常交给棋盘", () => {
+  const privateView = {
+    kind: "uno", top: "R5", counts: [2, 3],
+    hand: ["R7"], drawn: "W", legal: ["play R7"], myTurn: true, you: 0,
+  };
+  const { room, spectatorRoom } = normalizeOnlineState({
+    connected: true,
+    spectator_room: {
+      room_id: ROOM, kind: "uno", status: "playing", seq: 9, version: 4,
+      viewer_role: "player", seat: 0, chair_epoch: 3,
+      member: true, delegate: true, notice: { code: "turn_final", deadline: 4102444800 },
+      chairs: [{ seat: 0, occupied: true, ready: true, profile: { identity_id: "u1", kind: "human", display: "A" } }],
+      turn: { seat: 0, turn_id: 5, deadline: 100 },
+      view: privateView,
+    },
+  });
+
+  assert.equal(room, null, "观战投影不能混进自己的 room");
+  // 降权：座位/代次/成员/代打/提醒都不属于观战者。
+  assert.equal(spectatorRoom.viewerRole, "spectator");
+  assert.equal(spectatorRoom.spectator, true);
+  assert.equal(spectatorRoom.seat, null);
+  assert.equal(spectatorRoom.chairEpoch, null);
+  assert.equal(spectatorRoom.member, false);
+  assert.equal(spectatorRoom.delegated, false);
+  assert.equal(spectatorRoom.notice, null);
+  // 私有盘面字段绝不外泄。
+  assert.deepEqual(spectatorRoom.view, { kind: "uno", top: "R5", counts: [2, 3] });
+  // 公开状态保留：棋盘照常渲染（本人 = -1），座位名/回合/版本都还在。
+  assert.equal(spectatorRoom.id, ROOM);
+  assert.equal(spectatorRoom.kind, "uno");
+  assert.equal(spectatorRoom.status, "playing");
+  assert.equal(spectatorRoom.version, 4);
+  assert.equal(spectatorRoom.seats[0].person.display, "A");
+  const board = rendererMatch(spectatorRoom);
+  assert.equal(board.me, -1);
+  assert.deepEqual(board.view, { kind: "uno", top: "R5", counts: [2, 3] });
+  assert.equal(board.turn.turnId, 5);
+  assert.equal(board.seats[0].name, "A");
 });
 
 test("接手：room.takeover 不提交座位或代次", () => {

@@ -52,7 +52,7 @@ import {
   seatLayout,
   stateLabel,
   waitingReadiness,
-} from "./shared/online-core.js?v=k18";
+} from "./shared/online-core.js?v=k19";
 
 const $ = (id) => document.getElementById(id);
 

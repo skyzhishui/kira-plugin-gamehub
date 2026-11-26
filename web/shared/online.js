@@ -1218,7 +1218,9 @@ export function fixedServerUrl(raw) {
  * `writable === false` 是只读部署；`connected` 才是真的连上了。
  * `server_url` 是宿主固定配置的服务器地址（只用于展示/登录，不是凭据）。
  * `agent_room` 是宿主 AI 队友自己那间房的六个安全标量（没有权威房间数据）；
- * 观战是独立的只读投影（spectator_room），绝不混进 room，避免把观战当成自己的座位。
+ * 观战是独立的只读投影（spectator_room），绝不混进 room，避免把观战当成自己的座位；
+ * 它统一走 `normalizeSpectatorRoom`：座位/代次/成员/代打/通知强制降权，view 再剥一层私有字段
+ * （服务端投影已经剥过，这里只是兜底，公开盘面原样留给棋盘渲染）。
  */
 export function normalizeOnlineStateKira(raw) {
   const data = raw && typeof raw === "object" ? raw : {};
@@ -1233,7 +1235,7 @@ export function normalizeOnlineStateKira(raw) {
     profiles: normalizeProfiles(data.profiles),
     lobby: connected || data.lobby ? normalizeLobby(data.lobby) : null,
     room: normalizeRoom(data.room),
-    spectatorRoom: normalizeRoom(data.spectator_room),
+    spectatorRoom: normalizeSpectatorRoom(data.spectator_room),
     agentRoom: normalizeAgentRoom(data.agent_room),
   };
 }
