@@ -41,13 +41,14 @@ async function readBody(req) {
 async function createMock() {
   let connected = false;
   let room = null;
+  const roster = [];
   const moves = [];
   const historyRequests = [];
   let origin;
   const state = () => ({
     configured: connected, connected, writable: true, base_url: connected ? origin : null,
     profiles: connected ? { human: HUMAN, agent: AGENT } : {},
-    lobby: connected ? { roster: [], rooms: [], events: [] } : null, room,
+    lobby: connected ? { roster, rooms: [], events: [] } : null, room,
   });
 
   const server = createServer(async (req, res) => {
@@ -166,7 +167,7 @@ async function createMock() {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   origin = `http://127.0.0.1:${server.address().port}`;
-  return { origin, moves, historyRequests, close: () => new Promise((resolve) => server.close(resolve)) };
+  return { origin, roster, moves, historyRequests, close: () => new Promise((resolve) => server.close(resolve)) };
 }
 
 class Cdp {
@@ -277,6 +278,25 @@ async function smoke() {
       const messages = await cdp.eval(`Array.from(document.querySelectorAll('#online-form [role="alert"]:not(.hidden)'), (el) => el.textContent)`);
       throw new Error(`${err.message}: ${messages.join("; ")}`, { cause: err });
     });
+    const createChoices = {
+      "online-create-kind": "chess",
+      "online-agent-kind": "uno",
+      "online-agent-visibility": "unlisted",
+    };
+    const selectChoices = (choices) => cdp.eval(`
+      for (const [id, value] of Object.entries(${JSON.stringify(choices)})) {
+        const select = document.getElementById(id);
+        select.value = value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    `);
+    await selectChoices(createChoices);
+    mock.roster.push({ identity_id: "id_visitor_4f2a91c8", display: "访客", kind: "human" });
+    await click("online-refresh");
+    await waitFor(cdp, "刷新后大厅显示新访客", `document.getElementById("hall-count")?.textContent.startsWith("1 人在线")`);
+    assert.deepEqual(await cdp.eval(`Object.fromEntries(${JSON.stringify(Object.keys(createChoices))}
+      .map((id) => [id, document.getElementById(id)?.value]))`), createChoices, "room creation choices survive lobby refresh");
+    await selectChoices({ "online-create-kind": "gomoku" });
     await click("online-create");
     await waitFor(cdp, "建房后进入等待房间", visible("online-ready"));
     await click("online-ready");

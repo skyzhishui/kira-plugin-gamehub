@@ -137,6 +137,9 @@ const ONLINE = {
   lastCommandError: "",
   moveBusy: false,
   pendingKind: "",
+  createKind: BOARD_KINDS[0],
+  agentCreateKind: BOARD_KINDS[0],
+  agentCreateVisibility: "public",
   readyBusy: false,
   startBusy: false,
   resultKey: "",     // 终局贴纸/彩纸去重（room id + version）
@@ -540,7 +543,8 @@ function renderHall() {
 
   // 建房：列网页端真有棋盘的棋种（六个都已接入；未知棋种建了也下不了，等于假入口）
   const createHost = el("div", "online-create");
-  const select = kindSelect("online-create-kind");
+  const select = kindSelect("online-create-kind", { value: ONLINE.createKind });
+  select.addEventListener("change", () => { ONLINE.createKind = select.value; });
   const createBtn = el("button", "btn primary sm", ONLINE.pendingKind ? "开房中…" : "开一间");
   createBtn.type = "button";
   createBtn.id = "online-create";
@@ -621,7 +625,8 @@ function renderAgentPanel() {
   if (!info) {
     panel.appendChild(el("p", "online-empty", "还没让本机 AI 上桌。两台机器各开一桌、再互相入席，AI 就能对打，人不用坐下。"));
     const createRow = el("div", "online-create");
-    const kind = kindSelect("online-agent-kind", { label: "给本机 AI 开一桌的棋种" });
+    const kind = kindSelect("online-agent-kind", { label: "给本机 AI 开一桌的棋种", value: ONLINE.agentCreateKind });
+    kind.addEventListener("change", () => { ONLINE.agentCreateKind = kind.value; });
     const visibility = document.createElement("select");
     visibility.id = "online-agent-visibility";
     visibility.setAttribute("aria-label", "AI 的桌是否公开");
@@ -631,6 +636,8 @@ function renderAgentPanel() {
       opt.textContent = label;
       visibility.appendChild(opt);
     }
+    visibility.value = ONLINE.agentCreateVisibility;
+    visibility.addEventListener("change", () => { ONLINE.agentCreateVisibility = visibility.value; });
     visibility.disabled = !ONLINE.data || !ONLINE.data.writable;
     const create = el("button", "btn primary sm", ONLINE.agentControlBusy === "create" ? "开桌中…" : "AI 开一桌");
     create.type = "button";
