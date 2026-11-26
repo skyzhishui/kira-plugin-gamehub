@@ -19,6 +19,7 @@ _ERROR_TEXT = {
     "unauthorized": "在线服务拒绝了凭据。",
     "remote_unavailable": "无法连接在线大厅，请稍后重试。",
     "online_read_only": "当前 WebUI 不允许在线写入。",
+    "request_rate_limited": "操作太频繁，请稍后再试。",
 }
 
 

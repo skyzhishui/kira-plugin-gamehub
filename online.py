@@ -84,6 +84,9 @@ _SERVER_ERRORS = {
     **dict.fromkeys(("stale_version", "stale_turn", "stale_epoch", "turn_expired", "seat_taken", "already_in_room",
                      "not_ready", "room_full", "session_conflict", "not_in_room", "rid_conflict", "room_not_joinable"), 409),
     "unauthorized": 401, "rate_limited": 413, "auth_rate_limited": 429, "spectator_rate_limited": 429,
+    # The authority's transport limiter uses its own code and a 429 + Retry-After;
+    # keep that distinct from the oversize `rate_limited` above.
+    "request_rate_limited": 429,
     "unsupported_command": 501, "unavailable": 503,
 }
 
