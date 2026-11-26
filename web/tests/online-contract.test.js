@@ -80,3 +80,13 @@ test("接手：room.takeover 不提交座位或代次", () => {
   assert.match(hub, /roomTakeover:\s*"room\.takeover"/);
   assert.match(hub, /onlineCommand\(ONLINE_COMMAND\.roomTakeover,\s*\{\s*room:\s*room\.id\s*\}\)/);
 });
+
+test("AI 入席房号：轮询重渲染从内存回填，并记住焦点/选区（不写浏览器存储）", () => {
+  const hub = readFileSync(new URL("../online-hub.js", import.meta.url), "utf8");
+  assert.match(hub, /agentJoinId:\s*""/, "ONLINE 状态里要有房号草稿");
+  assert.match(hub, /joinId\.value\s*=\s*ONLINE\.agentJoinId/, "重建输入框时从内存回填");
+  assert.match(hub, /ONLINE\.agentJoinId\s*=\s*joinId\.value/, "输入时同步回内存");
+  assert.match(hub, /active\.id\s*===\s*"online-agent-join-id"/, "重渲染前捕获该输入的焦点");
+  assert.match(hub, /input\.setSelectionRange\(draft\.start/, "重渲染后恢复选区");
+  assert.doesNotMatch(hub, /\b(?:localStorage|sessionStorage)\s*\.\s*setItem\b/, "草稿只进内存");
+});

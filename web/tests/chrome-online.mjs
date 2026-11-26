@@ -296,6 +296,32 @@ async function smoke() {
     await waitFor(cdp, "刷新后大厅显示新访客", `document.getElementById("hall-count")?.textContent.startsWith("1 人在线")`);
     assert.deepEqual(await cdp.eval(`Object.fromEntries(${JSON.stringify(Object.keys(createChoices))}
       .map((id) => [id, document.getElementById(id)?.value]))`), createChoices, "room creation choices survive lobby refresh");
+
+    // 回归：AI 入席输入框在轮询/刷新重渲染后要保留房间号、焦点和选区
+    // （面板整块重建；原来这里会把打了一半的房间号清空）。
+    const agentJoinDraft = "gmzzzzzzzzzzzzzz";
+    await cdp.eval(`(() => {
+      const input = document.getElementById("online-agent-join-id");
+      input.focus();
+      input.value = ${JSON.stringify(agentJoinDraft)};
+      input.setSelectionRange(4, 9);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    mock.roster.push({ identity_id: "id_visitor_7c1e2d3f", display: "访客乙", kind: "human" });
+    await click("online-refresh");
+    await waitFor(cdp, "刷新后大厅显示第二位访客", `document.getElementById("hall-count")?.textContent.startsWith("2 人在线")`);
+    assert.ok(await cdp.eval(`(() => {
+      const input = document.getElementById("online-agent-join-id");
+      return !!input && input.value === ${JSON.stringify(agentJoinDraft)}
+        && document.activeElement === input
+        && input.selectionStart === 4 && input.selectionEnd === 9;
+    })()`), "AI join room id keeps value, focus and selection across lobby refresh");
+    await cdp.eval(`(() => {
+      const input = document.getElementById("online-agent-join-id");
+      input.value = "";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+
     await selectChoices({ "online-create-kind": "gomoku" });
     await click("online-create");
     await waitFor(cdp, "建房后进入等待房间", visible("online-ready"));

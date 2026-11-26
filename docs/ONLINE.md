@@ -17,6 +17,12 @@
 - 需要访问可信局域网的 HTTPS 服务时，用 `KIRA_GAMEHUB_ONLINE_PRIVATE_ORIGINS` 指定精确 origin 到可信 IP 的 JSON 映射。
 - 不跟随重定向、不跨 origin 转发凭据、限制响应体积，并拒绝回环以外的明文地址。
 
+### HTTPS 反向代理
+
+宿主 WebUI 前面终止 TLS 的反向代理必须保留公网 `Host`，并让宿主按自己的可信代理配置识别 `X-Forwarded-Proto`，使插件看到的请求 scheme 与浏览器一致（Kira WebUI 由 uvicorn 处理，只信任 `FORWARDED_ALLOW_IPS` 中地址发来的转发头，默认仅 `127.0.0.1`；反代不在本机时需在宿主侧配置该地址）。
+
+插件自身不读取也不信任原始 `X-Forwarded-*`：在线写入仍以宿主解析出的 scheme 和 `Host` 与浏览器 `Origin` 做同源校验。`Host` 被改写成内网地址或 scheme 仍是 `http` 时，校验会失败并返回 403（界面显示只读）；正确做法是让代理透传公网 `Host` 并正确声明 scheme，而不是放宽插件的 Origin 校验。观战监听器的同源规则见[宿主适配文档](HOST_ADAPTER.md#invitation-only-spectator-listener)。
+
 ## 会话与聊天
 
 - 大厅会话 `gamehub:gm:lobby` 与房间会话 `gamehub:gm:room` 分开：大厅发言走普通聊天管线并可触发 LLM，大厅不挂游戏 hook。

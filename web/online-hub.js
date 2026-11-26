@@ -52,7 +52,7 @@ import {
   seatLayout,
   stateLabel,
   waitingReadiness,
-} from "./shared/online-core.js?v=k19";
+} from "./shared/online-core.js?v=k20";
 
 const $ = (id) => document.getElementById(id);
 
@@ -140,6 +140,7 @@ const ONLINE = {
   createKind: BOARD_KINDS[0],
   agentCreateKind: BOARD_KINDS[0],
   agentCreateVisibility: "public",
+  agentJoinId: "",   // 「AI 加入这桌」房间号输入框的草稿（只在内存，重渲染时回填）
   readyBusy: false,
   startBusy: false,
   resultKey: "",     // 终局贴纸/彩纸去重（room id + version）
@@ -663,6 +664,7 @@ function renderAgentPanel() {
     joinId.setAttribute("aria-label", "让本机 AI 加入的房间号");
     joinId.setAttribute("aria-describedby", "online-agent-join-err");
     joinId.disabled = !ONLINE.data || !ONLINE.data.writable;
+    joinId.value = ONLINE.agentJoinId; // 轮询会整块重建这块面板，值从内存里接回来
     const joinErr = el("p", "id-err hidden");
     joinErr.id = "online-agent-join-err";
     joinErr.setAttribute("role", "alert");
@@ -673,6 +675,7 @@ function renderAgentPanel() {
     // 房间号先在本地过一遍：不是服务端认得的形状就不出网，直接给人话
     join.addEventListener("click", () => {
       const typed = joinId.value.trim();
+      ONLINE.agentJoinId = joinId.value;
       if (!looksLikeRoomId(typed)) {
         joinErr.textContent = errorCopy("online_room_id_bad");
         joinErr.classList.remove("hidden");
@@ -682,7 +685,10 @@ function renderAgentPanel() {
       joinErr.classList.add("hidden");
       agentControl("join", { room: typed });
     });
-    joinId.addEventListener("input", () => joinErr.classList.add("hidden"));
+    joinId.addEventListener("input", () => {
+      ONLINE.agentJoinId = joinId.value;
+      joinErr.classList.add("hidden");
+    });
     joinRow.appendChild(joinId);
     joinRow.appendChild(join);
     panel.appendChild(joinRow);
@@ -1671,10 +1677,19 @@ function scheduleAgentRefresh() {
   }, 9000));
 }
 
-/** 轮询重渲染前，把正在输入的大厅/房间草稿接回来（别让人打字打到一半被清空）。 */
+/** 轮询重渲染前，把正在输入的大厅/房间草稿接回来（别让人打字打到一半被清空）。
+ * 「AI 加入这桌」的房间号也在其中：值与内存同步，这里额外记住焦点和选区。 */
 function captureOnlineDraft() {
   const active = document.activeElement;
   if (!active || typeof active.closest !== "function") return null;
+  if (active.id === "online-agent-join-id") {
+    return {
+      join: true,
+      start: active.selectionStart,
+      end: active.selectionEnd,
+      direction: active.selectionDirection,
+    };
+  }
   const wrap = active.closest(".online-compose");
   if (!wrap || !wrap.closest("#online-hall")) return null;
   return { value: active.value, room: !!wrap.closest("#online-room") };
@@ -1682,6 +1697,19 @@ function captureOnlineDraft() {
 
 function restoreOnlineDraft(draft) {
   if (!draft) return;
+  if (draft.join) {
+    const input = $("online-agent-join-id");
+    if (!input || input.disabled) return;
+    input.focus({ preventScroll: true });
+    if (typeof draft.start === "number" && typeof input.setSelectionRange === "function") {
+      try {
+        input.setSelectionRange(draft.start, draft.end ?? draft.start, draft.direction || "none");
+      } catch {
+        /* 非文本输入没有选区，忽略 */
+      }
+    }
+    return;
+  }
   const scope = draft.room ? "#online-room" : "#online-lobby";
   const input = document.querySelector(`${scope} .online-compose input`);
   if (!input || input.disabled) return;
@@ -1876,6 +1904,7 @@ async function forgetOnline() {
     ONLINE.state = "idle";
     ONLINE.error = "";
     ONLINE.agentInvited = "";
+    ONLINE.agentJoinId = "";
     ONLINE.roomError = "";
     clearOnlineErrors();
     const tokenInput = $("online-token");
