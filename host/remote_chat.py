@@ -144,9 +144,12 @@ class OnlineChat:
 
         elements = getattr(action, "message_list", ()) or ()
         text = _text("".join(e.text for e in elements if isinstance(e, Text)))
-        if not text or not self._plugin.online_link.safe_chat_text(text):
+        # `_stop_online` clears the link as soon as the host stops; a reply that
+        # was already in flight must not dereference it here.
+        link = getattr(self._plugin, "online_link", None)
+        if not text or link is None or not link.safe_chat_text(text):
             return
         try:
-            await self._plugin.online_link.reply_as_agent(scope.room, scope.generation, text)
+            await link.reply_as_agent(scope.room, scope.generation, text)
         except OnlineError:
             logger.warning("GameHub online agent chat was not sent")
