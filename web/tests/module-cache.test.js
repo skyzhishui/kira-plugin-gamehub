@@ -14,8 +14,13 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
     "online-hub.js": ["./shared/api.js", "./shared/online-core.js", "./games/registry.js"],
     "shared/online-core.js": ["./online.js", "./online.js"],
   };
-  // Only the changed online hub and its entry chain need a fresh URL for this fix.
-  const onlineRevisionEdges = new Set(["index.html → ./hub.js", "match.html → ./match.js", "hub.js → ./online-hub.js"]);
+  const minimumRevisions = new Map([
+    ["index.html → ./hub.js", 18],
+    ["hub.js → ./online-hub.js", 18],
+    ["online-hub.js → ./shared/online-core.js", 18],
+    ["shared/online-core.js → ./online.js", 18],
+    ["match.html → ./match.js", 18],
+  ]);
   const revisions = new Map();
 
   for (const [parent, children] of Object.entries(edges)) {
@@ -30,7 +35,7 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
       const matches = specifiers.filter((specifier) => specifier.split("?")[0] === child);
       assert.equal(matches.length, children.filter((path) => path === child).length, edge);
       const version = matches[0].match(/\?v=k(\d+)$/)?.[1];
-      const minimum = onlineRevisionEdges.has(edge) ? 17 : 5;
+      const minimum = minimumRevisions.get(edge) ?? 5;
       assert.ok(Number(version) >= minimum, `${edge} must bypass cached unversioned and pre-k${minimum} modules`);
       if (!revisions.has(minimum)) revisions.set(minimum, version);
       assert.ok(matches.every((specifier) => specifier === `${child}?v=k${revisions.get(minimum)}`), edge);

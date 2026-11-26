@@ -51,7 +51,7 @@ const ERROR_TEXT_NORI = {
   online_bad_scheme: "只支持 http:// 和 https:// 地址",
   online_url_credentials: "地址里不要带用户名或密码；令牌只填在下面的输入框",
   online_url_path: "只填站点地址（协议 + 主机 + 端口），不要带路径或参数",
-  online_insecure_url: "令牌不能走明文 http：公网/局域网地址请用 https://，本机调试只允许 127.0.0.1、localhost 或 [::1]",
+  online_insecure_url: "请用 https://；只有宿主插件显式开启本机调试时，才允许对 127.0.0.1 或 [::1] 使用 http://",
   online_token_missing: "请填写登录令牌",
   online_profile_bad: "昵称 1-128 个字，不能只有空格",
   online_no_kind: "先选一个要玩的游戏",
@@ -109,7 +109,7 @@ const ERROR_TEXT_KIRA = {
   online_bad_scheme: "只支持 http:// 和 https:// 地址",
   online_url_credentials: "地址里不要带用户名或密码；令牌只填在下面的输入框",
   online_url_path: "只填站点地址（协议 + 主机 + 端口），不要带路径或参数",
-  online_insecure_url: "令牌不能走明文 http：公网/局域网地址请用 https://，本机调试只允许 127.0.0.1、localhost 或 [::1]",
+  online_insecure_url: "请用 https://；只有宿主插件显式开启本机调试时，才允许对 127.0.0.1 或 [::1] 使用 http://",
   online_token_missing: "请填写登录令牌",
   online_profile_bad: "昵称 1-128 个字，不能只有空格",
   online_no_kind: "先选一个要玩的游戏",
@@ -163,7 +163,7 @@ const ERROR_TEXT_KIRA = {
   online_internal: "在线大厅出了点问题，稍后再试",
 };
 
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "0.0.0.0", "[::1]"]);
+const DEV_HTTP_AUTHORITY = /^(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?$/;
 
 /** 稳定 32 位哈希（头像兜底配色用；同一 identity_id 每次结果相同）。 */
 function hash32(text) {
@@ -190,7 +190,7 @@ export function scrubSecret(text, secret) {
 /**
  * 规范化服务器地址。
  *
- * - 没写协议时按主机决定默认协议：回环走 http（本地开发例外），其余一律 https；
+ * - 没写协议时，只有字面地址 127.0.0.1 和 [::1] 默认走 http（需宿主开启本机调试），其余默认 https；
  * - 只接受 http/https；带用户名/密码的直接拒绝（令牌只能走输入框）；
  * - 查询串与锚点静默丢弃（永不让 `?token=` 之类的东西进界面或存储）；
  * - 路径不允许（服务端只认 origin），结尾斜杠去掉。
@@ -200,7 +200,6 @@ export function scrubSecret(text, secret) {
 export function normalizeServerUrl(raw) {
   const text = String(raw == null ? "" : raw).trim();
   if (!text) return { url: "", error: "online_bad_url" };
-  // 没写协议时按主机决定默认协议：回环走 http（本地开发例外），其余一律 https。
   // 显式写出来的协议仍然要校验：`javascript:` / `data:` / `ftp://` 直接拒绝。
   const explicitScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(text);
   const schemeMatch = text.match(/^([a-z][a-z0-9+.-]*):/i);
@@ -213,8 +212,8 @@ export function normalizeServerUrl(raw) {
         return { url: "", error: "online_bad_scheme" };
       }
     } else {
-      const hostPart = text.split("/")[0].replace(/:\d+$/, "").toLowerCase();
-      const scheme = LOOPBACK_HOSTS.has(hostPart) ? "http" : "https";
+      const authority = text.split(/[/?#]/, 1)[0];
+      const scheme = DEV_HTTP_AUTHORITY.test(authority) ? "http" : "https";
       candidate = `${scheme}://${text}`;
     }
   }
@@ -239,10 +238,13 @@ export function normalizeServerUrl(raw) {
     return { url: "", error: "online_url_path" };
   }
   const url = `${protocol}//${parsed.host}`;
-  // 令牌是部署级凭据：明文只能留在本机回环上，其余必须 HTTPS。
-  const loopback = LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
-  if (protocol === "http:" && !loopback) {
-    return { url: "", error: "online_insecure_url" };
+  if (protocol === "http:") {
+    // WHATWG URL 会把简写 IPv4、百分号编码等归一成回环地址；只接受输入中的字面地址。
+    const authority = /^http:\/\/([^/?#]*)/i.exec(candidate)?.[1];
+    if (!DEV_HTTP_AUTHORITY.test(authority || "")) {
+      return { url: "", error: "online_insecure_url" };
+    }
+    if (parsed.port === "0") return { url: "", error: "online_bad_url" };
   }
   return { url, error: "" };
 }
