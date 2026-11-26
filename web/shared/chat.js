@@ -13,8 +13,8 @@
  *   and unit-tested.
  */
 
-import { api } from "./api.js?v=k13";
-import { isCoachMatch } from "./mode.js?v=k13";
+import { api } from "./api.js?v=k15";
+import { isCoachMatch } from "./mode.js?v=k15";
 
 /* ---------------- 身份（插件 REST） ---------------- */
 

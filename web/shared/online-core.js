@@ -7,7 +7,7 @@
  * online-hub.js 与既有测试的 import 路径和语义都不变。
  */
 
-export * from "./online.js";
+export * from "./online.js?v=k15";
 
 export {
   errorCopyKira as errorCopy,
@@ -15,4 +15,4 @@ export {
   noticeTextKira as noticeText,
   waitingReadinessKira as waitingReadiness,
   normalizeOnlineStateKira as normalizeOnlineState,
-} from "./online.js";
+} from "./online.js?v=k15";

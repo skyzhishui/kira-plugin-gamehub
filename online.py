@@ -21,6 +21,7 @@ import re
 import socket
 import stat
 import tempfile
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from copy import deepcopy
@@ -613,7 +614,7 @@ class OnlineLink:
                 await asyncio.wait_for(role.ready.wait(), timeout)
 
     async def _request(self, role: _Role, path: str, *, body: dict | None = None, rid: str | None = None,
-                       query: dict | None = None) -> dict:
+                       query: dict | None = None, before_send: Callable[[], None] | None = None) -> dict:
         install = self._install
         transport = await self._get_transport()
         for attempt in range(2):
@@ -625,6 +626,8 @@ class OnlineLink:
                     role.profile = _profile(data.get("profile"), role.kind, role.uid)
                     role.token = data["token"]
                 token = role.token
+            if before_send is not None:
+                before_send()
             try:
                 return await transport.json(path, token, body=body, rid=rid, query=query)
             except OnlineError as exc:
@@ -916,6 +919,13 @@ class OnlineLink:
                     or not all(isinstance(chair, dict) for chair in payload["chairs"])):
                 raise OnlineError("remote_protocol", 502)
             payload = {**payload, "room_id": room}
+            following = tracked is not None and not tracked[0].done() and tracked[1:] == (room, "room.subscribe")
+            if (role.kind == "agent" and self._delegation is None and payload.get("delegate") is True
+                    and not self.owns_agent_seat(payload)):
+                # Never retain or return a revoked or unsolicited delegated projection.
+                if following:
+                    tracked[0].set_result(("room.error", {"code": "forbidden"}))
+                return
             game = payload.get("view")
             if isinstance(game, dict) and _matches(_GAME, game.get("kind")):
                 payload["kind"] = game["kind"]
@@ -937,14 +947,12 @@ class OnlineLink:
                 if role.spectator_id != room or role.spectator is None or seq >= role.spectator["seq"]:
                     role.spectator = {**payload, "seq": seq}
                 role.spectator_id = room
-            elif tracked is not None and not tracked[0].done() and tracked[1:] == (room, "room.subscribe"):
+            elif following:
                 if role.room_id != room:
                     role.chat_replay = None
                     self._set_room(role, None)
                 role.room_id = room
             if not watching and role.room_id == room and seq >= role.room_seq:
-                if role.kind == "agent" and self._delegation is None and payload.get("delegate") is True and not self.owns_agent_seat(payload):
-                    return  # A revoked or unsolicited delegated projection is never retained.
                 old = role.chat_replay[1] if role.chat_replay is not None and role.chat_replay[0] == room else None
                 if "chat" in payload:
                     chat = self._chat_page(room, payload["chat"], old)
@@ -1204,7 +1212,8 @@ class OnlineLink:
                     await asyncio.wait_for(role.socket.close(), 2)
 
     async def command(self, typ: str, *, room: str | None = None, payload: dict | None = None,
-                      rid: str | None = None, kind: str = "human", own_agent_move: bool = False) -> dict:
+                      rid: str | None = None, kind: str = "human", own_agent_move: bool = False,
+                      on_agent_dispatch: Callable[[], None] | None = None) -> dict:
         if not isinstance(typ, str) or typ not in {*_REST_WRITES, *_PUBLIC_COMMANDS, "room.create", "room.subscribe", "lobby.chat"}:
             raise OnlineError("unsupported_command", 400)
         need_room = typ not in {"room.create", "lobby.chat", "spectate.unsubscribe"}
@@ -1229,21 +1238,43 @@ class OnlineLink:
             if role.spectator_id is not None:
                 raise OnlineError("spectator_readonly", 403)
             if own_agent_move:
-                current = self._current_room(role)
-                turn = current.get("turn") if current is not None else None
-                mode = self.agent_move_mode(current) if current is not None else None
-                if (kind != "agent" or typ != "room.action" or current is None or current["room_id"] != room
-                        or mode is None or not isinstance(turn, dict)
-                        or current["seat"] != payload.get("seat") or turn.get("seat") != current["seat"]
-                        or current.get("chair_epoch") != payload.get("expected_chair_epoch")
-                        or current.get("version") != payload.get("expected_version")
-                        or turn.get("turn_id") != payload.get("turn_id")):
+                if kind != "agent" or typ != "room.action":
                     raise OnlineError("stale_turn", 409)
-                if mode == "delegate":
-                    payload = {**payload, "delegate": True}
+                return await self._agent_action(role, room, payload, rid, on_agent_dispatch)
             elif kind == "human" and typ == "room.action" and "delegate" in payload:
                 raise OnlineError("invalid_request")
             return await self._command_locked(role, typ, room, payload, rid)
+
+    async def _agent_action(self, role: _Role, room: str, payload: dict, rid: str,
+                            on_dispatch: Callable[[], None] | None) -> dict:
+        def fresh_mode() -> str:
+            current = self._current_room(role)
+            turn = current.get("turn") if current is not None else None
+            mode = self.agent_move_mode(current) if current is not None else None
+            if (current is None or current["room_id"] != room or current.get("status") != "playing"
+                    or mode is None or not isinstance(turn, dict)
+                    or turn.get("phase") not in ("active", "reminder", "final")
+                    or type(deadline := turn.get("deadline")) not in (int, float)
+                    or not time.time() < deadline < float("inf")
+                    or current["seat"] != payload.get("seat") or turn.get("seat") != current["seat"]
+                    or current.get("chair_epoch") != payload.get("expected_chair_epoch")
+                    or current.get("version") != payload.get("expected_version")
+                    or turn.get("turn_id") != payload.get("turn_id")):
+                raise OnlineError("stale_turn", 409)
+            return mode
+
+        mode = fresh_mode()
+
+        def before_send() -> None:
+            # Auth refresh may suspend after admission; revalidate the CAS at handoff.
+            if fresh_mode() != mode:
+                raise OnlineError("stale_turn", 409)
+            if on_dispatch is not None:
+                on_dispatch()
+
+        body = {**payload, "delegate": True} if mode == "delegate" else payload
+        path = f"/v1/rooms/{room}/{_REST_WRITES['room.action']}"
+        return _clean_wire(await self._request(role, path, body=body, rid=rid, before_send=before_send))
 
     async def _command_locked(self, role: _Role, typ: str, room: str | None, payload: dict, rid: str) -> dict:
         if not role.ready.is_set():

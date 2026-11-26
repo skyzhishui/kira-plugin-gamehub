@@ -12,7 +12,7 @@ import pytest_asyncio
 from aiohttp import ClientSession, ClientTimeout, web
 from aiohttp.test_utils import TestServer
 
-from online import EgressPolicy, OnlineError, _Transport
+from online import EgressPolicy, OnlineError, OnlineLink, _Role, _Transport
 
 
 @pytest.mark.asyncio
@@ -45,6 +45,32 @@ async def test_egress_defaults_fail_closed():
             finally:
                 await transport.close()
     assert received == [ticket] and not forwarded
+
+
+@pytest.mark.asyncio
+async def test_discarded_delegate_snapshot_settles_the_follow(tmp_path):
+    link = OnlineLink(tmp_path)
+    room = "abcdefghijklmnop"
+    role = _Role("agent", "agent-id")
+    link._roles["agent"] = role
+    role.ready.set()
+    seen = []
+    link.subscribe_room("agent", seen.append)
+
+    class Socket:
+        closed = False
+
+        async def send_json(self, frame):
+            assert frame["type"] == "room.subscribe"
+            await link._on_frame(role, {"type": "room.state", "room": room, "rid": frame["rid"], "seq": 1,
+                                        "payload": {"delegate": True, "chairs": [], "viewer_role": "player",
+                                                    "seat": 0, "view": {"kind": "uno", "hand": ["private"]}}})
+
+    role.socket = Socket()
+    with pytest.raises(OnlineError, match="^forbidden$") as denied:
+        await asyncio.wait_for(link._follow(role, room), 1)
+    assert denied.value.status == 403 and denied.value.room_id is None
+    assert role.room_id is None and link.role_view("agent") is None and not seen and not role.pending
 
 
 async def _wait_for(check: Callable, *, timeout: float = 8):

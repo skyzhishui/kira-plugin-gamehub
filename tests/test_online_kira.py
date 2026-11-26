@@ -118,42 +118,45 @@ class ScriptedProvider:
 
 
 @pytest.mark.asyncio
-async def test_remote_turn_deduplicates_and_rechecks_projection():
+async def test_remote_turn_deduplicates_and_rechecks_projection(tmp_path, monkeypatch):
     import time
     from copy import deepcopy
 
+    from online import OnlineLink, _Role
     from remote_agent import RemoteAgent
 
-    class Link:
-        view = None
+    link = OnlineLink(tmp_path)
+    room = "aaaaaaaaaaaaaaaa"
+    role = _Role("agent", "agent-uid", token="bearer", room_id=room, socket=SimpleNamespace(closed=False))
+    link._roles["agent"] = role
+    role.ready.set()
 
-        def role_view(self, kind):
-            assert kind == "agent"
-            return self.view
+    started, cancelled, dispatched = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    waiting_for_auth = asyncio.Event()
+    decisions, writes = [], []
 
-        def subscribe_room(self, kind, callback):
-            assert kind == "agent"
-            self.callback = callback
-            return lambda: setattr(self, "callback", None)
+    async def send(path, token, *, body, rid, query):
+        assert path == f"/v1/rooms/{room}/actions"
+        writes.append(body)
+        dispatched.set()
+        await asyncio.Future()  # The write may have applied even without a reply.
 
-        def update(self, view):
-            self.view = view
-            self.callback(view)
+    async def transport():
+        waiting_for_auth.set()
+        return SimpleNamespace(json=send)
 
-        def agent_move_mode(self, view):
-            return "own"
-
-        async def command(self, *_a, **_kw):
-            raise AssertionError("controller must not write a stale grant")
-
-    link = Link()
-    started, cancelled = asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(link, "_get_transport", transport)
 
     async def decide(kind, seat, view, submit):
-        assert (kind, seat, view()["you"]) == ("uno", 0, 0)
+        projected = view()
+        assert (kind, seat, projected["you"]) == ("uno", 0, 0)
+        decisions.append(projected["card"])
         started.set()
         try:
-            await asyncio.Future()
+            if len(decisions) == 1:
+                await asyncio.Future()
+            else:
+                await submit("draw")
         except asyncio.CancelledError:
             assert await submit("draw") == "stale"
             cancelled.set()
@@ -162,25 +165,42 @@ async def test_remote_turn_deduplicates_and_rechecks_projection():
     agent = RemoteAgent(link, SimpleNamespace(run_remote=decide))
     agent.start()
     try:
-        snapshot = {"room_id": "aaaaaaaaaaaaaaaa", "status": "playing", "viewer_role": "player",
-                    "seat": 0, "chair_epoch": 2, "version": 1, "view": {"kind": "uno", "you": 0},
-                    "turn": {"seat": 0, "phase": "active", "turn_id": 7, "deadline": time.time() + 3}}
-        link.update({**snapshot, "view": {"kind": "uno", "you": 1}})
+        snapshot = {"room_id": room, "status": "playing", "viewer_role": "player",
+                    "seat": 0, "chair_epoch": 2, "version": 1,
+                    "chairs": [{"seat": 0, "occupied": True, "profile": {"identity_id": role.uid, "kind": "agent"}}],
+                    "view": {"kind": "uno", "you": 0, "card": "old"},
+                    "turn": {"seat": 0, "phase": "active", "turn_id": 7, "deadline": time.time() + 60}}
+        link._set_room(role, {**snapshot, "view": {"kind": "uno", "you": 1}})
         assert not agent._tasks
-        link.update(snapshot)
+        link._set_room(role, snapshot)
         await asyncio.wait_for(started.wait(), 1)
         reminder = deepcopy(snapshot)
         reminder["turn"]["phase"] = "reminder"
-        link.update(reminder)
+        link._set_room(role, reminder)
         assert len(agent._tasks) == 1 and not cancelled.is_set()
-        link.update(None)
+        link._set_room(role, None)
         await asyncio.wait_for(cancelled.wait(), 1)
         started.clear()
-        link.update(snapshot)
+        newer = {**snapshot, "version": 2, "view": {**snapshot["view"], "card": "new"}}
+        async with role.token_lock:
+            link._set_room(role, snapshot)
+            await asyncio.wait_for(waiting_for_auth.wait(), 1)
+            assert started.is_set() and decisions == ["old", "old"] and not writes
+            link._set_room(role, newer)
+        await asyncio.wait_for(dispatched.wait(), 1)
+        assert decisions == ["old", "old", "new"]
+        assert writes == [{"seat": 0, "expected_chair_epoch": 2, "turn_id": 7, "expected_version": 2,
+                           "action": {"type": "move", "move": "draw"}}]
+
+        cancelled.clear()
+        link._set_room(role, None)
+        await asyncio.wait_for(cancelled.wait(), 1)
+        started.clear()
+        link._set_room(role, newer)
         assert agent._task is None and not started.is_set()
     finally:
         await agent.close()
-    assert link.callback is None and not agent._tasks
+    assert not link._callbacks["agent"] and not agent._tasks
 
 
 async def _plugin(kira, tmp_path, monkeypatch, provider):

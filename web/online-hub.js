@@ -17,10 +17,10 @@
  *   POST /online/agent/control，浏览器永远拿不到 agent 的会话凭据。
  */
 
-import { hostApi } from "./shared/api.js?v=k13";
+import { hostApi } from "./shared/api.js?v=k15";
 import { toast } from "./shared/toast.js";
-import { GAME_NAMES } from "./shared/matches.js?v=k13";
-import { ensureGameSheets, loadGameModule } from "./games/registry.js?v=k13";
+import { GAME_NAMES } from "./shared/matches.js?v=k15";
+import { ensureGameSheets, loadGameModule } from "./games/registry.js?v=k15";
 import { confettiBurst } from "./shared/confetti.js";
 import {
   BOARD_KINDS,
@@ -52,7 +52,7 @@ import {
   seatLayout,
   stateLabel,
   waitingReadiness,
-} from "./shared/online-core.js?v=k14";
+} from "./shared/online-core.js?v=k15";
 
 const $ = (id) => document.getElementById(id);
 

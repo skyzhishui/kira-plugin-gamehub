@@ -6,7 +6,6 @@ import asyncio
 import json
 import math
 import time
-from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
@@ -140,6 +139,10 @@ class _Grant:
     version: int
     kind: str
 
+    @property
+    def revision(self) -> tuple[int, int, int]:
+        return self.turn_id, self.epoch, self.version
+
     @classmethod
     def read(cls, room: dict | None) -> _Grant | None:
         if not room or room.get("status") != "playing" or room.get("viewer_role") != "player":
@@ -172,9 +175,9 @@ class RemoteAgent:
         self._current: _Grant | None = None
         self._task: asyncio.Task | None = None
         self._tasks: set[asyncio.Task] = set()
-        # The authority's turn IDs increase in each room. Authorization can
-        # change during the same turn, so track the chair epoch as well.
-        self._attempted: OrderedDict[str, tuple[int, int]] = OrderedDict()
+        # Fence writes, not interrupted decisions. A turn can acquire a new
+        # CAS version without changing chair or turn.
+        self._dispatched: dict[str, tuple[int, int, int]] = {}
 
     def start(self) -> None:
         if self._closed or self._unsubscribe is not None:
@@ -194,7 +197,7 @@ class RemoteAgent:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
         self._task = self._current = None
-        self._attempted.clear()
+        self._dispatched.clear()
 
     def _waiting_room(self) -> str:
         if self._closed:
@@ -237,12 +240,8 @@ class RemoteAgent:
         if self._task is not None and not self._task.done():
             self._task.cancel()
         self._current, self._task = grant, None
-        if grant is None or (grant.turn_id, grant.epoch) <= self._attempted.get(grant.room, (-1, -1)):
+        if grant is None or grant.revision <= self._dispatched.get(grant.room, (-1, -1, -1)):
             return
-        self._attempted[grant.room] = grant.turn_id, grant.epoch
-        self._attempted.move_to_end(grant.room)
-        if len(self._attempted) > 256:
-            self._attempted.popitem(last=False)
         self._task = self._spawn(self._play(grant), "gamehub-online-agent-turn")
 
     def _spawn(self, coro: Coroutine[Any, Any, None], name: str) -> asyncio.Task:
@@ -258,16 +257,28 @@ class RemoteAgent:
         return room if room is not None and self._link.agent_move_mode(room) and _Grant.read(room) == grant else None
 
     async def _play(self, grant: _Grant) -> None:
+        can_submit = True
+
         def read_view() -> dict | None:
             room = self._fresh_room(grant)
             return room["view"] if room is not None else None
 
+        def mark_dispatched() -> None:
+            # The same projection can return after a reconnect, but only its
+            # new decision is authorized to submit it.
+            if self._closed or self._current is not grant:
+                raise OnlineError("stale_turn", 409)
+            self._dispatched[grant.room] = grant.revision
+
         async def submit(move: str) -> str:
-            if self._fresh_room(grant) is None:
+            nonlocal can_submit
+            if not can_submit or self._fresh_room(grant) is None:
                 return "stale"
+            can_submit = False
             try:
                 result = await self._link.command(
                     "room.action", room=grant.room, kind="agent", rid=uuid4().hex, own_agent_move=True,
+                    on_agent_dispatch=mark_dispatched,
                     payload={"seat": grant.seat, "expected_chair_epoch": grant.epoch,
                              "turn_id": grant.turn_id, "expected_version": grant.version,
                              "action": {"type": "move", "move": move}},
@@ -275,7 +286,8 @@ class RemoteAgent:
             except OnlineError as exc:
                 # Only a definitive legality rejection is safe to correct.
                 # A lost response could mean the server already committed.
-                return "illegal" if exc.code == "illegal_move" else "stale"
+                can_submit = exc.code == "illegal_move"
+                return "illegal" if can_submit else "stale"
             except Exception:
                 logger.warning("GameHub online agent submission failed")
                 return "stale"
