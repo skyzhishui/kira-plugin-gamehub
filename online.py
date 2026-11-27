@@ -67,6 +67,7 @@ _LOBBY_REFERENCES = 512
 _CHAT_BYTES = 128 * 1024
 _ROOM_DENIED = {"not_in_room", "room_not_found", "forbidden"}
 _LIVE = {"waiting", "starting", "playing"}
+_TERMINAL = {"settled", "archived", "abandoned"}
 _PUBLIC_COMMANDS = {"spectate.subscribe", "spectate.unsubscribe", "room.chat.history", "room.delegate", "room.takeover"}
 _PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
 _BLOCK = tuple(map(ipaddress.ip_network, (
@@ -1578,15 +1579,17 @@ class OnlineLink:
                     if role.socket is not None:
                         with suppress(ClientError, OSError, asyncio.TimeoutError):
                             await asyncio.wait_for(role.socket.close(), 2)
-        elif typ == "room.leave" and room == role.room_id:
-            # A successful leave response already means this identity no longer
-            # holds the room. The authority releases every member when a match
-            # settles, so a post-match leave reports left=false rather than
-            # left=true; that is still a successful exit and must clear the
-            # cached terminal room so the page can return to the lobby.
-            role.room_id = None
-            role.admitted_room = None
-            role.admission_kind = None
-            role.chat_replay = None
-            self._set_room(role, None)
+        elif (typ == "room.leave" and room == role.room_id
+              and result.get("room_id", room) == room):
+            # The authority releases every member when a match settles, so a
+            # post-match leave reports left=false even though the cached room
+            # is terminal. Exit then too, but keep a live match in progress:
+            # left=false there only means this identity is not seated, and
+            # clearing would desync the client from the authority.
+            if result.get("left") is True or (role.room or {}).get("status") in _TERMINAL:
+                role.room_id = None
+                role.admitted_room = None
+                role.admission_kind = None
+                role.chat_replay = None
+                self._set_room(role, None)
         return result
