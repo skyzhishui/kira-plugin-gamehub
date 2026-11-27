@@ -66,6 +66,7 @@ const $ = (id) => document.getElementById(id);
 let onlineReqSeq = 0;
 let onlineLastCmdSeq = 0;
 let onlineSession = 0;
+let lobbyComposeRevision = 0; // 任何编辑或新发送都会使旧发送的失败回填失效。
 let renderedOnlineContext = "";
 let onlineRenderDeferred = false;
 
@@ -258,6 +259,13 @@ function syncInstallationSeats(rooms) {
 
 /** 只在接受快照之后更新占席状态；旧后端未返回字段，不代表没有占席。 */
 function adoptOnline(raw, next = normalizeOnlineState(raw)) {
+  const prev = ONLINE.data;
+  const oldUid = prev?.profiles?.human?.identity_id;
+  const newUid = next.profiles?.human?.identity_id;
+  if ((prev?.configured && !next.configured) || (oldUid && newUid && oldUid !== newUid)
+      || (prev?.base_url && next.base_url && prev.base_url !== next.base_url)) {
+    ++lobbyComposeRevision;
+  }
   ONLINE.data = next;
   if (Array.isArray(raw?.installation_seated_rooms)) {
     syncInstallationSeats(next.installationSeatedRooms);
@@ -860,7 +868,11 @@ function lobbyComposer() {
     const clear = el("button", "attach-clear", "×");
     clear.type = "button";
     clear.setAttribute("aria-label", "取消引用");
-    clear.addEventListener("click", () => { ONLINE.lobbyReply = null; renderOnline(); });
+    clear.addEventListener("click", () => {
+      ++lobbyComposeRevision;
+      ONLINE.lobbyReply = null;
+      renderOnline();
+    });
     reply.appendChild(clear);
     wrap.appendChild(reply);
   }
@@ -876,6 +888,7 @@ function lobbyComposer() {
       clear.type = "button";
       clear.setAttribute("aria-label", `移除 @${label || ""}`);
       clear.addEventListener("click", () => {
+        ++lobbyComposeRevision;
         ONLINE.lobbyMentions = ONLINE.lobbyMentions.filter((item) => item.identity_id !== m.identity_id);
         renderOnline();
       });
@@ -901,7 +914,11 @@ function lobbyComposer() {
   send.disabled = disabled;
   send.addEventListener("click", () => sendLobbyChat(input));
   input.addEventListener("keydown", (e) => onComposerKey(e, input));
-  input.addEventListener("input", () => { ONLINE.lobbyDraft = input.value; onComposerInput(input); });
+  input.addEventListener("input", () => {
+    ++lobbyComposeRevision;
+    ONLINE.lobbyDraft = input.value;
+    onComposerInput(input);
+  });
   input.value = ONLINE.lobbyDraft || "";
   input.addEventListener("blur", () => {
     const open = ONLINE.lobbyMention;
@@ -940,6 +957,7 @@ function onComposerKey(e, input) {
     return;
   }
   if (e.key === "Backspace" && !input.value && ONLINE.lobbyMentions.length) {
+    ++lobbyComposeRevision;
     ONLINE.lobbyMentions = ONLINE.lobbyMentions.slice(0, -1);
     renderOnline();
   }
@@ -1039,6 +1057,7 @@ function pickMentionByIndex(input, index) {
 
 function pickMention(person, input = document.querySelector("#online-lobby .compose-input")) {
   if (!person || !person.identity_id) return;
+  ++lobbyComposeRevision;
   if (!ONLINE.lobbyMentions.some((m) => m.identity_id === person.identity_id)) {
     ONLINE.lobbyMentions.push({ identity_id: person.identity_id, display: person.display, kind: person.kind });
   }
@@ -1123,6 +1142,7 @@ function openChatMenu(row, line, x, y) {
       onPick: () => {
         // 没有 msg_id 的旧行无法被权威复核，宁可不发假引用。
         if (!line.msgId) { toast("这条消息来自旧版本，暂不支持引用", "error"); return; }
+        ++lobbyComposeRevision;
         ONLINE.lobbyReply = {
           msgId: line.msgId,
           seq: line.seq,
@@ -1140,10 +1160,10 @@ function openChatMenu(row, line, x, y) {
         if (!input) return;
         const caret = input.selectionStart == null ? input.value.length : input.selectionStart;
         const needsSpace = caret > 0 && !/\s$/.test(input.value.slice(0, caret));
+        ++lobbyComposeRevision;
         input.value = `${input.value.slice(0, caret)}${needsSpace ? " " : ""}@${input.value.slice(caret)}`;
         ONLINE.lobbyDraft = input.value;
         const pos = caret + (needsSpace ? 1 : 0) + 1;
-        ONLINE.lobbyDraft = input.value;
         input.setSelectionRange(pos, pos);
         openMentionPop(input, "");
       },
@@ -1230,7 +1250,8 @@ function focusLobbyComposer() {
 
 /** 发送大厅聊天：没引用/@ 时载荷与历史逐字节相同；失败把草稿/引用/@ 一起放回。 */
 async function sendLobbyChat(input) {
-  const text = String(input.value || "").trim();
+  if (input !== document.querySelector("#online-lobby .compose-input")) return;
+  const text = ONLINE.lobbyDraft.trim();
   if (!text || !ONLINE.data || !ONLINE.data.writable) return;
   const online = new Set(lobbyPeople().map((p) => p.identity_id));
   const dropped = ONLINE.lobbyMentions.filter((m) => !online.has(m.identity_id));
@@ -1238,19 +1259,19 @@ async function sendLobbyChat(input) {
   if (dropped.length) toast("有人已离开大厅，已移除对应的 @", "error");
   const quote = ONLINE.lobbyReply;
   const payload = chatPayload({ text, mentions, quote });
+  const session = onlineSession;
+  const revision = ++lobbyComposeRevision;
   input.value = "";
   ONLINE.lobbyDraft = "";
   ONLINE.lobbyReply = null;
   ONLINE.lobbyMentions = [];
   closeMentionPop();
   closeChatMenu();
-  const session = onlineSession;
+  renderOnline();
   const result = await onlineCommand(ONLINE_COMMAND.lobbyChat, { payload });
-  if (session !== onlineSession) return;
-  if (!result.ok) {
-    // 慢网失败时用户可能已经重新输入：只把原话放回空输入框，绝不覆盖新内容。
-    if (!input.value.trim()) input.value = text;
-    ONLINE.lobbyDraft = input.value;
+  if (!result.ok && session === onlineSession && revision === lobbyComposeRevision) {
+    // 输入框可能已被轮询换掉：只恢复当前会话中尚未被编辑的草稿。
+    ONLINE.lobbyDraft = text;
     ONLINE.lobbyReply = quote;
     ONLINE.lobbyMentions = mentions;
     renderOnline();
@@ -1458,15 +1479,15 @@ function rosterRow(person) {
 }
 
 function mentionFromRoster(person) {
-  if (!ONLINE.data || !ONLINE.data.writable) return;
+  if (!ONLINE.data || !ONLINE.data.writable || !person?.identity_id) return;
+  ++lobbyComposeRevision;
   if (!ONLINE.lobbyMentions.some((m) => m.identity_id === person.identity_id)) {
     ONLINE.lobbyMentions.push({ identity_id: person.identity_id, display: person.display, kind: person.kind });
   }
-  const label = personLabel(person, sharedDisplayNames(lobbyPeople()));
   const input = document.querySelector("#online-lobby .compose-input");
   if (input) {
     const prefix = input.value && !/\s$/.test(input.value) ? " " : "";
-    input.value = `${input.value}${prefix}@${label} `;
+    input.value = `${input.value}${prefix}@${person.display} `;
     ONLINE.lobbyDraft = input.value;
   }
   renderOnline();
@@ -3226,10 +3247,10 @@ function captureOnlineDraft() {
   }
   const wrap = active.closest(".online-compose");
   if (!wrap || !wrap.closest("#online-hall")) return null;
+  const lobby = !!wrap.closest("#online-lobby");
   return {
-    value: active.value,
+    value: lobby ? ONLINE.lobbyDraft : active.value,
     room: !!wrap.closest("#online-room"),
-    lobby: !!wrap.closest("#online-lobby"),
     start: active.selectionStart,
     end: active.selectionEnd,
   };
@@ -3251,7 +3272,6 @@ function restoreOnlineDraft(draft) {
     return;
   }
   const scope = draft.room ? "#online-room" : "#online-lobby";
-  if (draft.lobby) ONLINE.lobbyDraft = draft.value;
   const input = document.querySelector(`${scope} .online-compose input`);
   if (!input || input.disabled) return;
   input.value = draft.value;

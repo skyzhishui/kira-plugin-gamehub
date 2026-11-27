@@ -16,12 +16,19 @@ const reply = (data) => ({ ok: true, json: async () => ({ ok: true, data }) });
 async function setup(t) {
   const card = { dataset: {}, classList: { remove() {} } };
   const panel = { classList: { contains: () => true } };
-  const element = () => ({ children: [], setAttribute() {}, appendChild(n) { this.children.push(n); } });
+  const element = () => {
+    const listeners = new Map();
+    return { children: [], dataset: {}, style: {}, setAttribute() {}, focus() {},
+      getBoundingClientRect: () => ({ width: 0, height: 0 }), querySelector: () => null,
+      appendChild(n) { this.children.push(n); }, addEventListener(type, fn) { listeners.set(type, fn); },
+      fire(type) { return listeners.get(type)?.(); } };
+  };
   const nodes = { online: card, "panel-online": panel };
   const document = {
     body: element(), createElement: element,
     getElementById: (id) => nodes[id] ?? null,
-    querySelector: () => null,
+    querySelector: (selector) => ["#online-lobby .compose-input", "#online-lobby .online-compose input"].includes(selector)
+      ? nodes.composer ?? null : null,
   };
   globalThis.document = document;
   globalThis.window = { confirm: () => true };
@@ -38,7 +45,8 @@ async function setup(t) {
   t.mock.method(globalThis, "clearTimeout", (id) => timers.delete(id));
   const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Unexpected fetch"); });
   // Exercise the real controller without exposing its internals in the browser module.
-  const code = `${source}\nexport { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, pickMention, closeChatMenu };\n// ${t.name}`;
+  const code = `${source}\nexport { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, pickMention, closeChatMenu,
+    lobbyComposer, mentionFromRoster, openChatMenu };\n// ${t.name}`;
   const hub = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
   return { ...hub, fetch, nodes, timers };
 }
@@ -140,6 +148,122 @@ test("mention insertion preserves dollar sequences, the draft suffix, and the ca
   assert.deepEqual(ONLINE.lobbyMentions, [person]);
   assert.equal(input.selectionStart, prefix.length);
   assert.equal(input.selectionEnd, prefix.length);
+});
+
+const sameName = ["id_first_AAAA", "id_second_BBBB"].map((identity_id) => ({
+  identity_id, display: "Same Name", kind: "human",
+}));
+const chatLobby = { configured: true, connected: true, lobby: { roster: sameName } };
+const declined = () => ({ ok: false, status: 409, json: async () => ({ ok: false, code: "invalid_quote" }) });
+const quoted = (seq) => ({ msgId: `m-${String(seq).padStart(16, "0")}`, seq, text: `line ${seq}`, display: "Author" });
+
+async function chatSetup(t) {
+  const hub = await setup(t);
+  hub.fetch.mock.mockImplementationOnce(async () => reply(chatLobby));
+  await hub.loadOnline();
+  const mountComposer = () => {
+    const wrapper = hub.lobbyComposer();
+    const [input, send] = wrapper.children.at(-1).children;
+    hub.nodes.composer = input;
+    return { wrapper, input, send: () => send.fire("click"), type(value) { input.value = value; input.fire("input"); } };
+  };
+  const chooseQuote = (line) => {
+    const menus = globalThis.document.body.children;
+    globalThis.document.addEventListener = globalThis.document.removeEventListener = () => {};
+    globalThis.window.addEventListener = globalThis.window.removeEventListener = () => {};
+    hub.openChatMenu({}, line, 0, 0);
+    menus.at(-1).children[0].fire("click");
+  };
+  const deferSend = (composer) => {
+    let finish;
+    hub.fetch.mock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const pending = composer.send();
+    return { pending, finish };
+  };
+  return { ...hub, mountComposer, chooseQuote, deferSend };
+}
+
+test("a failed send restores an untouched draft and attachments into the rebuilt composer", async (t) => {
+  const { ONLINE, mountComposer, chooseQuote, deferSend, mentionFromRoster, nodes } = await chatSetup(t);
+  const original = mountComposer();
+  original.type("first");
+  chooseQuote(quoted(1));
+  mentionFromRoster(sameName[0]);
+  const { pending, finish } = deferSend(original);
+  const current = mountComposer();
+  assert.equal(current.input.value, "");
+  globalThis.document.activeElement = current.input;
+  current.input.closest = () => ({ closest: (selector) => selector !== "#online-room" });
+  // Let the actual focus/draft restoration run against the active, rebuilt input.
+  nodes["panel-online"].classList.contains = () => false;
+  nodes.online.dataset.state = "not rendered";
+  finish(declined());
+  await pending;
+  assert.equal(original.input.value, ""); // The old node is never used for recovery.
+  assert.equal(ONLINE.lobbyReply.msgId, quoted(1).msgId);
+  assert.deepEqual(ONLINE.lobbyMentions, [sameName[0]]);
+  assert.equal(current.input.value, "first @Same Name");
+  assert.equal(mountComposer().input.value, "first @Same Name");
+  assert.equal(nodes.online.dataset.state, "ok");
+});
+
+test("a failed send preserves newer text, quote, and mentions after the composer is replaced", async (t) => {
+  const { ONLINE, mountComposer, chooseQuote, deferSend, mentionFromRoster } = await chatSetup(t);
+  const original = mountComposer();
+  original.type("old message");
+  chooseQuote(quoted(1));
+  mentionFromRoster(sameName[0]);
+  const { pending, finish } = deferSend(original);
+  const current = mountComposer();
+  current.type("new message");
+  chooseQuote(quoted(2));
+  mentionFromRoster(sameName[1]);
+  finish(declined());
+  await pending;
+  assert.equal(current.input.value, "new message @Same Name ");
+  assert.equal(mountComposer().input.value, current.input.value);
+  assert.equal(ONLINE.lobbyReply.msgId, quoted(2).msgId);
+  assert.deepEqual(ONLINE.lobbyMentions, [sameName[1]]);
+});
+
+test("older failures cannot restore a draft over a newer send or into an untouched new session", async (t) => {
+  const { ONLINE, mountComposer, deferSend, fetch, forgetOnline, loadOnline } = await chatSetup(t);
+  const first = mountComposer();
+  first.type("first");
+  const old = deferSend(first);
+  const second = mountComposer();
+  second.type("second");
+  const newer = deferSend(second);
+  old.finish(declined());
+  await old.pending;
+  assert.equal(ONLINE.lobbyDraft, "");
+
+  const offline = { configured: false, connected: false };
+  fetch.mock.mockImplementationOnce(async () => reply(offline));
+  fetch.mock.mockImplementationOnce(async () => reply(offline));
+  await forgetOnline();
+  fetch.mock.mockImplementationOnce(async () => reply(chatLobby));
+  await loadOnline();
+  newer.finish(declined());
+  await newer.pending;
+  assert.equal(mountComposer().input.value, "");
+});
+
+test("same-name roster mentions put raw names in the body and keep distinct chips and identity in the request", async (t) => {
+  const { fetch, mountComposer, mentionFromRoster } = await chatSetup(t);
+  const composer = mountComposer();
+  composer.type("hello");
+  for (const person of sameName) mentionFromRoster(person);
+  const rebuilt = mountComposer();
+  assert.equal(rebuilt.input.value, "hello @Same Name @Same Name ");
+  const chips = rebuilt.wrapper.children[0].children;
+  assert.deepEqual(chips.map((chip) => [chip.textContent, chip.dataset.uid]), [
+    ["@Same Name · AAAA", sameName[0].identity_id], ["@Same Name · BBBB", sameName[1].identity_id],
+  ]);
+  fetch.mock.mockImplementationOnce(async () => declined());
+  await rebuilt.send();
+  const { payload } = JSON.parse(fetch.mock.calls.at(-1).arguments[1].body);
+  assert.deepEqual(payload, { text: "hello @Same Name @Same Name", mentions: sameName.map(({ identity_id }) => ({ identity_id })) });
 });
 
 test("polling keeps the lobby menu for ordinary updates and renders them when it is dismissed", async (t) => {
