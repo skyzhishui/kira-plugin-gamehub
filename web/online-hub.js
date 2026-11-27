@@ -2589,7 +2589,7 @@ function preserveRoomUi(body, roomId) {
     ONLINE.roomScroll.set(roomId, { top: chat.scrollTop, atBottom });
   }
   const input = body.querySelector(".online-compose input");
-  if (input) {
+  if (input && typeof input.value === "string") {
     ONLINE.roomDraft = input.value;
     ONLINE.roomFocus = document.activeElement === input;
   }
@@ -2704,11 +2704,14 @@ function renderRoom(slot, room) {
     body = shell.body;
   } else {
     removeRoomShell();
+    // 旧 body 一旦脱离 DOM 就量不到草稿/滚动位置：先量再清空。
+    const previous = slot.firstChild && slot.firstChild.className === "online-room-body" ? slot.firstChild : null;
+    preserveRoomUi(previous, room.id);
     slot.textContent = "";
     body = el("div", "online-room-body");
     slot.appendChild(body);
   }
-  preserveRoomUi(body, room.id);
+  if (playing) preserveRoomUi(body, room.id);
   body.textContent = "";
 
   const grid = el("div", "hall-grid room-grid");
@@ -3488,11 +3491,14 @@ async function sendChat(input, type, room = "") {
   if (!text) return;
   input.value = "";
   ONLINE.roomDraft = "";
+  const session = onlineSession;
+  const revision = ++lobbyComposeRevision;
   const result = await onlineCommand(type, { room, payload: { text } });
-  // 发失败把话放回去，但慢网期间用户已经重新输入时不要覆盖新内容。
-  if (!result.ok) {
-    if (!input.value.trim()) input.value = text;
-    ONLINE.roomDraft = input.value;
+  // 发失败把话放回去：只恢复当前会话里没被重新编辑/重发过的草稿，
+  // 旧输入框可能已被轮询重建，绝不回读它。
+  if (!result.ok && session === onlineSession && revision === lobbyComposeRevision) {
+    ONLINE.roomDraft = text;
+    renderOnline();
   }
 }
 
@@ -3503,6 +3509,7 @@ function resetOnlineSession() {
   onlineLastCmdSeq = ++onlineReqSeq;
   ONLINE.lastApplied = null;
   ONLINE.agentControlBusy = "";
+  ONLINE.unsupported = {}; // 换服/换账号后重新探测能力，不把旧服务端的结论带到新会话
   syncInstallationSeats([]);
   resetOnlineChatState();
 }

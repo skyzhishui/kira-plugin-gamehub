@@ -14,16 +14,29 @@ const snapshot = (version, seq, rooms = [room]) => ({
 const reply = (data) => ({ ok: true, json: async () => ({ ok: true, data }) });
 
 async function setup(t) {
-  const card = { dataset: {}, classList: { remove() {} } };
-  const panel = { classList: { contains: () => true } };
+  const card = { dataset: {}, classList: { remove() {}, toggle() {} } };
+  const panel = { classList: { contains: () => true, toggle() {} } };
   const element = () => {
     const listeners = new Map();
+    const classes = new Set();
     return { children: [], dataset: {}, style: {}, setAttribute() {}, focus() {},
-      getBoundingClientRect: () => ({ width: 0, height: 0 }), querySelector: () => null,
+      classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c),
+        contains: (c) => classes.has(c), toggle: (c, on = !classes.has(c)) => (on ? classes.add(c) : classes.delete(c)) },
+      getBoundingClientRect: () => ({ width: 0, height: 0 }),
+      querySelector(selector) {
+        // 只认房间重绘用到的两个选择器，其余交给用例自挂
+        if (selector === ".online-chat") return this.children.find((n) => n.className === "online-chat") ?? null;
+        if (selector === ".online-compose input") return this.children.find((n) => n.className === "online-compose")?.querySelector("input") ?? null;
+        return this.ownerQuery?.(selector) ?? null;
+      },
       get isConnected() { return this.parent === globalThis.document?.body; },
       get firstElementChild() { return this.children[0]; },
+      get firstChild() { return this.children[0] ?? null; },
       remove() { if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; },
-      appendChild(n) { n.parent = this; this.children.push(n); }, addEventListener(type, fn) { listeners.set(type, fn); },
+      appendChild(n) { n.parent = this; this.children.push(n); },
+      prepend(n) { n.parent = this; this.children.unshift(n); },
+      insertBefore(n, ref) { n.parent = this; this.children.splice(Math.max(0, this.children.indexOf(ref)), 0, n); },
+      addEventListener(type, fn) { listeners.set(type, fn); },
       fire(type) { return listeners.get(type)?.(); } };
   };
   const nodes = { online: card, "panel-online": panel };
@@ -49,7 +62,7 @@ async function setup(t) {
   const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Unexpected fetch"); });
   // Exercise the real controller without exposing its internals in the browser module.
   const code = `${source}\nexport { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, pickMention, closeChatMenu,
-    lobbyComposer, mentionFromRoster, openChatMenu, publishAgentAvatar, resignButton };\n// ${t.name}`;
+    lobbyComposer, mentionFromRoster, openChatMenu, publishAgentAvatar, resignButton, sendChat, renderRoom };\n// ${t.name}`;
   const hub = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
   const toasts = () => document.body.children.find((node) => node.className === "toast-root")?.children ?? [];
   return { ...hub, fetch, nodes, timers, toasts };
@@ -389,4 +402,72 @@ test("lobby overlays cannot hide polled disconnection, room transitions, or acco
     assert.equal(menu.cleanup.mock.callCount(), 1);
     assert.equal(nodes.online.dataset.state, state);
   }
+});
+
+const roomState = (status, version, seq) => ({
+  configured: true, connected: true, writable: true,
+  room: { room_id: room, kind: "gomoku", status, version, seq, chat: [], seat: null, host_identity: "id_host" },
+});
+
+test("a failed room chat keeps a newer draft and never rereads the rebuilt input", async (t) => {
+  const { ONLINE, loadOnline, sendChat, fetch } = await setup(t);
+  fetch.mock.mockImplementationOnce(async () => reply(roomState("waiting", 3, 5)));
+  await loadOnline();
+  ONLINE.data.writable = true; // 房间命令的入口闸门；回执本身仍走 mock fetch
+  ONLINE.historyTried.add(room); // 跳过首帧的自动回填，让 mock fetch 只服务聊天回执
+  const deferred = () => {
+    const gate = Promise.withResolvers();
+    fetch.mock.mockImplementationOnce(() => gate.promise);
+    return gate.resolve;
+  };
+  const settle = deferred();
+  const pending = sendChat({ value: "", trim: () => "" }, "room.chat", room);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ONLINE.roomDraft, "");
+  ONLINE.roomDraft = "newer text"; // 请求在途时用户在新输入框里继续打字
+  settle(declined());
+  assert.equal(await pending, undefined);
+  assert.equal(ONLINE.roomDraft, "newer text", "失败回执不覆盖更新的草稿");
+
+  const untouched = deferred();
+  const retry = sendChat({ value: "lost words", trim: () => "lost words" }, "room.chat", room);
+  await new Promise((resolve) => setImmediate(resolve));
+  untouched(declined());
+  await retry;
+  assert.equal(ONLINE.roomDraft, "lost words", "失败后把没发出去的话放回会话草稿");
+});
+
+test("waiting-room chat redraws keep the draft and scroll of the live room body", async (t) => {
+  const { ONLINE, renderRoom } = await setup(t);
+  ONLINE.historyTried.add(room); // 跳过首帧自动回填（否则会去拉聊天历史）
+  const roomView = { id: room, kind: "gomoku", status: "waiting", version: 3, seq: 5,
+    seats: [], participants: [], chat: [], chatSeq: 0, chatTruncated: false, seat: null,
+    viewerRole: "spectator", host: "id_host", delegated: false, chairEpoch: null, turn: null, outcome: null, notice: null };
+  const lobby = { roster: [], rooms: [{ id: room, kind: "gomoku", status: "waiting", title: "" }], events: [] };
+  ONLINE.data = { configured: true, connected: true, writable: true, profiles: { human: null, agent: null },
+    lobby, room: roomView, spectatorRoom: null, agentRoom: null, installationSeatedRooms: [] };
+  const slot = globalThis.document.createElement("div");
+  const body = globalThis.document.createElement("div");
+  body.className = "online-room-body";
+  slot.appendChild(body);
+  const compose = globalThis.document.createElement("div");
+  compose.className = "online-compose";
+  const input = globalThis.document.createElement("input");
+  input.value = "half typed";
+  compose.appendChild(input);
+  compose.querySelector = (selector) => (selector === "input" ? input : null);
+  const chat = globalThis.document.createElement("div");
+  chat.className = "online-chat";
+  chat.scrollTop = 40; chat.scrollHeight = 400; chat.clientHeight = 300;
+  body.appendChild(compose);
+  body.appendChild(chat);
+  // 首帧：槽里已有的旧 body 被替换，替换前先量草稿/滚动
+  renderRoom(slot, roomView);
+  assert.equal(ONLINE.roomDraft, "half typed", "首帧重绘前先量旧 body 的草稿");
+  assert.deepEqual(ONLINE.roomScroll.get(room), { top: 40, atBottom: false });
+
+  // 等待房又收到一条聊天：帧签名变化触发重绘，草稿/滚动来自上一帧的 DOM
+  const next = { ...roomView, chatSeq: 1, chat: [{ seq: 1, kind: "human", display: "A", text: "hi" }] };
+  renderRoom(slot, next);
+  assert.equal(ONLINE.roomDraft, "half typed", "后续重绘也不丢草稿");
 });
