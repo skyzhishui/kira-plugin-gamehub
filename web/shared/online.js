@@ -611,8 +611,12 @@ export function roomFrameKey(room) {
 
 /**
  * 单调守卫：同一房间的版本/帧序号回退时丢弃这一帧。
- * 换房（room id 不同）或回到大厅时不算回退；服务端重启后 seq 可能归零，
- * 所以只拦「同房、且新帧比已应用帧更旧」的情况。
+ * 换房（room id 不同）或回到大厅时不算回退，所以只拦「同房、且新帧比已应用帧更旧」的情况。
+ *
+ * 注意：权威服务重启会从快照恢复内存态，房间 version 可能回落到更早的值，
+ * 而 rooms.seq 是持久化自增的、不会倒退。宿主据此判断「重启换权威」并接受该帧
+ * （两仓 hub 的 `authorityRestarted` 与 hub 侧同构）；
+ * 本函数只做纯粹的单调比较，不处理重启。
  */
 export function staleRoomFrame(prev, next) {
   if (!prev || !next || !prev.roomId || prev.roomId !== next.roomId) return false;
