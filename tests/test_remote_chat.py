@@ -10,7 +10,7 @@ import pytest
 from host.group_chat import _build_event, route_group_message
 from host.remote_chat import LobbyOrigin, OnlineChat, RoomScope
 from host.session import GAME_SID, LOBBY_SID, PAGE_USER_ID, adapter_info
-from online import OnlineLink, _Role
+from online import OnlineLink, _LOBBY_REFERENCES, _Role
 
 _ROOM = "a" * 16
 
@@ -181,3 +181,77 @@ async def test_lobby_publishes_each_consecutive_agent_mention(at, quote):
         assert plugin.ctx.event_bus.publish.await_count == seq - 1
         event = plugin.ctx.event_bus.publish.await_args.args[0]
         assert event.is_mentioned and event.message.message_id == payload["msg_id"]
+
+
+@pytest.mark.asyncio
+async def test_quote_only_wakes_for_own_live_human_reader_reference(tmp_path):
+    link = OnlineLink(tmp_path)
+    human, agent = (_Role(kind, uid, socket=SimpleNamespace(closed=False)) for kind, uid in
+                    [("human", "id_" + "h" * 22), ("agent", _AGENT[0])])
+    link._roles.update(human=human, agent=agent)
+    plugin = _Plugin(link)
+    publish = AsyncMock()
+    plugin.ctx = SimpleNamespace(event_bus=SimpleNamespace(publish=publish),
+                                 adapter_mgr=SimpleNamespace(get_adapter=lambda _: SimpleNamespace(info=adapter_info())))
+    link._on_lobby_chat = OnlineChat(plugin).lobby
+
+    def line(seq, *, uid=agent.uid, kind="agent", role="agent", **overrides):
+        sender = {"identity_id": uid, "kind": kind, "display": "Player"} if uid is not None else None
+        return {"msg_id": f"m-{seq:016d}", "seq": seq, "scope": {"type": "lobby", "id": "lobby"},
+                "visibility": "public", "sender": sender, "role": role, "text": "test", "mentions": [], **overrides}
+
+    async def snapshot(reader, seq, events=()):
+        await link._on_frame(reader, {"type": "lobby.state", "seq": seq,
+                                     "payload": {"seq": seq, "rooms": [], "roster": [], "events": list(events)}})
+        reader.ready.set()
+
+    async def live(reader, event, **frame):
+        await link._on_frame(reader, {"type": "lobby.chat", "seq": event["seq"], "payload": event, **frame})
+
+    async def quote(seq, original, *, quote_seq=None):
+        await live(agent, line(seq, uid="id_" + "r" * 22, kind="human", role="player",
+                               quote={"msg_id": original["msg_id"], "seq": original["seq"] if quote_seq is None else quote_seq}))
+
+    history = line(1)
+    await snapshot(human, 1, [history])
+    await snapshot(agent, 2, [history])
+    await live(human, line(2))  # Fresh only on the human stream, but predates the agent generation.
+    await quote(3, history)
+    await quote(4, line(2))
+    rejected = [(line(5, uid=None), {}), (line(6, kind="human", role="player"), {}),
+                (line(7, uid="id_" + "b" * 22), {}), (line(8, role="player"), {}),
+                (line(9, scope={"type": "room", "id": _ROOM}), {}), (line(10), {"room": _ROOM}),
+                (line(11), {"rid": "replay"}), (line(12, visibility="private"), {})]
+    for seq, (event, frame) in enumerate(rejected, 13):
+        await live(human, event, **frame)
+        await quote(seq, event)
+    publish.assert_not_awaited()
+
+    own = line(21)
+    await live(human, own)
+    assert not agent.lobby_sent
+    await quote(22, own, quote_seq=20)
+    publish.assert_not_awaited()
+    await quote(23, own)
+    publish.assert_awaited_once()
+    assert publish.await_args.args[0].is_mentioned
+
+    final = 23 + _LOBBY_REFERENCES
+    for seq in range(24, final + 1):
+        await live(human, line(seq))
+    assert link.lobby_reference(own["msg_id"], own=True) is None
+    last = line(final)
+    assert link.lobby_reference(last["msg_id"], own=True) == final
+    human.spectator_id = _ROOM
+    assert link.lobby_reference(last["msg_id"], own=True) is None
+    human.spectator_id = None
+    human.socket.closed = True
+    assert link.lobby_reference(last["msg_id"], own=True) is None
+    human.socket.closed = False
+    await snapshot(agent, final, [last])
+    assert link.lobby_reference(last["msg_id"], own=True) is None
+    fresh = line(final + 1)
+    await live(human, fresh)
+    assert link.lobby_reference(fresh["msg_id"], own=True) == final + 1
+    await snapshot(human, final + 1, [fresh])
+    assert link.lobby_reference(fresh["msg_id"], own=True) is None

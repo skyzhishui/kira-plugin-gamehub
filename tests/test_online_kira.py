@@ -80,6 +80,10 @@ async def test_browser_resign_payload_and_installation_error(kira, tmp_path):
         denied = await web.post(f"{url}/command", json={"type": "room.join", "room": room})
         assert denied.status_code == 409 and denied.json()["code"] == "installation_seated"
         assert all(word in denied.json()["error"] for word in ("观战", "接管", "代打"))
+        link.command.side_effect = kira.OnlineError("not_playing", 409)
+        rejected = await web.post(f"{url}/command", json=body)
+        assert (rejected.status_code, rejected.json()["code"]) == (409, "not_playing")
+        assert "进行中" in rejected.json()["error"]
 
 
 @pytest.mark.asyncio
@@ -140,6 +144,8 @@ async def test_live_single_installation_seat_and_out_of_turn_resign(kira, author
             assert settled["outcome"]["reason"] == "resign"
             assert (await web.get(url)).json()["data"]["installation_seated_rooms"] == []
             assert (await web.post(f"{url}/command", json=body)).json() == first.json()
+            denied = await web.post(f"{url}/command", json={**body, "rid": "live-resign-after-settlement"})
+            assert (denied.status_code, denied.json()["code"]) == (409, "not_playing")
     finally:
         await asyncio.gather(plugin._stop_online(), opponent._stop_online())
 

@@ -70,10 +70,12 @@ node tests/chrome-online.mjs      # 首页在线流程的 Chrome 模拟（在 we
   按 `room_id:kind` 复用，焦点、草稿和聊天滚动不被重置。
 - `normalizeRoom` 保留 frame `seq`；请求序号守卫丢弃命令前发出的在途 GET，
   同房版本/序号回退的帧不应用。
-- 对局中轮询 3s；隐藏的在线 tab 不重画大厅。
+- 对局中轮询 3s；隐藏的在线 tab 不重画大厅。聊天菜单和 @ 候选打开时仍会轮询，
+  普通更新等浮层关闭再重画；断线、换会话或切房时立即收起浮层并更新页面。
 - 座位从本人座位起环绕（两端结构对称，只有座号镜像），当前回合座位卡高亮并
   写「轮到你/出牌中」；UNO/斗地主都有回合胶囊与可见弃牌/最近动作。
 - 认输只在 `playing + viewer_role=player + 有席` 时出现，两步确认后发
   `room.resign`，载荷严格 `{seat, expected_chair_epoch}`；服务端无此能力时隐藏。
+  若已验证的玩家不在进行中的对局，认输请求返回 HTTP 409 `not_playing`。
 - `installation_seated_rooms` 只用于收起另一身份的「加入」/「让 AI 加入」；
   接管入口统一叫「换席」。

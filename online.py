@@ -88,7 +88,7 @@ _SERVER_ERRORS = {
     **dict.fromkeys(("room_not_found", "not_found"), 404),
     **dict.fromkeys(("stale_version", "stale_turn", "stale_epoch", "turn_expired", "seat_taken", "already_in_room",
                     "not_ready", "room_full", "session_conflict", "not_in_room", "rid_conflict", "room_not_joinable",
-                    "installation_seated"), 409),
+                    "installation_seated", "not_playing"), 409),
     "unauthorized": 401, "rate_limited": 413, "auth_rate_limited": 429, "spectator_rate_limited": 429,
     # The authority's transport limiter uses its own code and a 429 + Retry-After;
     # keep that distinct from the oversize `rate_limited` above.
@@ -484,10 +484,12 @@ class _Role:
     token_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: dict = field(default_factory=dict, repr=False)
     lobby_generation: str | None = None
+    lobby_snapshot_seq: int = -1
     lobby_seq: int = -1
     lobby_local_seq: int | None = None
     lobby_refs: OrderedDict[str, int] = field(default_factory=OrderedDict, repr=False)
     lobby_sent: OrderedDict[str, int] = field(default_factory=OrderedDict, repr=False)
+    lobby_sent_scope: tuple[str, str] | None = None  # Human reader's fallback is scoped to the agent connection.
     resign_receipts: OrderedDict[str, tuple[str, dict, dict]] = field(default_factory=OrderedDict, repr=False)
 
 
@@ -855,16 +857,24 @@ class OnlineLink:
                 and role.lobby_generation == generation and role.spectator_id is None)
 
     def lobby_reference(self, msg_id: str, *, own: bool = False) -> int | None:
-        if self.lobby_agent_scope() is None:
+        scope = self.lobby_agent_scope()
+        if scope is None:
             return None
         agent = self._roles["agent"]
         if own:
-            return agent.lobby_sent.get(msg_id)
+            seq = agent.lobby_sent.get(msg_id)
+            if seq is not None:
+                return seq
+            human = self._roles.get("human")
+            if (human is not None and human.lobby_sent_scope == scope and human.lobby_generation is not None
+                    and self.lobby_ingress_live("human", human.lobby_generation)):
+                return human.lobby_sent.get(msg_id)
+            return None
         seq = agent.lobby_refs.get(msg_id)
         if seq is not None or self._lobby is None:
             return seq
-        # The human reader can publish a local event before the agent reader
-        # catches up. Use its validated live reference for explicit output only.
+        # Explicit outbound quotes can also reference displayed lobby history.
+        # Never use this snapshot-backed lookup to classify an inbound trigger.
         return next((event["seq"] for event in reversed(self._lobby["events"])
                      if isinstance(event, dict) and event.get("msg_id") == msg_id
                      and event.get("visibility") == "public" and event.get("scope") == {"type": "lobby", "id": "lobby"}
@@ -934,8 +944,10 @@ class OnlineLink:
                 role.ready.clear()
                 role.socket = None
                 role.lobby_generation, role.lobby_seq, role.lobby_local_seq = None, -1, None
+                role.lobby_snapshot_seq = -1
                 role.lobby_refs.clear()
                 role.lobby_sent.clear()
+                role.lobby_sent_scope = None
                 if role.kind == "human":
                     self._lobby = None
                 role.spectator = None
@@ -1097,8 +1109,10 @@ class OnlineLink:
             if type(seq) is not int or not 0 <= seq < (1 << 63) or frame.get("seq") != seq:
                 raise OnlineError("remote_protocol", 502)
             role.lobby_generation, role.lobby_seq, role.lobby_local_seq = uuid4().hex, seq, None
+            role.lobby_snapshot_seq = seq
             role.lobby_refs.clear()
             role.lobby_sent.clear()
+            role.lobby_sent_scope = None
             if role.kind == "agent":
                 # History can resolve explicit outbound references but never arms a trigger.
                 for event in payload["events"][-_HISTORY:]:
@@ -1191,13 +1205,22 @@ class OnlineLink:
         sender = _roster_row(payload.get("sender"))
         if sender is None or payload.get("role") != ("agent" if sender["kind"] == "agent" else "player"):
             return
+        msg_id = payload["msg_id"]
         if role.kind == "agent":
-            msg_id = payload["msg_id"]
             self._remember_lobby_ref(role.lobby_refs, msg_id, seq)
             if sender["identity_id"] == role.uid and sender["kind"] == "agent":
                 # The authority broadcasts only committed messages; ACK carries only seq.
                 self._remember_lobby_ref(role.lobby_sent, msg_id, seq)
         if role.kind == "human":
+            # Only a validated live broadcast by this authenticated agent can
+            # serve as an own-message reference before the agent reader sees it.
+            scope = self.lobby_agent_scope()
+            if (scope is not None and sender["kind"] == "agent" and sender["identity_id"] == scope[0]
+                    and seq > self._roles["agent"].lobby_snapshot_seq):
+                if role.lobby_sent_scope != scope:
+                    role.lobby_sent.clear()
+                    role.lobby_sent_scope = scope
+                self._remember_lobby_ref(role.lobby_sent, msg_id, seq)
             if sender["kind"] != "human" or sender["identity_id"] != role.uid or role.lobby_local_seq != seq:
                 return
             role.lobby_local_seq = None
@@ -1446,16 +1469,23 @@ class OnlineLink:
         def may_send() -> None:
             current = self._current_room(role)
             if (role.spectator_id is not None or current is None or current["room_id"] != room
-                    or current.get("viewer_role") != "player" or current.get("status") != "playing"
+                    or current.get("viewer_role") != "player"
                     or (role.kind == "agent" and current.get("delegate") is True)
                     or type(current.get("seat")) is not int or type(current.get("chair_epoch")) is not int):
                 raise OnlineError("not_in_room", 409)
+            if current.get("status") != "playing":
+                raise OnlineError("not_playing", 409)
             if (current["seat"], current["chair_epoch"]) != (payload["seat"], payload["expected_chair_epoch"]):
                 raise OnlineError("stale_epoch", 409)
 
         may_send()
-        result = _clean_wire(await self._request(role, f"/v1/rooms/{room}/{_REST_WRITES['room.resign']}",
-                                                 body=payload, rid=rid, before_send=may_send))
+        try:
+            result = _clean_wire(await self._request(role, f"/v1/rooms/{room}/{_REST_WRITES['room.resign']}",
+                                                     body=payload, rid=rid, before_send=may_send))
+        except OnlineError as exc:
+            if exc.code == "room_not_joinable":  # The authority settled or closed the room before committing.
+                raise OnlineError("not_playing", exc.status, room_id=exc.room_id) from None
+            raise
         role.resign_receipts[rid] = room, payload, deepcopy(result)
         if len(role.resign_receipts) > _HISTORY:
             role.resign_receipts.popitem(last=False)

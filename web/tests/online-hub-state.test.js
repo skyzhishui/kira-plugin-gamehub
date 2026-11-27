@@ -17,9 +17,10 @@ async function setup(t) {
   const card = { dataset: {}, classList: { remove() {} } };
   const panel = { classList: { contains: () => true } };
   const element = () => ({ children: [], setAttribute() {}, appendChild(n) { this.children.push(n); } });
+  const nodes = { online: card, "panel-online": panel };
   const document = {
     body: element(), createElement: element,
-    getElementById: (id) => ({ online: card, "panel-online": panel })[id] ?? null,
+    getElementById: (id) => nodes[id] ?? null,
     querySelector: () => null,
   };
   globalThis.document = document;
@@ -31,12 +32,15 @@ async function setup(t) {
     if (savedStorage) Object.defineProperty(globalThis, "localStorage", savedStorage);
     else delete globalThis.localStorage;
   });
-  t.mock.method(globalThis, "setTimeout", () => 0);
+  const timers = new Map();
+  let timerId = 0;
+  t.mock.method(globalThis, "setTimeout", (fn) => { timers.set(++timerId, fn); return timerId; });
+  t.mock.method(globalThis, "clearTimeout", (id) => timers.delete(id));
   const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Unexpected fetch"); });
   // Exercise the real controller without exposing its internals in the browser module.
-  const code = `${source}\nexport { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, pickMention };\n// ${t.name}`;
+  const code = `${source}\nexport { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, pickMention, closeChatMenu };\n// ${t.name}`;
   const hub = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
-  return { ...hub, fetch };
+  return { ...hub, fetch, nodes, timers };
 }
 
 test("older room versions and chat sequences cannot replace state or installation seats", async (t) => {
@@ -136,4 +140,47 @@ test("mention insertion preserves dollar sequences, the draft suffix, and the ca
   assert.deepEqual(ONLINE.lobbyMentions, [person]);
   assert.equal(input.selectionStart, prefix.length);
   assert.equal(input.selectionEnd, prefix.length);
+});
+
+test("polling keeps the lobby menu for ordinary updates and renders them when it is dismissed", async (t) => {
+  const { ONLINE, loadOnline, fetch, nodes, timers, closeChatMenu } = await setup(t);
+  const roster = (count) => ({ configured: true, connected: true, lobby: { roster:
+    Array.from({ length: count }, (_, i) => ({ identity_id: `id_${i}`, display: `Name ${i}`, kind: "human" })),
+  } });
+  nodes["tab-online-count"] = { classList: { toggle() {} } };
+  fetch.mock.mockImplementationOnce(async () => reply(roster(1)));
+  await loadOnline();
+  const menu = ONLINE.lobbyMenu = { cleanup: t.mock.fn() };
+  fetch.mock.mockImplementationOnce(async () => reply(roster(2)));
+  await timers.get(ONLINE.poll)();
+  assert.equal(ONLINE.data.lobby.roster.length, 2);
+  assert.equal(ONLINE.lobbyMenu, menu);
+  assert.equal(nodes["tab-online-count"].textContent, "1");
+  closeChatMenu();
+  await Promise.resolve();
+  assert.equal(menu.cleanup.mock.callCount(), 1);
+  assert.equal(nodes["tab-online-count"].textContent, "2");
+});
+
+test("lobby overlays cannot hide polled disconnection, room transitions, or account replacement", async (t) => {
+  const { ONLINE, loadOnline, fetch, nodes, timers } = await setup(t);
+  const lobby = { configured: true, connected: true, lobby: { roster: [] } };
+  for (const [next, state] of [
+    [{ ...lobby, connected: false, lobby: null }, "idle"],
+    [{ ...lobby, room: snapshot(4, 9).room }, "ok"],
+    [{ ...lobby, spectator_room: snapshot(4, 9).room }, "ok"],
+    [{ ...lobby, profiles: { human: { identity_id: "id_other", display: "Another user", kind: "human" } } }, "ok"],
+  ]) {
+    fetch.mock.mockImplementationOnce(async () => reply(lobby));
+    await loadOnline();
+    const menu = ONLINE.lobbyMenu = { cleanup: t.mock.fn() };
+    ONLINE.lobbyMention = { query: "abc" };
+    nodes.online.dataset.state = "not rendered";
+    fetch.mock.mockImplementationOnce(async () => reply(next));
+    await timers.get(ONLINE.poll)();
+    assert.equal(ONLINE.lobbyMenu, null);
+    assert.equal(ONLINE.lobbyMention, null);
+    assert.equal(menu.cleanup.mock.callCount(), 1);
+    assert.equal(nodes.online.dataset.state, state);
+  }
 });

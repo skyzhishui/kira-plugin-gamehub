@@ -15,11 +15,11 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
     "shared/online-core.js": ["./online.js", "./online.js"],
   };
   const minimumRevisions = new Map([
-    ["index.html → ./hub.js", 31],
-    ["hub.js → ./online-hub.js", 31],
+    ["index.html → ./hub.js", 32],
+    ["hub.js → ./online-hub.js", 32],
     ["online-hub.js → ./shared/online-core.js", 18],
     ["shared/online-core.js → ./online.js", 18],
-    ["match.html → ./match.js", 31],
+    ["match.html → ./match.js", 32],
   ]);
   const revisions = new Map();
 

@@ -66,6 +66,8 @@ const $ = (id) => document.getElementById(id);
 let onlineReqSeq = 0;
 let onlineLastCmdSeq = 0;
 let onlineSession = 0;
+let renderedOnlineContext = "";
+let onlineRenderDeferred = false;
 
 function el(tag, cls, text) {
   const n = document.createElement(tag);
@@ -212,8 +214,6 @@ function showOnlineError(id, message) {
 function resetOnlineChatState() {
   ONLINE.lobbyReply = null;
   ONLINE.lobbyMentions = [];
-  ONLINE.lobbyMenu = null;
-  ONLINE.lobbyMention = null;
   ONLINE.lobbyDraft = "";
   ONLINE.lobbySeenSeq = 0;
   ONLINE.lobbyNewCount = 0;
@@ -319,7 +319,7 @@ function scheduleOnlinePoll() {
   if (!ONLINE.data || !ONLINE.data.configured || !ONLINE.data.writable) return;
   ONLINE.poll = setTimeout(async () => {
     ONLINE.poll = 0;
-    const busy = document.querySelector(".online-name-input") || ONLINE.lobbyMenu || ONLINE.lobbyMention;
+    const busy = document.querySelector(".online-name-input");
     if (!document.hidden && !busy) {
       await loadOnline({ quiet: true });
     }
@@ -903,7 +903,10 @@ function lobbyComposer() {
   input.addEventListener("keydown", (e) => onComposerKey(e, input));
   input.addEventListener("input", () => { ONLINE.lobbyDraft = input.value; onComposerInput(input); });
   input.value = ONLINE.lobbyDraft || "";
-  input.addEventListener("blur", () => setTimeout(closeMentionPop, 120));
+  input.addEventListener("blur", () => {
+    const open = ONLINE.lobbyMention;
+    setTimeout(() => { if (ONLINE.lobbyMention === open) closeMentionPop(); }, 120);
+  });
   row.appendChild(input);
   row.appendChild(send);
   wrap.appendChild(row);
@@ -962,9 +965,11 @@ function openMentionPop(input, query) {
 }
 
 function closeMentionPop() {
+  const open = ONLINE.lobbyMention;
   ONLINE.lobbyMention = null;
   const pop = document.getElementById("mention-pop");
   if (pop) pop.remove();
+  if (open) flushDeferredOnlineRender();
 }
 
 function mentionCandidates(query) {
@@ -993,6 +998,7 @@ function renderMentionPop() {
   }
   pop.textContent = "";
   const items = mentionCandidates(state.query);
+  state.items = items; // 键盘选择与当前显示一致，即使后台轮询已更新花名册。
   if (!items.length) {
     pop.appendChild(el("p", "mention-empty", "没有匹配的在线玩家"));
   } else {
@@ -1027,8 +1033,7 @@ function highlightMention() {
 }
 
 function pickMentionByIndex(input, index) {
-  const items = mentionCandidates(ONLINE.lobbyMention ? ONLINE.lobbyMention.query : "");
-  const item = items[index];
+  const item = ONLINE.lobbyMention?.items?.[index];
   if (item) pickMention(item.person, input);
 }
 
@@ -1107,6 +1112,7 @@ function closeChatMenu({ restoreFocus = false } = {}) {
   if (menu) menu.remove();
   if (open && typeof open.cleanup === "function") open.cleanup();
   if (restoreFocus && open && open.row && open.row.isConnected) open.row.focus({ preventScroll: true });
+  if (open) flushDeferredOnlineRender();
 }
 
 function openChatMenu(row, line, x, y) {
@@ -1174,7 +1180,7 @@ function openChatMenu(row, line, x, y) {
   };
   const onOutside = (e) => { if (!menu.contains(e.target)) closeChatMenu(); };
   // 菜单是 fixed 定位：滚动、行重绘、视口尺寸变化都不该把它关掉，
-  // 只按原始落点重新夹紧一次。收起只由点外面 / Escape 决定。
+  // 只按原始落点重新夹紧一次；离开大厅的状态变化也会收起菜单。
   const place = (atX, atY) => {
     const box = menu.getBoundingClientRect();
     menu.style.left = `${Math.max(8, Math.min(atX, window.innerWidth - box.width - 8))}px`;
@@ -1238,7 +1244,9 @@ async function sendLobbyChat(input) {
   ONLINE.lobbyMentions = [];
   closeMentionPop();
   closeChatMenu();
+  const session = onlineSession;
   const result = await onlineCommand(ONLINE_COMMAND.lobbyChat, { payload });
+  if (session !== onlineSession) return;
   if (!result.ok) {
     // 慢网失败时用户可能已经重新输入：只把原话放回空输入框，绝不覆盖新内容。
     if (!input.value.trim()) input.value = text;
@@ -1586,6 +1594,9 @@ function showHubTab(name, { focus = false } = {}) {
   if (next === "online") {
     renderOnline();
     loadOnline({ quiet: true });
+  } else {
+    closeChatMenu();
+    closeMentionPop();
   }
 }
 
@@ -3274,13 +3285,33 @@ function restoreLobbyScroll() {
 
 /* ---------------- 渲染：在线卡 ---------------- */
 
+function flushDeferredOnlineRender() {
+  if (!onlineRenderDeferred) return;
+  queueMicrotask(() => {
+    if (onlineRenderDeferred && !ONLINE.lobbyMenu && !ONLINE.lobbyMention) renderOnline();
+  });
+}
+
 function renderOnline() {
   const card = onlineCard();
   if (!card) return;
-  // 有浮层开着就先不动 DOM：菜单/候选的锚点都挂在现有节点上，
-  // 中途整块重绘会把它们连同交互一起刷掉（关闭后会有一次正常渲染）。
-  if (ONLINE.lobbyMenu || ONLINE.lobbyMention) return;
   const data = ONLINE.data;
+  const context = JSON.stringify([
+    onlineSession, data?.configured, data?.connected, data?.writable, data?.base_url,
+    data?.profiles?.human?.identity_id, data?.profiles?.agent?.identity_id,
+    !!data?.lobby, data?.room?.id, data?.spectatorRoom?.id,
+  ]);
+  if (ONLINE.lobbyMenu || ONLINE.lobbyMention) {
+    // 普通大厅更新延迟重绘，保留浮层锚点；切房、断线等变化不能被浮层挡住。
+    if (context === renderedOnlineContext) {
+      onlineRenderDeferred = true;
+      return;
+    }
+    closeChatMenu();
+    closeMentionPop();
+  }
+  onlineRenderDeferred = false;
+  renderedOnlineContext = context;
   const state = ONLINE.busy ? "busy" : ONLINE.state;
   card.dataset.state = state;
   const label = $("online-state");

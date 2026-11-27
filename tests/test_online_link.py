@@ -117,7 +117,9 @@ async def test_resign_forwards_exact_payload_and_replays_receipt(tmp_path, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change,code", [({"status": "waiting"}, "not_in_room"), ({"viewer_role": "spectator"}, "not_in_room"),
+@pytest.mark.parametrize("change,code", [({"status": "waiting"}, "not_playing"), ({"status": "settled"}, "not_playing"),
+                                        ({"status": "waiting", "viewer_role": "spectator", "seat": None}, "not_in_room"),
+                                        ({"viewer_role": "spectator"}, "not_in_room"),
                                         ({"seat": True}, "not_in_room"),
                                         ({"chair_epoch": None}, "not_in_room"), ({"chair_epoch": 8}, "stale_epoch")])
 async def test_resign_preflight_rejects_invalid_current_seat(tmp_path, monkeypatch, change, code):
@@ -125,8 +127,9 @@ async def test_resign_preflight_rejects_invalid_current_seat(tmp_path, monkeypat
     role.room.update(change)
     request = AsyncMock()
     monkeypatch.setattr(link, "_request", request)
-    with pytest.raises(OnlineError, match=f"^{code}$"):
+    with pytest.raises(OnlineError, match=f"^{code}$") as denied:
         await link.command("room.resign", room=_RESIGN_ROOM, payload=_RESIGN_PAYLOAD)
+    assert denied.value.status == 409
     request.assert_not_awaited()
 
 
@@ -142,14 +145,28 @@ async def test_resign_rechecks_after_auth_and_rejects_spectator(tmp_path, monkey
     assert link.installation_seated_rooms() == []
     role.spectator_id = None
 
-    async def after_auth(_, __, *, before_send, **kwargs):
-        role.room["chair_epoch"] += 1
-        before_send()
-        pytest.fail("stale resignation reached transport")
+    for change, code in [({"chair_epoch": 8}, "stale_epoch"), ({"status": "settled"}, "not_playing")]:
+        async def after_auth(_, __, *, before_send, **kwargs):
+            role.room.update(change)
+            before_send()
+            pytest.fail("stale resignation reached transport")
 
-    request.side_effect = after_auth
-    with pytest.raises(OnlineError, match="^stale_epoch$"):
+        request.side_effect = after_auth
+        with pytest.raises(OnlineError, match=f"^{code}$") as denied:
+            await link.command("room.resign", room=_RESIGN_ROOM, payload=_RESIGN_PAYLOAD)
+        assert denied.value.status == 409
+        role.room.update(status="playing", chair_epoch=7)
+
+
+@pytest.mark.asyncio
+async def test_resign_maps_the_authoritys_non_playing_race_without_changing_join_errors(tmp_path, monkeypatch):
+    link, _ = _resign_link(tmp_path)
+    monkeypatch.setattr(link, "_request", AsyncMock(side_effect=_server_error("room_not_joinable", _RESIGN_ROOM)))
+    with pytest.raises(OnlineError, match="^not_playing$") as denied:
         await link.command("room.resign", room=_RESIGN_ROOM, payload=_RESIGN_PAYLOAD)
+    assert (denied.value.status, denied.value.room_id) == (409, _RESIGN_ROOM)
+    with pytest.raises(OnlineError, match="^room_not_joinable$"):
+        await link.command("room.join", room=_RESIGN_ROOM)
 
 
 def test_installation_seated_error_mapping():
