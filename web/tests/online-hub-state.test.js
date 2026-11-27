@@ -518,4 +518,13 @@ test("settled keeps the reading anchor measured while the playing body was still
   assert.deepEqual(ONLINE.roomScroll.get(room), { top: 120, atBottom: false },
     "终局那一帧不能把「正在翻历史」误判成贴底");
   assert.equal(ONLINE.roomDraft, "half typed");
+
+  // 同槽位切到另一间房时，不能把上一间房壳里的草稿/滚动串到新房间名下
+  const nextRoom = "c".repeat(16);
+  setRoomShellForTest({ key: `${room}:gomoku:play`, slot, body: shellBody });
+  ONLINE.data.room = { id: nextRoom, kind: "gomoku", status: "waiting", version: 1, seq: 1,
+    seats: [], participants: [], chat: [], seat: null, viewerRole: "spectator" };
+  renderRoom(slot, ONLINE.data.room);
+  assert.equal(ONLINE.roomDraft, "");
+  assert.equal(ONLINE.roomScroll.has(nextRoom), false);
 });

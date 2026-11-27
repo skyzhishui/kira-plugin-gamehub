@@ -261,16 +261,14 @@ function syncInstallationSeats(rooms) {
 }
 
 /**
- * 权威服务重启过吗？重启会丢掉内存态并从快照恢复：房间 version 可能回落到
- * 更早的值，但 rooms.seq 是持久化的 AUTOINCREMENT，绝不会倒退。所以「同房、
- * version 回退、seq 前进」说明是服务端换了权威历史，不是迟到的旧帧。
+ * 权威服务重启或故障隔离后，同一房间的投影 version 可能回落（例如恢复失败转入
+ * abandoned 时 match 置空、version 投影为 0），但 rooms.seq 是持久化的单调序号，
+ * 同一事务里必定前进。所以「同房、version 回退、seq 前进」是新权威帧而非迟到旧帧。
  */
 function authorityRestarted(prev, next) {
-  const before = prev && prev.room;
-  const after = next && next.room;
-  if (!before || !after || before.id !== after.id) return false;
-  if (!(after.version < before.version)) return false;
-  return Number.isInteger(after.seq) && Number.isInteger(before.seq) && after.seq > before.seq;
+  if (!prev || !next || !prev.roomId || prev.roomId !== next.roomId) return false;
+  if (!(next.version < prev.version)) return false;
+  return Number.isInteger(next.seq) && Number.isInteger(prev.seq) && next.seq > prev.seq;
 }
 
 /** 只在接受快照之后更新占席状态；旧后端未返回字段，不代表没有占席。 */
@@ -309,7 +307,7 @@ async function loadOnline({ quiet = false } = {}) {
     const frame = next && next.room
       ? { roomId: next.room.id, version: next.room.version, seq: next.room.seq }
       : null;
-    if (staleRoomFrame(ONLINE.lastApplied, frame) && !authorityRestarted(ONLINE.data, next)) return ONLINE.data;
+    if (staleRoomFrame(ONLINE.lastApplied, frame) && !authorityRestarted(ONLINE.lastApplied, frame)) return ONLINE.data;
     adoptOnline(data, next);
     ONLINE.lastApplied = frame;
     ONLINE.state = resolveState(ONLINE.data, quiet ? ONLINE.state : "idle");
@@ -2666,7 +2664,8 @@ function renderRoom(slot, room) {
     ONLINE.historyEvents = [];
   }
   if (!room.id) ONLINE.roomError = "";
-  if (ONLINE.chatRoomId !== room.id) {
+  const sameRoom = ONLINE.chatRoomId === room.id;
+  if (!sameRoom) {
     ONLINE.chatRoomId = room.id;
     ONLINE.roomDraft = "";
     ONLINE.roomFocus = false;
@@ -2696,6 +2695,14 @@ function renderRoom(slot, room) {
 
   // 上方：局内状态 + 棋盘（等待中不摆空棋盘，省得看起来像能下）。
   // 已挂过的棋盘 block 跨版本复用：宿主/画布不搬动，动画与焦点不被重置。
+  // 必须先量再摘：节点一旦脱离 DOM，scrollHeight/clientHeight 都是 0；
+  // 同时只采信属于当前房间的壳或槽内节点，避免同槽换房时把上一间的草稿/滚动串到新房间。
+  const sameShellRoom = !!(ONLINE.roomShell && ONLINE.roomShell.slot === slot
+    && typeof ONLINE.roomShell.key === "string" && ONLINE.roomShell.key.startsWith(`${room.id}:`));
+  const previous = sameShellRoom ? ONLINE.roomShell.body
+    : sameRoom && slot.firstChild && slot.firstChild.className === "online-room-body" ? slot.firstChild : null;
+  preserveRoomUi(previous, room.id);
+
   let body;
   if (playing) {
     const shellKey = `${room.id}:${room.kind}:${spectate ? "watch" : "play"}`;
@@ -2716,17 +2723,11 @@ function renderRoom(slot, room) {
     }
     body = shell.body;
   } else {
-    // 必须先量再摘：节点一旦脱离 DOM，scrollHeight/clientHeight 都是 0，
-    // 终局那一帧会把「正在翻历史」误判成贴底而拉到底。
-    const previous = ONLINE.roomShell && ONLINE.roomShell.slot === slot ? ONLINE.roomShell.body
-      : slot.firstChild && slot.firstChild.className === "online-room-body" ? slot.firstChild : null;
-    preserveRoomUi(previous, room.id);
     removeRoomShell();
     slot.textContent = "";
     body = el("div", "online-room-body");
     slot.appendChild(body);
   }
-  if (playing) preserveRoomUi(body, room.id);
   body.textContent = "";
 
   const grid = el("div", "hall-grid room-grid");
