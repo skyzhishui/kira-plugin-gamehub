@@ -845,7 +845,7 @@ class OnlineLink:
     def terminal_chat_scope(self, room: str) -> str | None:
         role = self._roles.get("human")
         current = self._current_room(role)
-        if current is not None and current["room_id"] == room and current.get("status") in ("settled", "archived", "abandoned"):
+        if current is not None and current["room_id"] == room and current.get("status") in _TERMINAL:
             return role.room_chat_scope
         return None
 
@@ -1557,7 +1557,7 @@ class OnlineLink:
         if typ in {"room.create", "room.join"} and _matches(_ROOM, result.get("room_id")):
             existing = result["room_id"]
             if (role.kind == "agent" and typ == "room.create"
-                    and result.get("status") in ("settled", "archived", "abandoned")):
+                    and result.get("status") in _TERMINAL):
                 # A historical create replay must not steal the agent's
                 # follow from a newer room or restore a terminal context.
                 return result
@@ -1581,15 +1581,16 @@ class OnlineLink:
                             await asyncio.wait_for(role.socket.close(), 2)
         elif (typ == "room.leave" and room == role.room_id
               and result.get("room_id", room) == room):
-            # The authority releases every member when a match settles, so a
-            # post-match leave reports left=false even though the cached room
-            # is terminal. Exit then too, but keep a live match in progress:
-            # left=false there only means this identity is not seated, and
-            # clearing would desync the client from the authority.
-            if result.get("left") is True or (role.room or {}).get("status") in _TERMINAL:
-                role.room_id = None
-                role.admitted_room = None
-                role.admission_kind = None
-                role.chat_replay = None
-                self._set_room(role, None)
+            # A successful leave ack means the authority no longer holds this
+            # identity in the room: left=true is an explicit exit, and
+            # left=false means it already has no active membership (settlement
+            # releases every seat, while a seated leave in a live match is
+            # rejected with room_not_joinable). Either way the cached room,
+            # including a stale playing/starting snapshot, is no longer
+            # authoritative and must be dropped or the page stays stuck.
+            role.room_id = None
+            role.admitted_room = None
+            role.admission_kind = None
+            role.chat_replay = None
+            self._set_room(role, None)
         return result

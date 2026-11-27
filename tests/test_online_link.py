@@ -261,12 +261,12 @@ async def test_resign_maps_the_authoritys_non_playing_race_without_changing_join
 @pytest.mark.parametrize("kind", ["human", "agent"])
 @pytest.mark.parametrize("status", ["waiting", "starting", "playing", "settled", "archived", "abandoned"])
 @pytest.mark.parametrize("left", [False, True])
-async def test_leave_clears_only_for_a_real_exit_or_a_terminal_room(tmp_path, monkeypatch, kind, status, left):
-    # The authority releases occupancy when a match settles, so a post-match
-    # leave returns {"left": false} even though the member no longer holds the
-    # room. Clear that terminal room or the page stays stuck. A live match must
-    # survive left=false: that only means this identity is not seated, and
-    # clearing would desync the client from the authority.
+async def test_leave_clears_the_cached_room_on_any_successful_ack(tmp_path, monkeypatch, kind, status, left):
+    # A successful leave ack means the authority no longer holds this identity
+    # in the room. left=false is not limited to terminal rooms: it is also what
+    # a stale playing/starting cache gets once the authority already dropped the
+    # seat, so every successful ack must clear the cached room (or the page
+    # stays stuck, which is the bug this PR fixes).
     link, role = _resign_link(tmp_path, kind)
     role.room["status"] = status
     seen = []
@@ -280,16 +280,19 @@ async def test_leave_clears_only_for_a_real_exit_or_a_terminal_room(tmp_path, mo
     monkeypatch.setattr(link, "_request", AsyncMock(side_effect=send))
     result = await link.command("room.leave", room=_RESIGN_ROOM, kind=kind)
     assert result == {"room_id": _RESIGN_ROOM, "left": left}
-    if left is True or status in {"settled", "archived", "abandoned"}:
-        assert role.room_id is None and role.room is None
-        assert link.role_view(kind) is None
-        assert link.state()["room"] is None
-        assert seen == [None]
-    else:
-        assert role.room_id == _RESIGN_ROOM
-        assert role.room is not None and role.room["status"] == status
-        assert link.role_view(kind) == role.room
-        assert seen == []
+    assert role.room_id is None and role.room is None
+    assert link.role_view(kind) is None
+    assert link.state()["room"] is None
+    assert seen == [None]
+
+
+@pytest.mark.asyncio
+async def test_leave_clears_when_the_ack_omits_the_room_id(tmp_path, monkeypatch):
+    link, role = _resign_link(tmp_path)
+    role.room["status"] = "settled"
+    monkeypatch.setattr(link, "_request", AsyncMock(return_value={"left": False}))
+    await link.command("room.leave", room=_RESIGN_ROOM)
+    assert role.room_id is None and role.room is None
 
 
 @pytest.mark.asyncio
