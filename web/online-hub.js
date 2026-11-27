@@ -65,6 +65,7 @@ const $ = (id) => document.getElementById(id);
 /* 轮询/命令的请求序号：模块级，先于 ONLINE 初始化（启动即可能拉一次）。 */
 let onlineReqSeq = 0;
 let onlineLastCmdSeq = 0;
+let onlineSession = 0;
 
 function el(tag, cls, text) {
   const n = document.createElement(tag);
@@ -250,17 +251,23 @@ function roomStatusText(status) {
 
 let onlineLoading = false; // 一次只有一发 GET /online 在途
 
-/** 拉一次在线状态。`quiet` 用于轮询：失败时保留上一份数据，不闪错误。 */
-/** 接纳一份 /online 响应：归一 + 记住本安装已占席的房间。 */
-function adoptOnline(raw) {
-  const next = normalizeOnlineState(raw && typeof raw === "object" ? raw : {});
+function syncInstallationSeats(rooms) {
+  ONLINE.installationSeated = new Set(rooms);
+  if (ONLINE.data) ONLINE.data.installationSeatedRooms = rooms;
+}
+
+/** 只在接受快照之后更新占席状态；旧后端未返回字段，不代表没有占席。 */
+function adoptOnline(raw, next = normalizeOnlineState(raw)) {
   ONLINE.data = next;
-  ONLINE.installationSeated = new Set(
-    next && Array.isArray(next.installationSeatedRooms) ? next.installationSeatedRooms : []
-  );
+  if (Array.isArray(raw?.installation_seated_rooms)) {
+    syncInstallationSeats(next.installationSeatedRooms);
+  } else {
+    next.installationSeatedRooms = [...ONLINE.installationSeated];
+  }
   return next;
 }
 
+/** 拉一次在线状态。`quiet` 用于轮询：失败时保留上一份数据，不闪错误。 */
 async function loadOnline({ quiet = false } = {}) {
   const card = onlineCard();
   if (!card) return null;
@@ -271,11 +278,12 @@ async function loadOnline({ quiet = false } = {}) {
     const data = await hostApi("/online");
     // 命令响应已经应用过更新的帧：比它更早发出的 GET 晚到就丢弃（不回退）。
     if (reqSeq < onlineLastCmdSeq) return ONLINE.data;
-    const next = adoptOnline(data);
+    const next = normalizeOnlineState(data);
     const frame = next && next.room
       ? { roomId: next.room.id, version: next.room.version, seq: next.room.seq }
       : null;
     if (staleRoomFrame(ONLINE.lastApplied, frame)) return ONLINE.data;
+    adoptOnline(data, next);
     ONLINE.lastApplied = frame;
     ONLINE.state = resolveState(ONLINE.data, quiet ? ONLINE.state : "idle");
     if (ONLINE.state === "bad") ONLINE.state = resolveState(ONLINE.data, "idle");
@@ -285,6 +293,7 @@ async function loadOnline({ quiet = false } = {}) {
     scheduleOnlinePoll();
     return ONLINE.data;
   } catch (err) {
+    if (reqSeq < onlineLastCmdSeq) return ONLINE.data;
     const status = Number(err && err.status) || 0;
     // 没有在线能力（旧后端 404 / 未登录 401 / 方法不支持）→ 不显示死入口
     if (!ONLINE.data && [401, 403, 404, 405, 501].includes(status)) {
@@ -494,17 +503,20 @@ function startProfileEdit(row, person) {
     }
     save.disabled = useLocal.disabled = true;
     save.textContent = "保存中…";
+    const session = onlineSession;
     try {
       const data = await hostApi("/online/profile", {
         method: "POST",
         body: { kind: person.kind, ...(useDefault ? { local: true } : { display }) },
       });
+      if (session !== onlineSession) return;
       if (data && typeof data === "object" && ("profiles" in data || "connected" in data)) {
         adoptOnline(data);
       }
       toast("大厅称呼已更新", "ok");
       await loadOnline({ quiet: true });
     } catch (err) {
+      if (session !== onlineSession) return;
       // 后端还没实现该端点时，别让人以为已经改好了
       const status = Number(err && err.status) || 0;
       toast(status === 404 || status === 405 ? "服务端还没开放改称呼" : onlineErrorText(err), "error");
@@ -1030,7 +1042,7 @@ function pickMention(person, input = document.querySelector("#online-lobby .comp
     const before = input.value.slice(0, caret);
     const after = input.value.slice(caret);
     // 正文只插原名（正文胶囊按 display 匹配）；消歧用的 UID 短尾只出现在候选与 chip 上。
-    const replaced = before.replace(/@([^\s@]*)$/, `@${person.display} `);
+    const replaced = before.replace(/@([^\s@]*)$/, () => `@${person.display} `);
     input.value = replaced + after;
     ONLINE.lobbyDraft = input.value;
     const pos = replaced.length;
@@ -2977,6 +2989,7 @@ const AGENT_CONTROL_DONE = {
  * 请求体现在统一由 `agentControlBody` 生成（只允许服务端认识的键）。
  */
 async function agentControl(op, { room = "", kind = "", visibility = "", payload } = {}) {
+  if (ONLINE.agentControlBusy) return false;
   if (!ONLINE.data || !ONLINE.data.writable) {
     toast(errorCopy("online_read_only"), "error");
     return false;
@@ -2992,29 +3005,39 @@ async function agentControl(op, { room = "", kind = "", visibility = "", payload
   ONLINE.agentControlBusy = op;
   ONLINE.roomError = "";
   renderOnline();
+  const session = onlineSession;
+  const reqSeq = ++onlineReqSeq;
   try {
     const data = await hostApi("/online/agent/control", { method: "POST", body });
+    if (session !== onlineSession) return false;
     const done = op === "ready"
       ? (payload && payload.ready ? "本机 AI 已就位" : "本机 AI 已取消准备")
       : AGENT_CONTROL_DONE[op] || "已交给本机 AI";
-    if (op === "join") {
-      ONLINE.agentJoinId = "";
-      ONLINE.privateJoinOpen = false;
+    if (reqSeq >= onlineLastCmdSeq) {
+      onlineLastCmdSeq = ++onlineReqSeq;
+      if (op === "join") {
+        ONLINE.agentJoinId = "";
+        ONLINE.privateJoinOpen = false;
+      }
+      // 这是 ACK，不是快照；只接纳明确返回的占席列表（包括空列表）。
+      if (Array.isArray(data?.installation_seated_rooms)) {
+        const { installationSeatedRooms } = normalizeOnlineState(data);
+        syncInstallationSeats(installationSeatedRooms);
+      }
     }
     toast(done, "ok");
-    if (data && typeof data === "object" && ["configured", "connected", "agent_room"].some((key) => key in data)) {
-      ONLINE.data = normalizeOnlineState(data);
-      ONLINE.state = resolveState(ONLINE.data, "ok");
-    }
     refreshSoon([300, 900, 1800]);
     return true;
   } catch (err) {
+    if (session !== onlineSession) return false;
     ONLINE.roomError = onlineErrorText(err);
     toast(ONLINE.roomError, "error");
     return false;
   } finally {
-    ONLINE.agentControlBusy = "";
-    renderOnline();
+    if (session === onlineSession) {
+      ONLINE.agentControlBusy = "";
+      renderOnline();
+    }
   }
 }
 
@@ -3357,11 +3380,13 @@ async function onlineCommand(type, { room = "", payload } = {}) {
     toast(errorCopy("online_read_only"), "error");
     return { ok: false };
   }
+  const session = onlineSession;
   try {
     const data = await hostApi("/online/command", {
       method: "POST",
       body: commandFrame({ type, room, payload, rid: newRid() }),
     });
+    if (session !== onlineSession) return { ok: false };
     ONLINE.roomError = "";
     ONLINE.lastCommandErrorCode = "";
     // 命令响应比任何在途 GET 都新：占一个更大的号，旧 GET 回来时会被丢弃。
@@ -3377,10 +3402,12 @@ async function onlineCommand(type, { room = "", payload } = {}) {
       renderOnline();
     } else {
       await loadOnline({ quiet: true });
+      if (session !== onlineSession) return { ok: false };
     }
     ONLINE.lastCommandError = "";
     return { ok: true, data };
   } catch (err) {
+    if (session !== onlineSession) return { ok: false };
     ONLINE.lastCommandError = onlineErrorText(err);
     ONLINE.lastCommandErrorCode = String((err && err.code) || "");
     ONLINE.lastCommandErrorStatus = Number((err && err.status) || 0);
@@ -3403,6 +3430,15 @@ async function sendChat(input, type, room = "") {
 }
 
 /* ---------------- 登录 / 忘记 ---------------- */
+
+function resetOnlineSession() {
+  ++onlineSession;
+  onlineLastCmdSeq = ++onlineReqSeq;
+  ONLINE.lastApplied = null;
+  ONLINE.agentControlBusy = "";
+  syncInstallationSeats([]);
+  resetOnlineChatState();
+}
 
 async function submitOnlineLogin(ev) {
   ev.preventDefault();
@@ -3439,10 +3475,10 @@ async function submitOnlineLogin(ev) {
       method: "POST",
       body: { url, token },
     });
-    ONLINE.data = normalizeOnlineState(data);
+    resetOnlineSession();
+    adoptOnline(data);
     ONLINE.state = resolveState(ONLINE.data, "ok");
     ONLINE.error = "";
-    resetOnlineChatState();
     toast("已登录在线大厅", "ok");
     // 刚连上就切到在线视图：点「登录大厅」的意图就是进大厅。
     showHubTab("online");
@@ -3461,20 +3497,23 @@ async function forgetOnline() {
   const ok = window.confirm("忘记后要重新输入令牌才能再登录；本机棋桌不受影响。确定忘记吗？");
   if (!ok) return;
   try {
-    await hostApi("/online/logout", { method: "POST", body: {} });
+    const data = await hostApi("/online/logout", { method: "POST", body: {} });
     clearTimers();
     ONLINE.data = null;
+    resetOnlineSession();
+    if (data && typeof data === "object" && "configured" in data) adoptOnline(data);
     ONLINE.state = "idle";
     ONLINE.error = "";
     ONLINE.agentInvited = "";
     ONLINE.agentJoinId = "";
     ONLINE.privateJoinOpen = false;
     ONLINE.roomError = "";
-    resetOnlineChatState();
     clearOnlineErrors();
     const tokenInput = $("online-token");
     if (tokenInput) tokenInput.value = "";
     toast("已忘记这台服务器的登录", "ok");
+    renderOnline();
+    scheduleOnlinePoll();
   } catch (err) {
     toast(onlineErrorText(err), "error");
   }

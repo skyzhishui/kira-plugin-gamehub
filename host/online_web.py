@@ -132,7 +132,9 @@ class OnlineWeb:
             elif operation == "agent_join" and not body:
                 await self._plugin.join_online_agent()
             elif operation == "agent_control":
-                return _response(await link.control_agent(body))
+                result = await link.control_agent(body)
+                return _response({"room_id": result["room_id"],
+                                  "installation_seated_rooms": link.installation_seated_rooms()})
             else:
                 raise OnlineError("invalid_request")
             return _response(link.state())

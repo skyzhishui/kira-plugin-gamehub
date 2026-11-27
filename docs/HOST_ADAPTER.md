@@ -55,6 +55,8 @@ An installation's human and agent have distinct identities, but cannot own two
 seats in the same room. The authority rejects a second admission with HTTP 409
 `installation_seated`. `/online` exposes only advisory room IDs under
 `installation_seated_rooms` (a delegated chair or spectator does not count).
+Successful `/online/agent/control` responses include the same advisory list
+alongside `room_id`; the response is an acknowledgment, not a state snapshot.
 The authority remains responsible for occupancy, takeover and delegation.
 
 Authenticated, writable browser sessions can send `room.resign` through

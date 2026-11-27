@@ -82,6 +82,30 @@ async def test_browser_resign_payload_and_installation_error(kira, tmp_path):
         assert all(word in denied.json()["error"] for word in ("观战", "接管", "代打"))
 
 
+@pytest.mark.asyncio
+async def test_browser_agent_control_ack_includes_only_room_id_and_advisory_seats(kira, tmp_path):
+    from httpx import ASGITransport, AsyncClient
+
+    room = "abcdefghijklmnop"
+    rooms = set()
+
+    async def control_agent(body):
+        if body["op"] == "join":
+            rooms.add(room)
+        else:
+            rooms.remove(room)
+        return {"room_id": room, "private_view": "not for the browser"}
+
+    plugin = kira.GamehubPlugin(SimpleNamespace(get_plugin_data_dir=lambda: tmp_path), {})
+    plugin.online_link = SimpleNamespace(control_agent=control_agent, installation_seated_rooms=lambda: sorted(rooms))
+    app, session, url = _bind(kira, plugin)
+    async with AsyncClient(transport=ASGITransport(app=app), cookies={"kira_token": session()}) as web:
+        for op, expected in [("join", [room]), ("leave", [])]:
+            response = await web.post(f"{url}/agent/control", json={"op": op, "room": room})
+            assert response.is_success
+            assert response.json()["data"] == {"room_id": room, "installation_seated_rooms": expected}
+
+
 @pytest.mark.live
 @pytest.mark.asyncio
 async def test_live_single_installation_seat_and_out_of_turn_resign(kira, authority, tmp_path, monkeypatch):

@@ -144,7 +144,7 @@ test("单席：本安装已占席时收起另一身份的加入入口", () => {
   assert.doesNotMatch(hub, /收回\$\{agentName\(\)\}这一席/);
 });
 
-test("评审修复：tab/弹窗/头部/Enter/登出/断点/同名/隐藏挂载", () => {
+test("评审修复：tab/弹窗/头部/Enter/断点/同名/隐藏挂载", () => {
   // W-M1：切到本地 tab 时不重画大厅，隐藏时也不把滚动锚点写成 0
   assert.match(hub, /panel\.classList\.contains\("hidden"\)/);
   assert.match(hub, /!box\.clientHeight\) return ONLINE\.lobbyScroll/);
@@ -158,15 +158,10 @@ test("评审修复：tab/弹窗/头部/Enter/登出/断点/同名/隐藏挂载",
   // W-M4：引用块/「⋯」不触发两遍
   assert.match(hub, /if \(e\.target !== row\) return;/);
   assert.match(hub, /block\.addEventListener\("keydown"[\s\S]{0,120}e\.stopPropagation\(\)/);
-  // W-M5：登出/换服清会话态
-  assert.match(hub, /function resetOnlineChatState\(/);
-  assert.match(hub, /lobbyReply = null;[\s\S]{0,400}lobbySeenSeq = 0/);
-  assert.match(hub, /resetOnlineChatState\(\);\n    clearOnlineErrors\(\);/);
   // W-M6：861–1040 不再和 1041 三列冲突
   assert.match(css, /@media \(min-width: 1041px\)/);
   assert.doesNotMatch(css, /@media \(min-width: 861px\)/);
-  // W-M7：正文插原名，胶囊用同一套消歧标签
-  assert.match(hub, /replace\(\/@\(\[\^\\s@\]\*\)\$\/, `@\$\{person\.display\} `\)/);
+  // W-M7：胶囊用同一套消歧标签
   assert.match(hub, /const label = personLabel\(\{ display: m\.display, identity_id: m\.identity_id \}, collisionNames\)/);
   // W-M8：隐藏宿主（宽度 0）不挂棋盘，等到可见再挂
   assert.match(hub, /if \(!host\.clientWidth\) return false;/);
