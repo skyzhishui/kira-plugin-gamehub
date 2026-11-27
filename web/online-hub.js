@@ -223,6 +223,9 @@ function resetOnlineChatState() {
   ONLINE.roomScroll.clear();
   ONLINE.roomError = "";
   ONLINE.resignArmed = "";
+  clearTimeout(ONLINE.resignTimer);
+  ONLINE.resignTimer = 0;
+  ONLINE.avatarPublish = { confirm: false, busy: false, error: "" };
   ONLINE.chatRoomId = "";
   ONLINE.historyRoom = "";
   ONLINE.historyEvents = [];
@@ -262,9 +265,12 @@ function adoptOnline(raw, next = normalizeOnlineState(raw)) {
   const prev = ONLINE.data;
   const oldUid = prev?.profiles?.human?.identity_id;
   const newUid = next.profiles?.human?.identity_id;
-  if ((prev?.configured && !next.configured) || (oldUid && newUid && oldUid !== newUid)
+  const oldAgentUid = prev?.profiles?.agent?.identity_id;
+  const newAgentUid = next.profiles?.agent?.identity_id;
+  if ((prev?.configured && raw?.configured === false) || (oldUid && newUid && oldUid !== newUid)
+      || (oldAgentUid && newAgentUid && oldAgentUid !== newAgentUid)
       || (prev?.base_url && next.base_url && prev.base_url !== next.base_url)) {
-    ++lobbyComposeRevision;
+    resetOnlineSession();
   }
   ONLINE.data = next;
   if (Array.isArray(raw?.installation_seated_rooms)) {
@@ -1353,6 +1359,7 @@ function agentAvatarPublish(kind, person) {
 
 async function publishAgentAvatar() {
   if (ONLINE.avatarPublish.busy) return;
+  const session = onlineSession;
   ONLINE.avatarPublish = { confirm: true, busy: true, error: "" };
   renderOnline();
   try {
@@ -1360,6 +1367,7 @@ async function publishAgentAvatar() {
       method: "POST",
       body: { kind: "agent", local_avatar: true },
     });
+    if (session !== onlineSession) return;
     // 后端回的是该身份的 profile（不是整份状态）：先就地更新，再拉一次权威状态。
     const agent = ONLINE.data && ONLINE.data.profiles && ONLINE.data.profiles.agent;
     if (data && typeof data === "object" && data.avatar_url && agent) {
@@ -1367,8 +1375,10 @@ async function publishAgentAvatar() {
     }
     ONLINE.avatarPublish = { confirm: false, busy: false, error: "" };
     toast("已发布本机人设头像（在线大厅可见）", "ok");
+    renderOnline();
     await loadOnline({ quiet: true });
   } catch (err) {
+    if (session !== onlineSession) return;
     const code = String((err && err.code) || "");
     const message = code === "local_avatar_unavailable"
       ? "当前 Kira 人设没有可用的头像。"
@@ -1768,6 +1778,7 @@ function initRoomDialogs() {
   const agentBtn = $("online-agent-create");
   agentBtn?.addEventListener("click", async () => {
     if (!agentKind || agentBtn.disabled) return;
+    const session = onlineSession;
     showOnlineError("agent-dialog-err", "");
     agentBtn.disabled = true;
     const label = agentBtn.textContent;
@@ -1777,8 +1788,9 @@ function initRoomDialogs() {
         kind: agentKind.value,
         visibility: visibility ? visibility.value : "public",
       });
+      if (session !== onlineSession) return;
       if (ok) closeHubDialog("agent-dialog");
-      else showOnlineError("agent-dialog-err", ONLINE.lastCommandError || "AI 桌没开成，稍后再试");
+      else if (ok === false) showOnlineError("agent-dialog-err", ONLINE.lastCommandError || "AI 桌没开成，稍后再试");
     } finally {
       agentBtn.disabled = false;
       agentBtn.textContent = label;
@@ -2511,6 +2523,7 @@ function resignButton(room) {
       renderOnline();
       clearTimeout(ONLINE.resignTimer);
       ONLINE.resignTimer = setTimeout(() => {
+        ONLINE.resignTimer = 0;
         ONLINE.resignArmed = "";
         if (ONLINE.data && ONLINE.data.room) renderOnline();
       }, 4000);
@@ -3019,6 +3032,8 @@ const AGENT_CONTROL_DONE = {
  * 本机 AI 的一切操作都走宿主的专用控制端点 `POST /online/agent/control`：
  * 浏览器永远拿不到 agent 的会话凭据，也不在这里替它拼房间/座位。
  * 请求体现在统一由 `agentControlBody` 生成（只允许服务端认识的键）。
+ * 当前会话已提交成功返回 true（即使旧 ACK 不再更新 UI，建桌弹窗仍可关闭）；
+ * 当前失败返回 false，被更新命令盖过的失败返回 null（不显示错误）。换会话返回 false，调用方不更新弹窗。
  */
 async function agentControl(op, { room = "", kind = "", visibility = "", payload } = {}) {
   if (ONLINE.agentControlBusy) return false;
@@ -3056,12 +3071,13 @@ async function agentControl(op, { room = "", kind = "", visibility = "", payload
         const { installationSeatedRooms } = normalizeOnlineState(data);
         syncInstallationSeats(installationSeatedRooms);
       }
+      toast(done, "ok");
     }
-    toast(done, "ok");
     refreshSoon([300, 900, 1800]);
     return true;
   } catch (err) {
     if (session !== onlineSession) return false;
+    if (reqSeq < onlineLastCmdSeq) return null;
     ONLINE.roomError = onlineErrorText(err);
     toast(ONLINE.roomError, "error");
     return false;
@@ -3526,6 +3542,7 @@ async function submitOnlineLogin(ev) {
       method: "POST",
       body: { url, token },
     });
+    ONLINE.data = null;
     resetOnlineSession();
     adoptOnline(data);
     ONLINE.state = resolveState(ONLINE.data, "ok");

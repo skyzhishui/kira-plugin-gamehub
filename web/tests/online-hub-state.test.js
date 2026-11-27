@@ -20,7 +20,10 @@ async function setup(t) {
     const listeners = new Map();
     return { children: [], dataset: {}, style: {}, setAttribute() {}, focus() {},
       getBoundingClientRect: () => ({ width: 0, height: 0 }), querySelector: () => null,
-      appendChild(n) { this.children.push(n); }, addEventListener(type, fn) { listeners.set(type, fn); },
+      get isConnected() { return this.parent === globalThis.document?.body; },
+      get firstElementChild() { return this.children[0]; },
+      remove() { if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; },
+      appendChild(n) { n.parent = this; this.children.push(n); }, addEventListener(type, fn) { listeners.set(type, fn); },
       fire(type) { return listeners.get(type)?.(); } };
   };
   const nodes = { online: card, "panel-online": panel };
@@ -46,9 +49,10 @@ async function setup(t) {
   const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Unexpected fetch"); });
   // Exercise the real controller without exposing its internals in the browser module.
   const code = `${source}\nexport { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, pickMention, closeChatMenu,
-    lobbyComposer, mentionFromRoster, openChatMenu };\n// ${t.name}`;
+    lobbyComposer, mentionFromRoster, openChatMenu, publishAgentAvatar, resignButton };\n// ${t.name}`;
   const hub = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
-  return { ...hub, fetch, nodes, timers };
+  const toasts = () => document.body.children.find((node) => node.className === "toast-root")?.children ?? [];
+  return { ...hub, fetch, nodes, timers, toasts };
 }
 
 test("older room versions and chat sequences cannot replace state or installation seats", async (t) => {
@@ -92,7 +96,7 @@ test("agent ACKs update only the advisory seats; missing means unchanged, empty 
 });
 
 test("an agent ACK fences an older poll, but cannot overwrite a newer command or a logged-out session", async (t) => {
-  const { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, fetch } = await setup(t);
+  const { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, fetch, timers, toasts } = await setup(t);
   fetch.mock.mockImplementationOnce(async () => reply(snapshot(4, 9)));
   await loadOnline();
   let finish;
@@ -108,9 +112,26 @@ test("an agent ACK fences an older poll, but cannot overwrite a newer command or
   const slowControl = agentControl("leave", { room: otherRoom });
   fetch.mock.mockImplementationOnce(async () => reply(snapshot(4, 10)));
   assert.equal((await onlineCommand("room.ready", { room, payload: { ready: true } })).ok, true);
+  const toastCount = toasts().length;
+  const timerCount = ONLINE.timers.length;
   finish(reply({ room_id: otherRoom, installation_seated_rooms: [] }));
   assert.equal(await slowControl, true);
   assert.deepEqual([...ONLINE.installationSeated], [room]);
+  assert.equal(toasts().length, toastCount);
+  assert.equal(ONLINE.timers.length, timerCount + 3);
+  fetch.mock.mockImplementationOnce(async () => reply(snapshot(4, 11, [])));
+  await timers.get(ONLINE.timers.at(-1))();
+  assert.deepEqual([...ONLINE.installationSeated], []);
+
+  fetch.mock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const staleFailure = agentControl("leave", { room: otherRoom });
+  fetch.mock.mockImplementationOnce(async () => reply(snapshot(4, 11)));
+  assert.equal((await onlineCommand("room.ready", { room, payload: { ready: true } })).ok, true);
+  finish(declined());
+  assert.equal(await staleFailure, null);
+  assert.equal(ONLINE.roomError, "");
+  assert.equal(toasts().length, toastCount);
+  assert.equal(ONLINE.timers.length, timerCount + 3);
 
   fetch.mock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
   const priorSession = agentControl("join", { room: otherRoom });
@@ -133,6 +154,67 @@ test("an agent ACK fences an older poll, but cannot overwrite a newer command or
   assert.equal(ONLINE.lobbyReply, null);
   assert.equal(ONLINE.lobbySeenSeq, 0);
 });
+
+test("logout clears avatar confirmation and errors and cancels the resignation timer", async (t) => {
+  const { ONLINE, loadOnline, forgetOnline, resignButton, fetch, timers } = await setup(t);
+  fetch.mock.mockImplementationOnce(async () => reply(snapshot(4, 9)));
+  await loadOnline();
+  resignButton(ONLINE.data.room).fire("click");
+  const resignTimer = ONLINE.resignTimer;
+  assert.equal(ONLINE.resignArmed, room);
+  assert.equal(timers.has(resignTimer), true);
+  ONLINE.avatarPublish = { confirm: true, busy: false, error: "previous avatar error" };
+  const offline = { configured: false, connected: false };
+  fetch.mock.mockImplementationOnce(async () => reply(offline));
+  fetch.mock.mockImplementationOnce(async () => reply(offline));
+  await forgetOnline();
+  assert.deepEqual(ONLINE.avatarPublish, { confirm: false, busy: false, error: "" });
+  assert.equal(ONLINE.resignArmed, "");
+  assert.equal(ONLINE.resignTimer, 0);
+  assert.equal(timers.has(resignTimer), false);
+});
+
+for (const oldSucceeded of [true, false]) {
+  test(`an old avatar ${oldSucceeded ? "success" : "failure"} cannot change a new session's publish UI`, async (t) => {
+    const { ONLINE, loadOnline, forgetOnline, publishAgentAvatar, fetch, toasts } = await setup(t);
+    const profile = (id, avatar) => ({ identity_id: id, display: "Agent", kind: "agent", avatar_url: avatar });
+    const active = (id, avatar) => ({ configured: true, connected: true, profiles: { agent: profile(id, avatar) } });
+    const original = active("id_old", "/v1/avatars/id_old/1");
+    const current = active("id_new", "/v1/avatars/id_new/1");
+    fetch.mock.mockImplementationOnce(async () => reply(original));
+    await loadOnline();
+    let finishOld;
+    fetch.mock.mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; }));
+    const old = publishAgentAvatar();
+    assert.equal(ONLINE.avatarPublish.busy, true);
+    const offline = { configured: false, connected: false };
+    fetch.mock.mockImplementationOnce(async () => reply(offline));
+    fetch.mock.mockImplementationOnce(async () => reply(offline));
+    await forgetOnline();
+    assert.deepEqual(ONLINE.avatarPublish, { confirm: false, busy: false, error: "" });
+    fetch.mock.mockImplementationOnce(async () => reply(current));
+    await loadOnline();
+    let finishCurrent;
+    fetch.mock.mockImplementationOnce(() => new Promise((resolve) => { finishCurrent = resolve; }));
+    const pending = publishAgentAvatar();
+    const requestCount = fetch.mock.callCount();
+    const toastCount = toasts().length;
+    finishOld(oldSucceeded ? reply(profile("id_old", "/v1/avatars/id_old/2")) : declined());
+    await old;
+    assert.deepEqual(ONLINE.avatarPublish, { confirm: true, busy: true, error: "" });
+    assert.equal(ONLINE.data.profiles.agent.avatar_url, current.profiles.agent.avatar_url);
+    assert.equal(toasts().length, toastCount);
+    assert.equal(fetch.mock.callCount(), requestCount);
+
+    const updated = active("id_new", "/v1/avatars/id_new/2");
+    fetch.mock.mockImplementationOnce(async () => reply(updated));
+    finishCurrent(reply(updated.profiles.agent));
+    await pending;
+    assert.deepEqual(ONLINE.avatarPublish, { confirm: false, busy: false, error: "" });
+    assert.equal(ONLINE.data.profiles.agent.avatar_url, updated.profiles.agent.avatar_url);
+    assert.match(toasts().at(-1).textContent, /已发布/);
+  });
+}
 
 test("mention insertion preserves dollar sequences, the draft suffix, and the caret", async (t) => {
   const { ONLINE, pickMention } = await setup(t);
