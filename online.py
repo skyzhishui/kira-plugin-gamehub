@@ -469,6 +469,7 @@ class _Role:
     uid: str
     token: str | None = field(default=None, repr=False)
     profile: dict | None = None
+    login_display: str | None = None  # 上次登录写过的本机默认昵称；固定令牌重新登记会把它盖回种子名
     room_id: str | None = None
     admission_kind: tuple[str, str] | None = None
     admitted_room: str | None = None
@@ -587,10 +588,21 @@ class OnlineLink:
             self._activate(install, transport=transport, roles=roles)
             for kind, role in roles.items():
                 name = (displays or {}).get(kind, "").strip()[:80].rstrip()
-                # Naming is optional and must not publish admission credentials.
-                if name and name.isprintable() and self.safe_chat_text(name):
+                # Naming is optional and must not publish admission credentials. A fixed-token
+                # login only writes the local default when the stored nickname is still that
+                # default, so a nickname chosen in the profile is never overwritten.
+                if not name or not name.isprintable() or not self.safe_chat_text(name):
+                    continue
+                try:
+                    stored = _profile((await self._request(role, "/v1/profile"))["profile"], kind, role.uid)["display"]
+                except OnlineError:
+                    continue
+                if stored == role.login_display:
+                    continue
+                if stored == name or stored == role.profile.get("display"):
                     with suppress(OnlineError):
                         await self._update_display(role, name)
+                        role.login_display = name
 
     async def logout(self) -> None:
         async with self._gate:

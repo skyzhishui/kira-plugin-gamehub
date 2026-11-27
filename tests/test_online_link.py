@@ -120,6 +120,49 @@ async def test_cold_waiting_member_requires_authorized_resubscribe(tmp_path, aut
         await asyncio.gather(*(link.close() for link in (host, guest, stranger, restarted)))
 
 
+async def _async(value):
+    return value
+
+
+def _profile(uid, kind, display):
+    return {"identity_id": uid, "kind": kind, "display": display, "avatar_url": None, "client_family": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored, expected", [
+    ("Player abcdefgh", "本机玩家"),   # 首次登记的种子名：用本机默认名回填
+    ("自定义称呼", ""),                # 档案里改过的昵称：不能被登录覆盖
+    ("本机玩家", "本机玩家"),           # 仍是本机默认名：登录写入幂等
+])
+async def test_login_seeds_only_the_authoritys_default_nickname(tmp_path, monkeypatch, stored, expected):
+    link = OnlineLink(tmp_path, EgressPolicy(dev_loopback=True))
+    profiles = {"human": _profile("id_" + "h" * 22, "human", "Player abcdefgh"),
+                "agent": _profile("id_" + "a" * 22, "agent", "Agent abcdefgh")}
+    writes = []
+
+    async def json(path, token, *, body=None, **_):
+        if path == "/v1/auth/enroll":
+            return {"installation_id": "install:" + "I" * 22, "instance_token": "ghn_" + "N" * 43,
+                    "profiles": profiles, "tokens": {"human": "ghb_" + "H" * 43, "agent": "ghb_" + "A" * 43}}
+        if path == "/v1/profile" and body is None:
+            return {"profile": {**profiles["human"], "display": stored}}
+        writes.append(body["display"])
+        return {"profile": {**profiles["human"], "display": body["display"]}}
+
+    def json_request(_self, path, token, *, body=None, **_):
+        return json(path, token, body=body)
+
+    monkeypatch.setattr(_Transport, "json", json_request)
+    monkeypatch.setattr(_Transport, "__init__", lambda _self, origin, resolver: None)
+
+    def activate(install, *, transport=None, roles=None):
+        link._install, link._transport, link._roles = install, transport, roles
+
+    monkeypatch.setattr(link, "_activate", activate)
+    await link.login("http://127.0.0.1:1", "x" * 43, displays={"human": "本机玩家", "agent": ""})
+    assert writes == ([expected] if expected else [])
+
+
 _RESIGN_ROOM = "abcdefghijklmnop"
 _RESIGN_PAYLOAD = {"seat": 1, "expected_chair_epoch": 7}
 
