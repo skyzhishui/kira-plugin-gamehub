@@ -44,7 +44,7 @@ export function gameAssetPath(kind, file) {
 const ASSET_VERSIONS = { aeroplane: "a2", chess: "c1", uno: "u1" };
 
 /** 目录模块的独立样式表（页面按需加载，避免把牌桌皮肤塞进公共 app.css）。 */
-const SHEET_VERSIONS = { "uno/table.css": "u4", "doudizhu/table.css": "k3" };
+const SHEET_VERSIONS = { "uno/table.css": "u5", "doudizhu/table.css": "k4" };
 
 /** 目录模块的样式表地址；不想暴露的路径或未登记文件一律返回空串。 */
 export function gameSheetUrl(kind, file) {
@@ -104,8 +104,8 @@ export function loadGameModule(kind) {
   const urls = moduleUrls(k);
   if (k === "chess") urls[0] += "?v=2";
   if (k === "aeroplane") urls[0] += "?v=7";
-  if (k === "doudizhu") urls[0] += "?v=k16";
-  if (k === "uno") urls[0] += "?v=3";
+  if (k === "doudizhu") urls[0] += "?v=k17";
+  if (k === "uno") urls[0] += "?v=4";
   if (!urls.length) return Promise.resolve(null);
   if (!cache.has(k)) {
     cache.set(k, importFirst(urls));

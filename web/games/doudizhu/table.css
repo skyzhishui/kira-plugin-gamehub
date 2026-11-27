@@ -1066,13 +1066,8 @@ html.dark .dz-hints { background: rgba(10, 20, 30, 0.4); border-color: rgba(200,
   to { opacity: 1; transform: translateY(var(--lift, 0px)) rotate(var(--rot, 0deg)) scale(1); }
 }
 
-.dz-trick:not(.empty) .dz-trick-cards {
-  animation: dz-trick-pop 0.24s ease-out backwards;
-}
-@keyframes dz-trick-pop {
-  from { opacity: 0; transform: translateY(6px) scale(0.97); }
-  to { opacity: 1; transform: none; }
-}
+/* 桌面这一手的入场改由 table.js 按「权威状态换手」触发（play-anim.js）：
+ * 同一帧重复推送不会重播，减少动效时直接瞬时出现。 */
 
 @keyframes dz-bob {
   0%, 100% { transform: rotate(8deg) translateY(0); }
@@ -1081,7 +1076,6 @@ html.dark .dz-hints { background: rgba(10, 20, 30, 0.4); border-color: rgba(200,
 
 @media (prefers-reduced-motion: reduce) {
   .dz-hand-row .dz-card,
-  .dz-trick:not(.empty) .dz-trick-cards,
   .dz-over,
   .dz-sticker-sparkle { animation: none !important; }
   .dz-card { transition: none; }
@@ -1341,3 +1335,113 @@ html.dark .dz-hints { background: rgba(10, 20, 30, 0.4); border-color: rgba(200,
   opacity: 0.8;
 }
 .dz-header .dz-role-chip .dz-role-turn { border: 0; padding: 0 2px; opacity: 1; font-weight: 700; }
+
+/* Stable internal action band: bid/play/wait rows may switch without changing
+ * the card table height or shifting the felt/hand. */
+.dz-actions { min-height: 38px; }
+
+/* 在线房间的牌桌块比整页窄（外层还有 10px 内边距）：320 宽时托盘内宽只有 ~238px，
+ * 整页宽度的叠压档位在这里会被扇形旋转顶出 3px。只收紧在线牌桌的叠压量。 */
+@media (max-width: 400px) {
+  .online-board.dz-shell { --dz-overlap: 35px; }
+}
+/* 1600px+ 的整页大牌档按 1180px 宽的牌桌设计；在线房间的牌桌块最宽 900px
+ * （app.css），20 张手牌 + 两端扇形旋转会顶出托盘。这里只收紧在线牌桌的叠压量。 */
+@media (min-width: 1600px) and (min-height: 1000px) {
+  .online-board.dz-shell { --dz-overlap: 50px; }
+}
+
+/* ---------------- 桌面牌桌：撑满宿主槽位，不把页面操作行顶出视口 ----------------
+ * #board-shell 在桌面主布局里给牌桌一个确定高度。斗地主原来按内容增高，
+ * 三席 + 17 张手牌 + 底牌/桌面/最近动作合计约 708px，直接把 #actions
+ * （含「认输」）挤到视口之外并被 .match 的 overflow:hidden 裁掉。
+ * 这里改成和 UNO 同一套：牌桌撑满槽位、毡面吸收剩余高度，槽位越矮按容器
+ * 高度分档收紧（手牌牌面 → 纸带 → 最近动作旁白），手牌与按钮始终完整。
+ * 窄屏（≤880）走整页增高，与原来一致，这里不生效。 */
+@media (min-width: 881px) {
+  .board-shell.dz-shell {
+    flex: 1 1 auto;
+    min-height: 0;
+    container-type: size;
+  }
+  .board-shell.dz-shell .dz-table {
+    flex: 1 1 auto;
+    height: 100%;
+    max-height: 100%;
+    overflow: hidden;
+  }
+  .board-shell.dz-shell .dz-felt {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+  /* 桌面中央已经有「谁出的、什么牌型」，提示行不再重复同一句；把高度让给牌面。 */
+  .board-shell.dz-shell .dz-felt:has(.dz-trick:not(.empty)) .dz-need { display: none; }
+  /* 最近动作与桌面中央的同一手重复；有桌面牌时收起，把高度留给牌面。 */
+  .board-shell.dz-shell .dz-felt:has(.dz-trick:not(.empty)) .dz-recent { display: none; }
+
+  /* 900px 级笔记本：牌桌约 530 高。 */
+  @container (max-height: 620px) {
+    .board-shell.dz-shell .dz-table { gap: 6px; padding: 8px 12px 10px; }
+    .board-shell.dz-shell .dz-header { padding: 4px 30px 4px 10px; }
+    .board-shell.dz-shell .dz-felt { padding: 8px 12px 10px; --dz-mini-w: 34px; --dz-mini-h: 48px; }
+    .board-shell.dz-shell .dz-hand {
+      --dz-card-w: 54px;
+      --dz-card-h: 76px;
+      --dz-hand-pad-top: 20px;
+      min-height: 112px;
+    }
+    .board-shell.dz-shell .dz-hand-row .dz-card.selected,
+    .board-shell.dz-shell .dz-hand-row .dz-card.selected:hover {
+      transform: translateY(calc(-1 * (var(--dz-hand-pad-top, 20px) + var(--dz-card-h, 76px) * 1.16)))
+        rotate(var(--rot, 0deg));
+    }
+    .board-shell.dz-shell .dz-trick { min-height: 86px; padding: 4px 12px 6px; }
+    /* 最近动作与桌面中央的「要压的牌」重复；牌桌变矮时只在右侧对局记录里留全量。 */
+    .board-shell.dz-shell .dz-recent { display: none; }
+    .board-shell.dz-shell .dz-actions { min-height: 34px; }
+  }
+
+  /* 800px 级笔记本：牌桌约 430 高。 */
+  @container (max-height: 470px) {
+    .board-shell.dz-shell .dz-table { gap: 5px; padding: 7px 10px 9px; }
+    .board-shell.dz-shell .dz-header { padding: 3px 26px 3px 8px; }
+    .board-shell.dz-shell .dz-header .dz-bid-history { display: none; }
+    .board-shell.dz-shell .dz-felt { padding: 6px 10px 8px; gap: 4px; --dz-mini-w: 30px; --dz-mini-h: 42px; }
+    .board-shell.dz-shell .dz-hand {
+      --dz-card-w: 46px;
+      --dz-card-h: 64px;
+      --dz-hand-pad-top: 16px;
+      min-height: 94px;
+    }
+    .board-shell.dz-shell .dz-hand-row .dz-card.selected,
+    .board-shell.dz-shell .dz-hand-row .dz-card.selected:hover {
+      transform: translateY(calc(-1 * (var(--dz-hand-pad-top, 16px) + var(--dz-card-h, 64px) * 1.16)))
+        rotate(var(--rot, 0deg));
+    }
+    .board-shell.dz-shell .dz-trick { min-height: 72px; padding: 3px 10px 5px; }
+    .board-shell.dz-shell .dz-recent { display: none; }
+    .board-shell.dz-shell .dz-actions { min-height: 32px; }
+  }
+
+  /* 极矮窗口：只留底牌、桌面的一手与手牌。 */
+  @container (max-height: 380px) {
+    .board-shell.dz-shell .dz-table { gap: 4px; padding: 6px 8px 8px; }
+    .board-shell.dz-shell .dz-header { padding: 2px 22px 2px 7px; }
+    .board-shell.dz-shell .dz-seat-roles { display: none; }
+    .board-shell.dz-shell .dz-felt { padding: 5px 8px 7px; gap: 3px; }
+    .board-shell.dz-shell .dz-hand {
+      --dz-card-w: 40px;
+      --dz-card-h: 56px;
+      --dz-hand-pad-top: 12px;
+      min-height: 80px;
+    }
+    .board-shell.dz-shell .dz-hand-row .dz-card.selected,
+    .board-shell.dz-shell .dz-hand-row .dz-card.selected:hover {
+      transform: translateY(calc(-1 * (var(--dz-hand-pad-top, 12px) + var(--dz-card-h, 56px) * 1.16)))
+        rotate(var(--rot, 0deg));
+    }
+    .board-shell.dz-shell .dz-bottom { display: none; }
+    .board-shell.dz-shell .dz-trick { min-height: 62px; }
+    .board-shell.dz-shell .dz-actions { min-height: 30px; }
+  }
+}

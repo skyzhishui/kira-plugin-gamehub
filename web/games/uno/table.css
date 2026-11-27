@@ -66,7 +66,7 @@
   gap: 8px;
   width: 100%;
   max-width: 720px;
-  /* flex 主轴（列）可收缩：再长的牌桌也留在 #board-shell 内，由自身滚动 */
+  /* flex 主轴（列）可收缩：再长的牌桌也留在 #board-shell 内。 */
   flex: 0 1 auto;
   max-height: 100%;
   min-width: 0;
@@ -84,10 +84,10 @@
     0 0 0 4px rgba(122, 79, 42, 0.16) inset,
     0 18px 40px rgba(74, 44, 20, 0.34),
     0 4px 10px rgba(74, 44, 20, 0.22);
-  overflow-x: hidden;
-  overflow-y: auto;
+  /* 与斗地主同一取舍：牌桌自己不滚（内滚动条会把毡面/手牌切成两截），
+   * 桌面把高度让给毡面，窄屏整页增高。 */
+  overflow: hidden;
   color: var(--uno-brown);
-  scrollbar-width: thin;
 }
 
 /* 暗角：桌边更沉、中间更亮（贴纸/牌/信息都在上层） */
@@ -1191,4 +1191,129 @@ html.dark .uno-actions-row .btn.uno-challenge-btn {
   .uno-table[data-players="3"] .uno-players,
   .uno-table[data-players="4"] .uno-players { display: flex; flex-wrap: nowrap; overflow-x: auto; }
   .uno-player { max-width: none; }
+}
+
+/* 在线房间的牌桌块比整页窄（外层还有 10px 内边距）：320 宽时托盘内宽只有 ~238px，
+ * 整页宽度的叠压档位在这里会顶出几像素（两端扇形还有 ±5° 的旋转外扩）。
+ * 只收紧在线牌桌的叠压量，整页布局与桌面档位不动。 */
+@media (max-width: 400px) {
+  .online-board.uno-shell {
+    --uno-overlap: 16px;
+    --uno-ol-lg: 24px;
+    --uno-ol-sm: 30px;
+    --uno-ol-xs: 33px;
+  }
+}
+
+/* Stable internal action band: play/challenge/wait rows may switch without
+ * changing the card table height. Reserve the button row (32px) + gap (5px) +
+ * wait line (17px); hiding the row must not shrink the felt or move the page. */
+.uno-actions { min-height: 54px; }
+@media (max-width: 480px) { .uno-actions { min-height: 68px; } }
+
+/* ---------------- 桌面牌桌：撑满宿主槽位，不在牌桌内滚动 ----------------
+ * #board-shell 在主布局里给了牌桌一个确定高度。牌桌撑满它、毡面吸收剩余高度，
+ * 手牌托盘保持牌高不被裁；宿主越矮，按槽位高度分档收紧（牌面 → 牌桌纸带 →
+ * 旁白行），牌堆/顶牌/手牌始终优先，绝不切牌。
+ * 窄屏（≤880）走整页增高，与斗地主同一取舍，这里不生效。 */
+@media (min-width: 881px) {
+  .board-shell.uno-shell {
+    flex: 1 1 auto;
+    min-height: 0;
+    container-type: size;
+  }
+  .board-shell.uno-shell .uno-table {
+    flex: 1 1 auto;
+    height: 100%;
+    max-height: 100%;
+    overflow: hidden;
+  }
+  .board-shell.uno-shell .uno-felt {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+  /* 「刚抽到 / 挑战」本身就是一句提示：这时不再重复桌面提示行，
+   * 抽到的牌也缩到迷你档，毡面才不会被这一行顶出去。 */
+  .board-shell.uno-shell .uno-drawn .uno-card {
+    --uno-card-w: 48px;
+    --uno-card-h: 69px;
+    --uno-mini-w: 34px;
+    --uno-mini-h: 49px;
+  }
+  .board-shell.uno-shell .uno-felt:has(.uno-drawn:not(.hidden)) .uno-need,
+  .board-shell.uno-shell .uno-felt:has(.uno-challenge:not(.hidden)) .uno-need,
+  .board-shell.uno-shell .uno-felt:has(.uno-drawn:not(.hidden)) .uno-recent,
+  .board-shell.uno-shell .uno-felt:has(.uno-challenge:not(.hidden)) .uno-recent { display: none; }
+  /* 最近一手已经在毡面上了，六张牌的弃牌记录不再同时挤占同一块高度。 */
+  .board-shell.uno-shell .uno-felt:has(.uno-last:not(.hidden)) .uno-recent { display: none; }
+  .board-shell.uno-shell .uno-challenge-card {
+    --uno-mini-w: 40px;
+    --uno-mini-h: 57px;
+  }
+
+  /* 900px 级笔记本：牌桌约 480 高。收起两席重复的座位芯片与弃牌记录旁白，
+   * 牌面降一档；顶牌说明并进牌堆（毡面仍保留颜色/牌堆/提示）。
+   * 抽到牌或 +4 挑战时，毡面只留「牌堆 + 刚抽到/挑战」这一组，避免裁牌。 */
+  @container (max-height: 620px) {
+    .board-shell.uno-shell .uno-table { gap: 6px; padding: 8px 12px 10px; }
+    .board-shell.uno-shell .uno-table[data-players="2"] .uno-players { display: none; }
+    .board-shell.uno-shell .uno-header { padding: 4px 30px 4px 10px; }
+    .board-shell.uno-shell .uno-felt { padding: 10px 12px 12px; --uno-mini-w: 38px; --uno-mini-h: 54px; }
+    .board-shell.uno-shell .uno-table-area { min-height: 104px; }
+    .board-shell.uno-shell .uno-hand {
+      --uno-card-w: 64px;
+      --uno-card-h: 92px;
+      --uno-hand-pad-top: 26px;
+      min-height: 126px;
+    }
+    .board-shell.uno-shell .uno-recent { display: none; }
+    .board-shell.uno-shell .uno-top { display: none; }
+    .board-shell.uno-shell .uno-drawn { padding: 3px 9px; }
+    .board-shell.uno-shell .uno-drawn .uno-card { --uno-card-w: 40px; --uno-card-h: 57px; --uno-mini-w: 28px; --uno-mini-h: 41px; }
+    .board-shell.uno-shell .uno-felt:has(.uno-drawn:not(.hidden)) .uno-color-slot,
+    .board-shell.uno-shell .uno-felt:has(.uno-challenge:not(.hidden)) .uno-color-slot,
+    .board-shell.uno-shell .uno-felt:has(.uno-drawn:not(.hidden)) .uno-need,
+    .board-shell.uno-shell .uno-felt:has(.uno-challenge:not(.hidden)) .uno-need,
+    .board-shell.uno-shell .uno-felt:has(.uno-drawn:not(.hidden)) .uno-last { display: none; }
+  }
+
+  /* 800px 级笔记本：牌桌约 380 高。牌面/纸带再降一档。 */
+  @container (max-height: 470px) {
+    .board-shell.uno-shell .uno-table { gap: 5px; padding: 7px 10px 9px; }
+    .board-shell.uno-shell .uno-header { padding: 3px 26px 3px 8px; }
+    .board-shell.uno-shell .uno-felt { padding: 7px 10px 9px; --uno-mini-w: 32px; --uno-mini-h: 46px; }
+    .board-shell.uno-shell .uno-table-area { min-height: 96px; }
+    .board-shell.uno-shell .uno-hand {
+      --uno-card-w: 54px;
+      --uno-card-h: 78px;
+      --uno-hand-pad-top: 20px;
+      min-height: 106px;
+    }
+    .board-shell.uno-shell .uno-recent { display: none; }
+    .board-shell.uno-shell .uno-actions { min-height: 46px; }
+  }
+
+  /* 极矮窗口（约 720px 高）：只留手牌、牌堆与提示，颜色已画在顶牌上。 */
+  @container (max-height: 380px) {
+    .board-shell.uno-shell .uno-table { gap: 4px; padding: 6px 8px 8px; }
+    .board-shell.uno-shell .uno-header { padding: 2px 22px 2px 7px; }
+    .board-shell.uno-shell .uno-felt { padding: 5px 8px 7px; gap: 3px; --uno-mini-w: 26px; --uno-mini-h: 37px; }
+    .board-shell.uno-shell .uno-table-area { min-height: 0; gap: 3px; }
+    .board-shell.uno-shell .uno-stock-label { font-size: 9px; }
+    .board-shell.uno-shell .uno-hand {
+      --uno-card-w: 48px;
+      --uno-card-h: 68px;
+      --uno-hand-pad-top: 16px;
+      min-height: 92px;
+    }
+    .board-shell.uno-shell .uno-color-slot { display: none; }
+    .board-shell.uno-shell .uno-need { display: none; }
+    .board-shell.uno-shell .uno-last { display: none; }
+    .board-shell.uno-shell .uno-drawn { padding: 2px 7px; gap: 6px; }
+    .board-shell.uno-shell .uno-drawn .uno-card { --uno-card-w: 34px; --uno-card-h: 49px; --uno-mini-w: 24px; --uno-mini-h: 35px; }
+    .board-shell.uno-shell .uno-drawn-hint { display: none; }
+    .board-shell.uno-shell .uno-challenge { padding: 4px 8px; }
+    .board-shell.uno-shell .uno-challenge-card { --uno-mini-w: 26px; --uno-mini-h: 37px; }
+    .board-shell.uno-shell .uno-actions { min-height: 42px; }
+  }
 }

@@ -7,8 +7,11 @@
  *   牌型/压牌合法性 100% 交给服务端。
  * - view.hints 是唯一提示来源；没有提示就不发明建议。
  * - 所有文案 textContent 渲染（零 HTML 注入面）。
+ * - 出牌落桌：由「桌面这一手换了」这一权威差值触发一次短动效（play-anim.js），
+ *   动效期间手牌不可点；减少动效 / 无 WAAPI 时直接走瞬时路径。
  */
 
+import { centerOf, centerOfAll, flyInto } from "./play-anim.js?v=1";
 import {
   actionCards,
   actionName,
@@ -64,6 +67,16 @@ function clear(node) {
 function handNoOf(view) {
   const n = view && view.handNo;
   return typeof n === "number" ? n : null;
+}
+
+/** 桌面这一手的签名：座位 + 牌 + 局号（导出供定向测试使用）。只有它变手了才算「新出的一手」，
+ * 同一帧重复推送（只多了聊天/版本号）不会重播。 */
+export function trickSigOf(view) {
+  const t = view && view.trick;
+  if (!t || typeof t !== "object") return "";
+  const cards = Array.isArray(t.cards) ? t.cards.join(",") : "";
+  if (!cards) return "";
+  return `${handNoOf(view) == null ? "" : handNoOf(view)}|${t.seat}|${cards}|${t.name || ""}`;
 }
 
 /** 写 CSS 自定义属性。测试用的 FakeEl 没有 style.setProperty，回退成下标赋值。 */
@@ -293,6 +306,10 @@ export function mountTable(host, { onPlace } = {}) {
   // 动画，对手出牌/叫分/版本推送引起的重渲染不再整手闪烁。
   let lastHandSize = -1;
   let lastHandNo = null;
+  // 出牌动效：上一手的桌面签名 + 动效期间的手牌锁 + 上一帧版本。
+  let lastTrickSig = null;
+  let lastVersion = null;
+  let settling = 0;
 
   function currentView() {
     return current && current.view ? current.view : null;
@@ -300,7 +317,7 @@ export function mountTable(host, { onPlace } = {}) {
 
   function interactive() {
     const view = currentView();
-    if (!view || opts.busy || opts.over) return false;
+    if (!view || opts.busy || opts.over || settling > 0) return false;
     return !!opts.canAct && myTurnOf(view, you);
   }
 
@@ -686,6 +703,56 @@ export function mountTable(host, { onPlace } = {}) {
     if (move) submit(move);
   });
 
+  /** 来源点：自己出的牌取那几张手牌的中心，对手出的牌取顶栏座位芯片。 */
+  function sourcePoint(seat, cards, asYou) {
+    if (typeof felt.getBoundingClientRect !== "function") return null;
+    if (seat != null && seat === asYou) {
+      const nodes = (cards || []).map((id) => cardButtons.get(String(id).toUpperCase())).filter(Boolean);
+      return nodes.length ? centerOfAll(nodes) : centerOf(handEl);
+    }
+    const chip = seat != null && typeof seatRolesEl.querySelector === "function"
+      ? seatRolesEl.querySelector(`.dz-role-chip[data-seat="${seat}"]`)
+      : null;
+    return centerOf(chip) || centerOf(felt);
+  }
+
+  /** 把刚落桌的这一手从来源飞进桌面中央；动效期间手牌不可点，结束再解锁。 */
+  function animatePlay(fromPoint) {
+    if (typeof trickEl.querySelector !== "function") return;
+    const target = trickEl.querySelector(".dz-trick-cards");
+    const anim = flyInto(target, fromPoint || felt);
+    if (!anim) return;
+    settling += 1;
+    root.dataset.settling = "1";
+    cardButtons.forEach((node) => { node.disabled = true; });
+    // 动效期间按钮同步禁用（点击本来会被 interactive() 拦住，别让人以为没反应）。
+    [hintBtn, passBtn, playBtn].forEach((b) => { if (b) b.disabled = true; });
+    const release = () => {
+      if (released) return;
+      released = true;
+      settling = Math.max(0, settling - 1);
+      if (!settling) {
+        root.dataset.settling = "";
+        const now = currentView();
+        // 只还原点击态，不重建手牌（重建会丢焦点、重放发牌动画）。
+        if (now) {
+          const playable = interactive();
+          cardButtons.forEach((node) => { node.disabled = !playable; });
+          // 还原动效期间临时禁用的按钮（平时它们只切显隐、不设 disabled）。
+          [hintBtn, passBtn].forEach((b) => { if (b) b.disabled = false; });
+          renderControls(now);
+        }
+      }
+    };
+    let released = false;
+    // 结束以「动画完成」为准，但要有一道兜底：无头/后台标签页里 WAAPI 的
+    // finished 可能被节流，210ms 后必须解锁，绝不把手牌永久锁死。
+    if (typeof anim.finished === "object" && anim.finished && typeof anim.finished.then === "function") {
+      anim.finished.then(release, release);
+    }
+    if (typeof setTimeout === "function") setTimeout(release, 210); else release();
+  }
+
   /* ---------------- 生命周期 ---------------- */
 
   function update(match, nextOpts = {}) {
@@ -709,6 +776,19 @@ export function mountTable(host, { onPlace } = {}) {
       return;
     }
     lastSig = sig;
+    // 重建 DOM 之前：先用上一帧的「桌面这一手」和上一份手牌节点判定要不要播、
+    // 并从哪些手牌位置起飞（牌节点马上会被清掉）。
+    const prevSigTrick = lastTrickSig;
+    const nextTrick = trickSigOf(match.view);
+    const nextVersion = Number.isInteger(match.version) ? match.version : null;
+    const freshFrame = nextVersion == null || lastVersion == null || nextVersion === lastVersion + 1;
+    // lastTrickSig === null 是首帧（含重连后的第一次渲染）：只记签名，不补播。
+    const runAnim = lastTrickSig !== null && !!nextTrick && nextTrick !== prevSigTrick && freshFrame;
+    const fromPoint = runAnim
+      ? sourcePoint(trickInfo(match.view)?.seat, trickInfo(match.view)?.cards, you)
+      : null;
+    lastTrickSig = nextTrick;
+    if (nextVersion != null) lastVersion = nextVersion;
     current = match;
     opts = next;
     const view = match.view;
@@ -747,6 +827,7 @@ export function mountTable(host, { onPlace } = {}) {
     renderBids(view);
     renderHints(view);
     renderControls(view);
+    if (runAnim) animatePlay(fromPoint);
   }
 
   function destroy() {
@@ -761,6 +842,9 @@ export function mountTable(host, { onPlace } = {}) {
     lastSig = "";
     lastHandSize = -1;
     lastHandNo = null;
+    lastTrickSig = null;
+    lastVersion = null;
+    settling = 0;
   }
 
   return { update, destroy };

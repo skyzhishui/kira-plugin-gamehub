@@ -348,7 +348,7 @@ test("对局页：UNO 日志只按规范 move 翻，不读 text/cards", () => {
 
 test("match.html：加载 uno/table.css 且版本化", () => {
   const html = read("match.html");
-  assert.match(html, /games\/uno\/table\.css\?v=u4/);
+  assert.match(html, /games\/uno\/table\.css\?v=u5/);
 });
 
 test("uno/table.css：作用域 + 四色 + 断点 + reduced-motion", () => {

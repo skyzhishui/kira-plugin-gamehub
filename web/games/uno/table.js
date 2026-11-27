@@ -7,8 +7,11 @@
  *   （logic.selectionMoveOf），前端零规则。
  * - 万能牌（W / WD4）选中后先展开四色选择，选完才拼成 play W R。
  * - 所有文案 textContent 渲染（零 HTML 注入面）；牌面插画缺失时退回 CSS 符号。
+ * - 出牌落桌：由「顶牌换了」这一权威差值触发一次短动效（play-anim.js），
+ *   动效期间手牌不可点；减少动效 / 无 WAAPI 时直接走瞬时路径。
  */
 
+import { centerOf, flyInto } from "./play-anim.js?v=1";
 import {
   COLOR_LABELS,
   COLOR_ORDER,
@@ -87,6 +90,24 @@ function stickerImg(cls, src, alt = "") {
     if (node && typeof node.remove === "function") node.remove();
   });
   return node;
+}
+
+/** 出牌事件：只认「顶牌真的换了一张」这一权威差值（导出供定向测试使用）。
+ * 重复帧（同 id/同色/同张数）签名相同，不重播；重连后的首帧没有上一帧可比值，
+ * 调用方据此跳过动效。 */
+export function playEventOf(prev, next) {
+  if (!prev || !next) return null;
+  if (phaseOf(prev) === "over") return null;
+  const before = topOf(prev);
+  const after = topOf(next);
+  if (!before || !after) return null;
+  if (before.card.id === after.card.id && before.color === after.color) return null;
+  const counts = Array.isArray(next.counts) ? next.counts.join(",") : "";
+  return {
+    card: after.card,
+    actor: Number.isInteger(prev.current) ? prev.current : null,
+    sig: `${after.card.id}|${after.color || ""}|${counts}`,
+  };
 }
 
 const COLOR_CLASS = { R: "c-red", Y: "c-yellow", G: "c-green", B: "c-blue" };
@@ -322,12 +343,16 @@ export function mountTable(host, { onPlace } = {}) {
   let lastSig = "";
   let lastHandSize = -1;
   let lastPhase = "";
+  // 出牌动效：上一帧的顶牌签名 + 由动效短暂锁住的手牌（避免落桌前又点下一张）。
+  let lastPlaySig = null;
+  let settling = 0;
+  let lastVersion = null;
 
   const currentView = () => (current && current.view ? current.view : null);
 
   function interactive() {
     const view = currentView();
-    if (!view || opts.busy || opts.over) return false;
+    if (!view || opts.busy || opts.over || settling > 0) return false;
     return canActNow(view, { canAct: opts.canAct, busy: opts.busy, over: opts.over, you });
   }
 
@@ -662,6 +687,71 @@ export function mountTable(host, { onPlace } = {}) {
     waitEl.classList.toggle("hidden", !waitEl.textContent);
   }
 
+  /* ---------------- 出牌落桌动效 ---------------- */
+
+  /** 来源点：自己出的牌取刚才那张手牌/刚抽到的牌的位置，对手出的牌取座位卡。
+   * 必须在重建 DOM 之前调用（牌节点马上会被清掉）。 */
+  function sourcePoint(actor, card, asYou) {
+    if (typeof felt.getBoundingClientRect !== "function") return null;
+    if (actor != null && actor === asYou) {
+      const id = card ? String(card.id) : "";
+      const node = (id && cardButtons.get(id)) || drawnBtn || handEl;
+      return centerOf(node);
+    }
+    const chip = actor != null && typeof playersEl.querySelector === "function"
+      ? playersEl.querySelector(`.uno-player[data-seat="${actor}"]`)
+      : null;
+    return centerOf(chip) || centerOf(felt);
+  }
+
+  /** 把刚落桌的顶牌从来源飞过去；动效期间手牌不可点，结束再解锁。
+   * 已由调用方写好 lastPlaySig：这里只负责画，不负责判定要不要画。 */
+  function animatePlay(fromPoint) {
+    if (typeof discardEl.querySelector !== "function") return;
+    const topCard = discardEl.querySelector(".uno-discard-card.is-top");
+    const anim = flyInto(topCard, fromPoint || felt);
+    if (!anim) return;
+    settling += 1;
+    root.dataset.settling = "1";
+    cardButtons.forEach((node) => { node.disabled = true; });
+    if (drawnBtn) drawnBtn.disabled = true;
+    // 动效期间按钮也不要在视觉上「可点」：点击本来就会被 interactive() 拦住，
+    // 这里同步禁用态，避免用户以为没反应。
+    [drawBtn, endBtn, challengeBtn, passBtn, playBtn].forEach((b) => { if (b) b.disabled = true; });
+    const release = () => {
+      if (released) return;
+      released = true;
+      settling = Math.max(0, settling - 1);
+      if (!settling) {
+        root.dataset.settling = "";
+        const now = currentView();
+        // 只把牌重新点亮，不重建手牌节点：重建会丢掉键盘焦点。
+        if (now) {
+          const playable = interactive();
+          cardButtons.forEach((node, id) => {
+            const allowed = playable && canPlayCard(now, id);
+            node.disabled = !allowed;
+            node.classList.toggle("playable", allowed);
+          });
+          const drawnNow = drawnOf(now, you);
+          if (drawnBtn && drawnNow) drawnBtn.disabled = !(playable && canPlayCard(now, drawnNow.card.id));
+          // 这些按钮平时只切换显隐、不设 disabled；动效时临时禁用，收尾必须还原，
+          // 否则「抽一张/不出/挑战」会一直灰着（点击本身还有 interactive() 兜底）。
+          [drawBtn, endBtn, challengeBtn, passBtn].forEach((b) => { if (b) b.disabled = false; });
+          renderActions(now);
+          syncSelection();
+        }
+      }
+    };
+    let released = false;
+    // 结束以「动画完成」为准，但要有一道兜底：无头/后台标签页里 WAAPI 的
+    // finished 可能被节流，210ms 后必须解锁，绝不把手牌永久锁死。
+    if (typeof anim.finished === "object" && anim.finished && typeof anim.finished.then === "function") {
+      anim.finished.then(release, release);
+    }
+    if (typeof setTimeout === "function") setTimeout(release, 210); else release();
+  }
+
   /* ---------------- 生命周期 ---------------- */
 
   function update(match, nextOpts = {}) {
@@ -683,10 +773,21 @@ export function mountTable(host, { onPlace } = {}) {
       return;
     }
     lastSig = sig;
+    const prevView = currentView();
+    const prevYou = you;
+    // 清空/重建 DOM 之前先量来源：自己出的那张牌/抽到的牌此刻还在手牌里。
+    const playEvent = playEventOf(prevView, match.view);
+    // 版本必须正好 +1 才算「新鲜」的一手：断线重连/跳帧（差 2 以上）不补播旧动作。
+    const nextVersion = Number.isInteger(match.version) ? match.version : null;
+    const freshFrame = nextVersion == null || lastVersion == null || nextVersion === lastVersion + 1;
+    const runAnim = !!playEvent && freshFrame && playEvent.sig !== lastPlaySig;
+    // 无论播不播，都记下这一手的签名：断线/跳帧后的同一手不会再补播。
+    if (playEvent) lastPlaySig = playEvent.sig;
+    if (nextVersion != null) lastVersion = nextVersion;
+    const fromPoint = runAnim ? sourcePoint(playEvent.actor, playEvent.card, prevYou) : null;
     current = match;
     opts = next;
     const view = match.view;
-    const prevYou = you;
     you = youOf(view, match);
     hand = Array.isArray(view.hand) ? view.hand.filter((c) => parseCard(c)) : [];
 
@@ -729,6 +830,7 @@ export function mountTable(host, { onPlace } = {}) {
     renderPicker(view);
     renderActions(view);
     syncSelection();
+    if (runAnim) animatePlay(fromPoint);
   }
 
   drawBtn.addEventListener("click", () => submit("draw"));
@@ -757,6 +859,9 @@ export function mountTable(host, { onPlace } = {}) {
     lastSig = "";
     lastHandSize = -1;
     lastPhase = "";
+    lastPlaySig = null;
+    settling = 0;
+    lastVersion = null;
   }
 
   return { update, destroy };

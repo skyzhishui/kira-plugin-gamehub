@@ -311,6 +311,54 @@ export function normalizePerson(raw) {
   };
 }
 
+/** Waiting-room occupant row. Authority shape:
+ *  {identity_id, seat|null, ready, profile|null}. Only public profile fields survive. */
+export function normalizeOccupant(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const identityId = String(raw.identity_id || "").trim();
+  if (!identityId) return null;
+  return {
+    identity_id: identityId,
+    seat: Number.isInteger(raw.seat) && raw.seat >= 0 ? raw.seat : null,
+    ready: raw.ready === true,
+    profile: normalizePerson(raw.profile),
+  };
+}
+
+/** Max occupants shown; waiting rooms are bounded by the authority. */
+export function normalizeOccupants(raw, limit = 16) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw.slice(0, Math.max(0, limit))) {
+    const row = normalizeOccupant(item);
+    if (row) out.push(row);
+  }
+  return out;
+}
+
+/** `seat_transfer` is the host's own-installation waiting-room preview. The UI
+ *  may show `owner` and use `expectedVersion` only as state; the browser command
+ *  never carries it. Invalid shapes are treated as absent. */
+export function normalizeSeatTransfer(raw, roomVersion = null) {
+  if (!raw || typeof raw !== "object") return null;
+  const owner = raw.owner === "human" || raw.owner === "agent" ? raw.owner : "";
+  const expected = raw.expected_version ?? raw.expectedVersion;
+  if (!owner || !Number.isInteger(expected) || expected < 0) return null;
+  if (Number.isInteger(roomVersion) && expected !== roomVersion) return null;
+  return { owner, expectedVersion: expected };
+}
+
+/** Optional verified in-play takeover preview. Host lanes may expose it on a
+ *  spectator room when the paired AI is seated and takeover is allowed. */
+export function normalizeTakeoverPreview(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const seat = raw.seat;
+  const epoch = raw.expected_chair_epoch ?? raw.expectedChairEpoch;
+  if (!Number.isInteger(seat) || seat < 0) return null;
+  if (!Number.isInteger(epoch) || epoch < 0) return null;
+  return { seat, expectedChairEpoch: epoch };
+}
+
 /** `profiles` 固定两行：human / agent；缺席是 null（界面显示「未登记」）。
  * 角色一律按 key 定（这一层就是「谁是这台机器的人、谁是 AI 队友」），
  * 不依赖服务端在档案里重复的 kind 字段。 */
@@ -601,10 +649,17 @@ export function roomFrameKey(room) {
   ]);
   const turn = room.turn ? [room.turn.seat, room.turn.turnId, room.turn.phase] : null;
   const roster = (room.participants || []).map((p) => p && p.identity_id);
+  const occupants = (room.occupants || []).map((row) => [
+    row.identity_id, row.seat, row.ready ? 1 : 0,
+    row.profile ? row.profile.identity_id : "",
+  ]);
   const notice = room.notice ? [room.notice.code, room.notice.deadline] : null;
+  const transfer = room.seatTransfer ? [room.seatTransfer.owner, room.seatTransfer.expectedVersion] : null;
+  const takeover = room.takeover ? [room.takeover.seat, room.takeover.expectedChairEpoch] : null;
   return JSON.stringify([
     room.id, room.kind, room.status, room.version, room.seq, room.viewerRole,
     room.seat, room.chairEpoch, room.host, room.delegated ? 1 : 0,
+    room.roomVersion, occupants, transfer, takeover, room.takeoverAvailable ? 1 : 0,
     turn, room.chatSeq, (room.chat || []).length, room.outcome, seats, roster, notice,
   ]);
 }
@@ -720,7 +775,10 @@ export function normalizeRoom(raw) {
   const participants = normalizeRoster(seats ? seats.map((row) => row.person) : raw.participants || raw.players);
   const chat = normalizeChat(raw.chat || raw.messages);
   const view = raw.view && typeof raw.view === "object" ? raw.view : null;
-  if (!id && !participants.length && !chat.events.length && !raw.title && !raw.kind) return null;
+  const roomVersion = Number.isInteger(raw.room_version) && raw.room_version >= 0
+    ? raw.room_version : null;
+  const occupants = normalizeOccupants(raw.occupants);
+  if (!id && !participants.length && !occupants.length && !chat.events.length && !raw.title && !raw.kind) return null;
 
   const turn = raw.turn && typeof raw.turn === "object" ? raw.turn : null;
   const outcome = raw.outcome && typeof raw.outcome === "object" ? raw.outcome : null;
@@ -738,6 +796,15 @@ export function normalizeRoom(raw) {
     member: raw.member === true,
     // 房主：room.state 里的 host_identity 是权威值（大厅卡片可能已经消失）。
     host: String(raw.host_identity || "").trim(),
+    // Waiting-room authority fields. `roomVersion` is the waiting CAS generation,
+    // never the match version; seatTransfer.expectedVersion stays out of commands.
+    roomVersion,
+    occupants,
+    seatTransfer: normalizeSeatTransfer(raw.seat_transfer, roomVersion),
+    // Final playing-spectator contract: positive authority/host hint only.
+    // Never infer this from room phase, waiting transfer, or local defaults.
+    takeoverAvailable: raw.takeover_available === true,
+    takeover: normalizeTakeoverPreview(raw.takeover || raw.takeover_preview),
     delegated,
     delegate: delegated,
     // frame 序号：服务端每推一帧递增（可能重置），浏览器侧用它做单调守卫。
@@ -858,6 +925,16 @@ export function waitingReadinessNori(room, { myId = "", admitted = false } = {})
   if (!room || room.status !== "waiting") return null;
   const seat = mySeat(room);
   if (seat) return { seated: true, ready: seat.ready === true, member: true, row: seat };
+  // Authoritative occupants prove membership before the first chair is bound.
+  const occupant = (room.occupants || []).find((row) => row.identity_id === myId);
+  if (occupant) {
+    return {
+      seated: occupant.seat !== null,
+      ready: occupant.ready === true,
+      member: true,
+      row: occupant.seat === null ? null : { seat: occupant.seat, occupied: true, ready: occupant.ready, person: occupant.profile },
+    };
+  }
   const host = !!(myId && room.host && room.host === myId);
   return {
     seated: false,
@@ -892,6 +969,11 @@ export function waitingReadinessKira(room, { myId = "", admitted = false, specta
   if (spectating) return { seated: false, ready: false, member: false };
   const seat = mySeat(room);
   if (seat) return { seated: true, ready: seat.ready === true, member: true };
+  // Authoritative occupant rows are the membership proof before chair binding.
+  const occupant = (room.occupants || []).find((row) => row.identity_id === myId);
+  if (occupant) {
+    return { seated: occupant.seat !== null, ready: occupant.ready === true, member: true };
+  }
   const host = !!(myId && room.host && room.host === myId);
   return {
     seated: false,
@@ -1300,7 +1382,14 @@ export function normalizeSpectatorRoom(raw) {
     chairEpoch: null,
     member: false,
     delegated: false,
+    delegate: false,
     notice: null,
+    // Spectator projections never carry room chat or host identity. Clear them
+    // defensively even if an older host includes them.
+    host: "",
+    chat: [],
+    chatSeq: 0,
+    chatTruncated: false,
     view: publicGameView(room.view),
     spectator: true,
   };

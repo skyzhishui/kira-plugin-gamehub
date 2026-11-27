@@ -8,7 +8,7 @@
  * challenge / pass）。座位卡、头像、思考与气泡由 match.js 统一渲染。
  */
 
-import { mountTable } from "./table.js?v=3";
+import { mountTable } from "./table.js?v=4";
 
 export * from "./logic.js?v=2";
 

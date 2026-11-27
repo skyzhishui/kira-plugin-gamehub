@@ -719,13 +719,14 @@ async function smoke() {
     await waitFor(cdp, "从列表直接加入公开房", visible("online-ready"));
     await click("online-ready");
     await waitFor(cdp, "准备后按钮变为「取消准备」", `document.getElementById("online-ready")?.textContent === "取消准备"`);
-    await click("online-agent-join");
-    await waitFor(cdp, "邀请 AI 入席后可开局", `!!document.querySelector("#online-room .seat-card.is-agent") &&
-      document.getElementById("online-start")?.disabled === false`);
-    // 在线对局内的 AI 头像必须取权威档案（不是本地素材、也不是首字兜底）。
+    await click("online-room-agent-join");
+    await waitFor(cdp, "邀请 AI 入席后可开局", `document.getElementById("online-start")?.disabled === false`);
+    // 等待房按 Nori 的名单式布局列出成员，所以在 roster/person/seat 三种承载上都认权威头像。
     await waitFor(cdp, "在线对局座位显示权威 AI 头像", `(() => {
       const img = document.querySelector('#online-room .seat-card.is-agent[data-uid="${AGENT.identity_id}"] .online-avatar img')
-        || document.querySelector('#online-room .seat-card.is-agent .online-avatar img');
+        || document.querySelector('#online-room .seat-card.is-agent .online-avatar img')
+        || document.querySelector('#online-room .online-person[data-uid="${AGENT.identity_id}"] .online-avatar img')
+        || document.querySelector('#online-room .roster-row[data-uid="${AGENT.identity_id}"] .online-avatar img');
       return !!img && img.complete && img.naturalWidth > 0
         && img.getAttribute('src') === ${JSON.stringify(mock.origin + AGENT.avatar_url)};
     })()`);
