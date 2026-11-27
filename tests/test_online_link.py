@@ -257,6 +257,55 @@ async def test_resign_maps_the_authoritys_non_playing_race_without_changing_join
         await link.command("room.join", room=_RESIGN_ROOM)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["human", "agent"])
+@pytest.mark.parametrize("status", ["waiting", "starting", "playing", "settled", "archived", "abandoned"])
+@pytest.mark.parametrize("left", [False, True])
+async def test_leave_clears_the_cached_room_on_any_successful_ack(tmp_path, monkeypatch, kind, status, left):
+    # A successful leave ack means the authority no longer holds this identity
+    # in the room. left=false is not limited to terminal rooms: it is also what
+    # a stale playing/starting cache gets once the authority already dropped the
+    # seat, so every successful ack must clear the cached room (or the page
+    # stays stuck, which is the bug this PR fixes).
+    link, role = _resign_link(tmp_path, kind)
+    role.room["status"] = status
+    seen = []
+    link.subscribe_room(kind, seen.append)
+
+    async def send(request_role, path, *, body, rid, **kwargs):
+        assert request_role is role
+        assert path == f"/v1/rooms/{_RESIGN_ROOM}/leave" and body == {}
+        return {"room_id": _RESIGN_ROOM, "left": left}
+
+    monkeypatch.setattr(link, "_request", AsyncMock(side_effect=send))
+    result = await link.command("room.leave", room=_RESIGN_ROOM, kind=kind)
+    assert result == {"room_id": _RESIGN_ROOM, "left": left}
+    assert role.room_id is None and role.room is None
+    assert link.role_view(kind) is None
+    assert link.state()["room"] is None
+    assert seen == [None]
+
+
+@pytest.mark.asyncio
+async def test_leave_clears_when_the_ack_omits_the_room_id(tmp_path, monkeypatch):
+    link, role = _resign_link(tmp_path)
+    role.room["status"] = "settled"
+    monkeypatch.setattr(link, "_request", AsyncMock(return_value={"left": False}))
+    await link.command("room.leave", room=_RESIGN_ROOM)
+    assert role.room_id is None and role.room is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested, acked", [(_RESIGN_ROOM, "aaaaaaaaaaaaaaaa"),
+                                             ("aaaaaaaaaaaaaaaa", _RESIGN_ROOM)])
+async def test_leave_keeps_the_cached_room_unless_request_and_ack_name_it(tmp_path, monkeypatch, requested, acked):
+    link, role = _resign_link(tmp_path)
+    monkeypatch.setattr(link, "_request", AsyncMock(return_value={"room_id": acked, "left": True}))
+    await link.command("room.leave", room=requested)
+    assert role.room_id == _RESIGN_ROOM
+    assert role.room is not None and role.room["room_id"] == _RESIGN_ROOM
+
+
 def test_installation_seated_error_mapping():
     error = _server_error("installation_seated", _RESIGN_ROOM)
     assert (error.code, error.status) == ("installation_seated", 409)
