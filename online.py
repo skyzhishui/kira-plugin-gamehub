@@ -1578,7 +1578,12 @@ class OnlineLink:
                     if role.socket is not None:
                         with suppress(ClientError, OSError, asyncio.TimeoutError):
                             await asyncio.wait_for(role.socket.close(), 2)
-        elif typ == "room.leave" and room == role.room_id and result.get("left") is True:
+        elif typ == "room.leave" and room == role.room_id:
+            # A successful leave response already means this identity no longer
+            # holds the room. The authority releases every member when a match
+            # settles, so a post-match leave reports left=false rather than
+            # left=true; that is still a successful exit and must clear the
+            # cached terminal room so the page can return to the lobby.
             role.room_id = None
             role.admitted_room = None
             role.admission_kind = None
