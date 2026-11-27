@@ -260,6 +260,19 @@ function syncInstallationSeats(rooms) {
   if (ONLINE.data) ONLINE.data.installationSeatedRooms = rooms;
 }
 
+/**
+ * 权威服务重启过吗？重启会丢掉内存态并从快照恢复：房间 version 可能回落到
+ * 更早的值，但 rooms.seq 是持久化的 AUTOINCREMENT，绝不会倒退。所以「同房、
+ * version 回退、seq 前进」说明是服务端换了权威历史，不是迟到的旧帧。
+ */
+function authorityRestarted(prev, next) {
+  const before = prev && prev.room;
+  const after = next && next.room;
+  if (!before || !after || before.id !== after.id) return false;
+  if (!(after.version < before.version)) return false;
+  return Number.isInteger(after.seq) && Number.isInteger(before.seq) && after.seq > before.seq;
+}
+
 /** 只在接受快照之后更新占席状态；旧后端未返回字段，不代表没有占席。 */
 function adoptOnline(raw, next = normalizeOnlineState(raw)) {
   const prev = ONLINE.data;
@@ -296,7 +309,7 @@ async function loadOnline({ quiet = false } = {}) {
     const frame = next && next.room
       ? { roomId: next.room.id, version: next.room.version, seq: next.room.seq }
       : null;
-    if (staleRoomFrame(ONLINE.lastApplied, frame)) return ONLINE.data;
+    if (staleRoomFrame(ONLINE.lastApplied, frame) && !authorityRestarted(ONLINE.data, next)) return ONLINE.data;
     adoptOnline(data, next);
     ONLINE.lastApplied = frame;
     ONLINE.state = resolveState(ONLINE.data, quiet ? ONLINE.state : "idle");
@@ -2703,10 +2716,12 @@ function renderRoom(slot, room) {
     }
     body = shell.body;
   } else {
-    removeRoomShell();
-    // 旧 body 一旦脱离 DOM 就量不到草稿/滚动位置：先量再清空。
-    const previous = slot.firstChild && slot.firstChild.className === "online-room-body" ? slot.firstChild : null;
+    // 必须先量再摘：节点一旦脱离 DOM，scrollHeight/clientHeight 都是 0，
+    // 终局那一帧会把「正在翻历史」误判成贴底而拉到底。
+    const previous = ONLINE.roomShell && ONLINE.roomShell.slot === slot ? ONLINE.roomShell.body
+      : slot.firstChild && slot.firstChild.className === "online-room-body" ? slot.firstChild : null;
     preserveRoomUi(previous, room.id);
+    removeRoomShell();
     slot.textContent = "";
     body = el("div", "online-room-body");
     slot.appendChild(body);
@@ -3637,4 +3652,9 @@ export function initOnlineHub() {
   });
 
   loadOnline({ quiet: true });
+}
+
+/** 测试专用：把「当前挂在槽里的房间壳」按真实结构挂上，覆盖 playing→settled 的切换路径。 */
+export function setRoomShellForTest(shell) {
+  ONLINE.roomShell = shell;
 }

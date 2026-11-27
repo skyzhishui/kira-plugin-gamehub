@@ -73,7 +73,8 @@ test("older room versions and chat sequences cannot replace state or installatio
   fetch.mock.mockImplementationOnce(async () => reply(snapshot(4, 9)));
   const accepted = await loadOnline();
   const seats = ONLINE.installationSeated;
-  for (const stale of [snapshot(3, 10, [otherRoom]), snapshot(4, 8, [])]) {
+  // version 回退但 seq 前进 = 权威服务重启后换了历史：接受；两者都旧才算迟到帧
+  for (const stale of [snapshot(3, 8, [otherRoom]), snapshot(4, 8, [])]) {
     fetch.mock.mockImplementationOnce(async () => reply(stale));
     assert.equal(await loadOnline(), accepted);
     assert.equal(ONLINE.data, accepted);
@@ -446,6 +447,7 @@ test("waiting-room chat redraws keep the draft and scroll of the live room body"
   const lobby = { roster: [], rooms: [{ id: room, kind: "gomoku", status: "waiting", title: "" }], events: [] };
   ONLINE.data = { configured: true, connected: true, writable: true, profiles: { human: null, agent: null },
     lobby, room: roomView, spectatorRoom: null, agentRoom: null, installationSeatedRooms: [] };
+  ONLINE.chatRoomId = room; // 已在这间房：不要按「换房」清掉草稿
   const slot = globalThis.document.createElement("div");
   const body = globalThis.document.createElement("div");
   body.className = "online-room-body";
@@ -470,4 +472,50 @@ test("waiting-room chat redraws keep the draft and scroll of the live room body"
   const next = { ...roomView, chatSeq: 1, chat: [{ seq: 1, kind: "human", display: "A", text: "hi" }] };
   renderRoom(slot, next);
   assert.equal(ONLINE.roomDraft, "half typed", "后续重绘也不丢草稿");
+});
+
+test("a restart that rewinds the room version is accepted when the durable seq moves forward", async (t) => {
+  const { ONLINE, loadOnline, fetch } = await setup(t);
+  const poll = async (version, seq) => {
+    fetch.mock.mockImplementationOnce(async () => reply(roomState("playing", version, seq)));
+    await loadOnline({ quiet: true });
+  };
+  await poll(10, 40);
+  assert.equal(ONLINE.data.room.version, 10);
+  // 迟到的旧帧：version 与 seq 都更旧 → 丢弃
+  await poll(9, 39);
+  assert.equal(ONLINE.data.room.version, 10);
+  // 权威重启：version 回落到 3，但持久化 seq 前进到 41 → 接受新权威
+  await poll(3, 41);
+  assert.equal(ONLINE.data.room.version, 3);
+  assert.equal(ONLINE.data.room.seq, 41);
+  assert.deepEqual(ONLINE.lastApplied, { roomId: room, version: 3, seq: 41 });
+});
+
+test("settled keeps the reading anchor measured while the playing body was still mounted", async (t) => {
+  const { ONLINE, renderRoom, setRoomShellForTest } = await setup(t);
+  const slot = globalThis.document.createElement("div");
+  const shellBody = globalThis.document.createElement("div");
+  shellBody.className = "online-room-body";
+  slot.appendChild(shellBody);
+  const compose = globalThis.document.createElement("div");
+  compose.className = "online-compose";
+  const input = globalThis.document.createElement("input");
+  input.value = "half typed";
+  compose.appendChild(input);
+  compose.querySelector = (selector) => (selector === "input" ? input : null);
+  const chat = globalThis.document.createElement("div");
+  chat.className = "online-chat";
+  chat.scrollTop = 120; chat.scrollHeight = 600; chat.clientHeight = 300; // 正在翻历史
+  shellBody.appendChild(compose);
+  shellBody.appendChild(chat);
+  setRoomShellForTest({ key: `${room}:gomoku:play`, slot, body: shellBody });
+  ONLINE.data = { configured: true, connected: true, writable: true,
+    profiles: { human: null, agent: null }, lobby: null, spectatorRoom: null, agentRoom: null,
+    room: { id: room, kind: "gomoku", status: "settled", version: 4, seq: 30,
+      seats: [], participants: [], chat: [], seat: null, viewerRole: "spectator" } };
+  renderRoom(slot, ONLINE.data.room);
+  assert.deepEqual(ONLINE.roomScroll.get(room), { top: 120, atBottom: false },
+    "终局那一帧不能把「正在翻历史」误判成贴底");
+  assert.equal(ONLINE.roomDraft, "half typed");
 });
