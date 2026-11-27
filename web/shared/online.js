@@ -38,8 +38,9 @@ const STATE_LABEL = {
   unauth: "· 不可用",
 };
 
-/** 角色标签：同一个人名在两侧出现时，靠它区分「你」和「AI」。 */
-const ROLE_LABEL = { human: "人类玩家", agent: "AI 队友" };
+/** 角色标签：同一个人名在两侧出现时，靠它区分「你」和「AI」。
+ * 只用于角色 chip；「AI 队友的房间」这类面板标题与错误文案不走这里。 */
+const ROLE_LABEL = { human: "玩家", agent: "AI" };
 
 /* 文案键与服务端错误码一一对应（Nori web_api.py `_ONLINE_ERROR_COPY` /
  * Kira 插件 REST 的 online 错误码），客户端自检再补几个 online_* 前缀的本地码。
@@ -95,6 +96,9 @@ const ERROR_TEXT_NORI = {
   forbidden: "服务端不允许这个操作",
   rid_conflict: "同一次操作带了两份不同内容，刷新后重试",
   session_conflict: "当前房间归属已经变化，刷新后重试",
+  invalid_quote: "这条消息已经不在房间里了，换个引用或直接发送",
+  installation_seated: "同一安装的玩家与 AI 在同一房间只能占一个席位，可改为观战、接管或代打。",
+  not_playing: "只有进行中的对局可以认输。",
   rate_limited: "操作太频繁，过一会儿再试",
   // 自己的 AI 队友（宿主 AI 控制端点）
   online_agent_create: "先选一个棋种再让 AI 开桌",
@@ -155,6 +159,9 @@ const ERROR_TEXT_KIRA = {
   room_not_found: "房间已经不在了",
   rid_conflict: "这次操作重复了，刷新后重试",
   session_conflict: "你的另一个身份已经在这间房里了",
+  invalid_quote: "这条消息已经不在房间里了，换个引用或直接发送",
+  installation_seated: "同一安装的玩家和 AI 在同一房间只能占一个席位。可以改为观战、接管或代打。",
+  not_playing: "只有进行中的对局可以认输。",
   rate_limited: "操作太频繁，稍后再试",
   unavailable: "在线服务暂时不可用，稍后再试",
   internal_error: "在线服务内部出错了，稍后再试",
@@ -375,11 +382,89 @@ export function normalizeRooms(raw, limit = 30) {
   return out;
 }
 
+/** 服务端单条消息最多带多少个 @ 目标（与 gamehub-server `MAX_CHAT_MENTIONS` 同口径）。 */
+export const MAX_CHAT_MENTIONS = 8;
+/** 引用摘录长度上限（与 gamehub-server `MAX_CHAT_QUOTE_EXCERPT` 同口径）。 */
+export const MAX_CHAT_QUOTE_EXCERPT = 160;
+
+/** 一条 @ 目标：`{identity_id, display}`；身份缺失就当没有，绝不按昵称兜底。 */
+export function normalizeChatMention(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const identity_id = String(raw.identity_id == null ? "" : raw.identity_id).trim();
+  if (!identity_id) return null;
+  return { identity_id, display: String(raw.display == null ? "" : raw.display).trim() };
+}
+
+/**
+ * 权威引用：`{msg_id, seq, excerpt}`。`msg_id`/`seq` 缺一不可（服务端按这对值复核），
+ * 摘录只是展示用的截断文本。形状不对就当没有引用，绝不编造。
+ */
+export function normalizeChatQuote(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const msgId = String(raw.msg_id == null ? "" : raw.msg_id).trim();
+  const seq = Number(raw.seq);
+  if (!msgId || !Number.isInteger(seq) || seq < 1) return null;
+  return {
+    msgId,
+    seq,
+    excerpt: String(raw.excerpt == null ? "" : raw.excerpt).slice(0, MAX_CHAT_QUOTE_EXCERPT),
+  };
+}
+
+/**
+ * 上行聊天载荷：只有 `text` 时与历史逐字节相同；带 @/引用才追加
+ * `mentions`（按 identity_id 去重、上限 8）与 `quote`（只送 seq+msg_id，
+ * 摘录由服务端按权威记录重建）。昵称提示可带可不带，不发更保守。
+ */
+export function chatPayload({ text, mentions = [], quote = null } = {}) {
+  const body = { text: String(text == null ? "" : text) };
+  const picked = [];
+  const seen = new Set();
+  for (const item of Array.isArray(mentions) ? mentions : []) {
+    const id = String(item && item.identity_id != null ? item.identity_id : "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    picked.push({ identity_id: id });
+    if (picked.length >= MAX_CHAT_MENTIONS) break;
+  }
+  if (picked.length) body.mentions = picked;
+  const target = quote && typeof quote === "object" ? quote : null;
+  const seq = Number(target && target.seq);
+  if (target && target.msgId && Number.isInteger(seq) && seq >= 1) {
+    body.quote = { seq, msg_id: String(target.msgId) };
+  }
+  return body;
+}
+
+/** 同名消歧用的稳定短尾：取 UID 末尾 4 位（`id_ab…` 仍有区分度，且不泄露整串）。 */
+export function shortUid(uid) {
+  const text = String(uid == null ? "" : uid).trim();
+  if (!text) return "";
+  return text.slice(-4);
+}
+
+/**
+ * 找出“当前可见身份里撞名”的昵称集合。只把撞名的人加短尾，不重名时不加噪音。
+ * 返回 `Set<display>`；调用方再决定给哪些 UID 追加 `shortUid`。
+ */
+export function sharedDisplayNames(people) {
+  const seen = new Map();
+  for (const person of Array.isArray(people) ? people : []) {
+    const name = String(person && person.display != null ? person.display : "").trim();
+    if (!name) continue;
+    seen.set(name, (seen.get(name) || 0) + 1);
+  }
+  const out = new Set();
+  for (const [name, count] of seen) if (count > 1) out.add(name);
+  return out;
+}
+
 /**
  * 聊天/事件行。服务端 wire 的 sender 是对象：
- * `{identity_id, kind, display, avatar_url, client_family}`；
- * 也兼容旧的纯字符串 sender / display。`uid` 按服务端身份归属，
- * 头像/名字按 UID 归属：同一身份换昵称不会串行。
+ * `{identity_id, kind, display, avatar_url, client_family}`，事件还带
+ * `msg_id / seq / ts / mentions / quote`；也兼容旧的纯字符串 sender / display。
+ * `uid` 按服务端身份归属，头像/名字按 UID 归属：同一身份换昵称不会串行。
+ * `avatarUrl` 原样留着（是否可信由 `safeAvatarUrl` 在渲染时判定）。
  */
 export function normalizeEvents(raw, limit = 50) {
   if (!Array.isArray(raw)) return [];
@@ -394,14 +479,26 @@ export function normalizeEvents(raw, limit = 50) {
     ).trim() || "大厅";
     const kind = String((sender && sender.kind) || item.kind || item.role || "").toLowerCase();
     const seq = Number(item.seq);
+    const ts = Number(item.ts);
+    const mentions = (Array.isArray(item.mentions) ? item.mentions : [])
+      .map(normalizeChatMention)
+      .filter(Boolean)
+      .slice(0, MAX_CHAT_MENTIONS);
     out.push({
       key: String(item.msg_id || item.id || item.seq || out.length),
+      msgId: String(item.msg_id || item.id || "").trim(),
       seq: Number.isInteger(seq) ? seq : null,
+      ts: Number.isFinite(ts) && ts > 0 ? ts : null,
       // 头像/名字按 UID 归属：同一身份换昵称不会串行
       uid: String((sender && sender.identity_id) || item.identity_id || "").trim(),
       display,
       kind: kind === "agent" ? "agent" : "",
+      avatarUrl: String(
+        (sender && sender.avatar_url) || item.avatar_url || ""
+      ).trim(),
       text,
+      mentions,
+      quote: normalizeChatQuote(item.quote),
     });
     if (out.length >= limit) break;
   }
@@ -476,6 +573,51 @@ export function seatLabel(kind, seat) {
   const named = SEAT_LABEL[String(kind || "").trim()];
   if (named && named[seat]) return named[seat];
   return `第 ${seat + 1} 席`;
+}
+
+/**
+ * 同一局两个浏览器端看到的座位顺序：从本人座位起环绕一圈。
+ * 结构因此完全对称（自己永远在同一个位置），只有座号在镜像。
+ * 观战/没有座位时保持服务端顺序（观战不冒充任何一端）。
+ */
+export function seatsFromViewer(room) {
+  const seats = seatLayout(room);
+  const you = room && Number.isInteger(room.seat) ? room.seat : null;
+  if (you === null || seats.length < 2) return seats;
+  const at = seats.findIndex((row) => row.seat === you);
+  if (at <= 0) return seats;
+  return [...seats.slice(at), ...seats.slice(0, at)];
+}
+
+/**
+ * 房间帧签名：轮询拿到一帧后先比它，未变化就不重渲染。
+ * 只覆盖「一改就得重画」的可见字段；clock/倒计时不参与（由单独的 ticker 改文字）。
+ */
+export function roomFrameKey(room) {
+  if (!room || !room.id) return "";
+  const seats = (room.seats || []).map((row) => [
+    row.seat, row.occupied ? 1 : 0, row.ready ? 1 : 0,
+    row.person ? row.person.identity_id : "", row.person ? row.person.avatar_url : "",
+  ]);
+  const turn = room.turn ? [room.turn.seat, room.turn.turnId, room.turn.phase] : null;
+  const roster = (room.participants || []).map((p) => p && p.identity_id);
+  const notice = room.notice ? [room.notice.code, room.notice.deadline] : null;
+  return JSON.stringify([
+    room.id, room.kind, room.status, room.version, room.seq, room.viewerRole,
+    room.seat, room.chairEpoch, room.host, room.delegated ? 1 : 0,
+    turn, room.chatSeq, (room.chat || []).length, room.outcome, seats, roster, notice,
+  ]);
+}
+
+/**
+ * 单调守卫：同一房间的版本/帧序号回退时丢弃这一帧。
+ * 换房（room id 不同）或回到大厅时不算回退；服务端重启后 seq 可能归零，
+ * 所以只拦「同房、且新帧比已应用帧更旧」的情况。
+ */
+export function staleRoomFrame(prev, next) {
+  if (!prev || !next || !prev.roomId || prev.roomId !== next.roomId) return false;
+  if (next.version < prev.version) return true;
+  return next.version === prev.version && next.seq < prev.seq;
 }
 
 /** 座位→人：只认 profile 里的结构化身份，绝不从昵称猜角色。 */
@@ -594,6 +736,8 @@ export function normalizeRoom(raw) {
     host: String(raw.host_identity || "").trim(),
     delegated,
     delegate: delegated,
+    // frame 序号：服务端每推一帧递增（可能重置），浏览器侧用它做单调守卫。
+    seq: Number.isInteger(raw.seq) && raw.seq >= 0 ? raw.seq : 0,
     version: Number.isInteger(raw.version) ? raw.version : 0,
     chairEpoch: Number.isInteger(raw.chair_epoch) ? raw.chair_epoch : null,
     turn: turn && Number.isInteger(turn.seat) && Number.isInteger(turn.turn_id)
@@ -1196,6 +1340,10 @@ export function normalizeOnlineStateNori(raw) {
     agentRoom,
     spectatorRoom: normalizeSpectatorRoom(data.spectator_room),
     capabilities,
+    // 本安装已在哪些活跃房间占席（只用于隐藏另一身份的「加入」入口，不是权限依据）。
+    installationSeatedRooms: Array.isArray(data.installation_seated_rooms)
+      ? data.installation_seated_rooms.filter((id) => typeof id === "string" && id).slice(0, 32)
+      : [],
   };
 }
 
@@ -1237,6 +1385,10 @@ export function normalizeOnlineStateKira(raw) {
     room: normalizeRoom(data.room),
     spectatorRoom: normalizeSpectatorRoom(data.spectator_room),
     agentRoom: normalizeAgentRoom(data.agent_room),
+    // 本安装已占席的活跃房间：UI 只拿来收起另一身份的入口。
+    installationSeatedRooms: Array.isArray(data.installation_seated_rooms)
+      ? data.installation_seated_rooms.filter((id) => typeof id === "string" && id).slice(0, 32)
+      : [],
   };
 }
 

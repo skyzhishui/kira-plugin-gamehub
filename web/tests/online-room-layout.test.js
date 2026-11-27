@@ -1,0 +1,169 @@
+/* online-room-layout.test.js — 在线房间玩法 UI 的结构契约（阶段 1）。
+ *
+ * 只锁结构与文案：座位镜像/回合高亮/弃牌记录/房间聊天滚动/认输载荷。
+ * 真实排版与 DOM 稳定性由 chrome-online.mjs 量。
+ *
+ * Run: cd web && node --test tests/online-room-layout.test.js
+ */
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+const hub = read("online-hub.js");
+const uno = read("games/uno/table.js");
+const unoCss = read("games/uno/table.css");
+const dz = read("games/doudizhu/table.js");
+const dzCss = read("games/doudizhu/table.css");
+const css = read("app.css");
+
+test("座位顺序从本人座位起环绕：两端结构对称，只有座号镜像", async () => {
+  const { seatsFromViewer, seatLayout } = await import("../shared/online.js");
+  const room = {
+    kind: "uno", seat: 1,
+    seats: [
+      { seat: 0, occupied: true, ready: true, person: { identity_id: "a", display: "甲" } },
+      { seat: 1, occupied: true, ready: true, person: { identity_id: "b", display: "乙" } },
+    ],
+  };
+  assert.deepEqual(seatsFromViewer(room).map((s) => s.seat), [1, 0]);
+  assert.deepEqual(seatsFromViewer({ ...room, seat: 0 }).map((s) => s.seat), [0, 1]);
+  // 观战/无座位保持服务端顺序
+  assert.deepEqual(seatsFromViewer({ ...room, seat: null }).map((s) => s.seat), [0, 1]);
+  assert.equal(seatLayout(room).length, 2);
+  assert.match(hub, /seatsFromViewer\(/);
+  assert.match(hub, /seat-card is-turn|classList\.add\("is-turn"\)/);
+});
+
+test("当前回合：房间座位 + 牌桌都有明确指示，不只靠颜色", () => {
+  // 房间：座位卡 is-turn + 状态位「轮到你/出牌中」
+  assert.match(hub, /classList\.add\("is-turn"\)/);
+  assert.match(hub, /"轮到你"/);
+  assert.match(hub, /"出牌中"/);
+  // UNO：顶部回合胶囊 + 座位芯片 active
+  assert.match(uno, /uno-turn/);
+  assert.match(uno, /is-mine/);
+  assert.match(uno, /uno-player-turn/);
+  assert.match(unoCss, /\.uno-player\.active/);
+  // 斗地主：同样有回合胶囊与座位高亮
+  assert.match(dz, /dz-turn/);
+  assert.match(dz, /dz-role-turn/);
+  assert.match(dzCss, /\.dz-role-chip\.is-turn/);
+});
+
+test("可见的弃牌/出牌记录随版本更新，不只在日志里", () => {
+  assert.match(uno, /uno-recent/);
+  assert.match(uno, /discardFan\(view, 6\)/);
+  assert.match(uno, /renderRecent\(view\)/);
+  assert.match(unoCss, /\.uno-recent-card/);
+  // 斗地主同样保留最近几手（服务端 recent），不只两手
+  assert.match(dz, /recentActions\(view, 3\)/);
+  assert.match(dzCss, /\.dz-recent/);
+});
+
+test("房间聊天：自身滚动 + 可见滚动条 + 发送区在滚动容器外", () => {
+  assert.match(hub, /scroller\.id = "room-chat"/);
+  assert.match(hub, /role", "log"/);
+  assert.match(hub, /roomDraft/);
+  assert.match(hub, /roomScroll/);
+  assert.match(css, /\.online-room-body \.online-chat/);
+  assert.match(css, /scrollbar-gutter:\s*stable/);
+  assert.match(css, /\.online-room .*::-webkit-scrollbar/);
+  // 聊天块不把发送区包进滚动容器
+  const roomChat = hub.slice(hub.indexOf("function roomChat("), hub.indexOf("function delegateButton("));
+  assert.doesNotMatch(roomChat, /online-chat[\s\S]{0,200}composeRow/,
+    "composeRow 要在滚动容器之外");
+});
+
+test("认输：playing + 玩家有席才出现，载荷只有 seat/expected_chair_epoch", () => {
+  const fn = hub.slice(hub.indexOf("function resignPayload("), hub.indexOf("function resignButton("));
+  assert.match(fn, /status !== "playing"/);
+  assert.match(fn, /viewerRole !== "player"/);
+  assert.match(fn, /Number\.isInteger\(room\.seat\)/);
+  assert.match(fn, /Number\.isInteger\(room\.chairEpoch\)/);
+  assert.match(fn, /seat: room\.seat, expected_chair_epoch: room\.chairEpoch/);
+  assert.match(hub, /roomResign: "room\.resign"/);
+  assert.match(hub, /ONLINE\.resignArmed/);
+  assert.match(hub, /再点一次确认认输/);
+  // 与代打/接管同一操作行、离开之前
+  const resignAt = hub.indexOf("actions.appendChild(resignButton(room))");
+  const roomLeaveAt = hub.indexOf('leave.id = "online-room-leave"');
+  assert.ok(resignAt > 0 && roomLeaveAt > resignAt, "认输按钮要在「离开房间」之前");
+  // 只有真正的「服务端没这个命令」才收入口：载荷/瞬时错误不能把按钮藏一整个会话
+  const resignRoomFn = hub.slice(hub.indexOf("async function resignRoom("),
+    hub.indexOf("/** 房间 UI 签名"));
+  assert.match(resignRoomFn, /unsupported_command/);
+  assert.match(resignRoomFn, /\[404, 405, 501\]/);
+  assert.doesNotMatch(resignRoomFn, /invalid_request|not_found/);
+});
+
+test("轮询稳定：房间帧签名 + 单调守卫 + 未变化不重画", async () => {
+  const shared = await import("../shared/online.js");
+  const room = {
+    id: "r1", kind: "uno", status: "playing", version: 3, seq: 9,
+    viewerRole: "player", seat: 0, chairEpoch: 1, host: "", delegated: false,
+    turn: { seat: 0, turnId: 4, phase: "" }, chatSeq: 4, chat: [], outcome: null,
+    seats: [{ seat: 0, occupied: true, ready: true, person: null }],
+  };
+  assert.equal(shared.roomFrameKey(room), shared.roomFrameKey({ ...room }));
+  assert.notEqual(shared.roomFrameKey(room), shared.roomFrameKey({ ...room, version: 4 }));
+  assert.equal(shared.staleRoomFrame({ roomId: "r1", version: 4, seq: 9 }, { roomId: "r1", version: 3, seq: 9 }), true);
+  assert.equal(shared.staleRoomFrame({ roomId: "r1", version: 4, seq: 9 }, { roomId: "r1", version: 4, seq: 8 }), true);
+  assert.equal(shared.staleRoomFrame({ roomId: "r1", version: 4, seq: 9 }, { roomId: "r1", version: 4, seq: 10 }), false);
+  assert.equal(shared.staleRoomFrame({ roomId: "r1", version: 4, seq: 9 }, { roomId: "r2", version: 1, seq: 1 }), false);
+  // normalizeRoom 保留 frame seq
+  const norm = shared.normalizeRoom({ room_id: "r1", kind: "uno", status: "playing", version: 2, seq: 7 });
+  assert.equal(norm.seq, 7);
+  // hub 里有未变化短路与命令后忽略旧 GET
+  assert.match(hub, /roomFrameKey\(room\)/);
+  assert.match(hub, /if \(ONLINE\.roomFrame === uiKey/);
+  assert.match(hub, /reqSeq < onlineLastCmdSeq/);
+  assert.match(hub, /onlineLastCmdSeq = \+\+onlineReqSeq/);
+});
+
+test("installation_seated_rooms 进入归一结果；错误码有文案", async () => {
+  const shared = await import("../shared/online.js");
+  const state = shared.normalizeOnlineStateKira({
+    configured: true, connected: true, writable: true,
+    installation_seated_rooms: ["r1", "r2"],
+  });
+  assert.deepEqual(state.installationSeatedRooms, ["r1", "r2"]);
+  assert.match(shared.errorCopyKira("installation_seated", ""), /一个席位/);
+  assert.match(shared.errorCopyKira("invalid_quote", ""), /引用/);
+  assert.match(shared.errorCopyKira("installation_seated", ""), /一个席位/);
+});
+
+test("单席：本安装已占席时收起另一身份的加入入口", () => {
+  assert.match(hub, /ONLINE\.installationSeated = new Set/);
+  assert.match(hub, /function seatedConflict\(roomId\)/);
+  assert.match(hub, /installationSeated\.has\(roomId\)/);
+  assert.match(hub, /conflict !== "agent" && conflict !== "installation"/, "AI 占席时收起人类的「加入」");
+  assert.match(hub, /conflict !== "human" && conflict !== "installation"/, "人类占席时收起「让 AI 加入」");
+  assert.match(hub, /errorCopy\("installation_seated"\)/, "提示沿用后端错误文案");
+  assert.match(hub, /换席/);
+  assert.doesNotMatch(hub, /收回\$\{agentName\(\)\}这一席/);
+});
+
+test("评审修复：tab/弹窗/头部/Enter/断点/同名/隐藏挂载", () => {
+  // W-M1：切到本地 tab 时不重画大厅，隐藏时也不把滚动锚点写成 0
+  assert.match(hub, /panel\.classList\.contains\("hidden"\)/);
+  assert.match(hub, /!box\.clientHeight\) return ONLINE\.lobbyScroll/);
+  // W-M2：弹窗内错误行 + 提交中禁用
+  assert.match(hub, /showOnlineError\("room-dialog-err", ONLINE\.lastCommandError/);
+  assert.match(hub, /showOnlineError\("agent-dialog-err", ONLINE\.lastCommandError/);
+  assert.match(hub, /createBtn\.disabled = true/);
+  // W-M3：头部动作按房间/只读/能力显隐
+  assert.match(hub, /function syncHallActions\(/);
+  assert.match(hub, /const inRoom = !!\(data && \(data\.room \|\| data\.spectatorRoom\)\)/);
+  // W-M4：引用块/「⋯」不触发两遍
+  assert.match(hub, /if \(e\.target !== row\) return;/);
+  assert.match(hub, /block\.addEventListener\("keydown"[\s\S]{0,120}e\.stopPropagation\(\)/);
+  // W-M6：861–1040 不再和 1041 三列冲突
+  assert.match(css, /@media \(min-width: 1041px\)/);
+  assert.doesNotMatch(css, /@media \(min-width: 861px\)/);
+  // W-M7：胶囊用同一套消歧标签
+  assert.match(hub, /const label = personLabel\(\{ display: m\.display, identity_id: m\.identity_id \}, collisionNames\)/);
+  // W-M8：隐藏宿主（宽度 0）不挂棋盘，等到可见再挂
+  assert.match(hub, /if \(!host\.clientWidth\) return false;/);
+  assert.match(hub, /new ResizeObserver/);
+});

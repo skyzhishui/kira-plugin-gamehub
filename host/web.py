@@ -315,6 +315,13 @@ class GamehubApi:
     def _display_name(self) -> str:
         return self._read_identity()["name"]
 
+    async def online_local_display(self, kind: str) -> str:
+        if kind == "human":
+            name = self._display_name()
+        else:
+            name = await self._refresh_host_agent_name()
+        return name.strip()[:80].rstrip()
+
     def _identity_payload(self) -> dict[str, Any]:
         identity = self._read_identity()
         return {
@@ -465,7 +472,7 @@ class GamehubApi:
 
     async def _refresh_host_agent_name(self) -> str:
         """Re-read the host name so a persona switch lands without a restart."""
-        runtime = getattr(self._plugin, "_runtime", None)
+        runtime = getattr(self._plugin, "runtime", None)
         refresh = getattr(runtime, "refresh_host_name", None)
         if not callable(refresh):
             return self._host_agent_name()

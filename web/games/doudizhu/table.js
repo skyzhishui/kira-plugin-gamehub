@@ -47,7 +47,7 @@ import {
   trickInfo,
   youOf,
 } from "./logic.js";
-import { getHostAgentName } from "../../shared/mode.js?v=k15";
+import { getHostAgentName } from "../../shared/mode.js?v=k16";
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -194,6 +194,8 @@ export function mountTable(host, { onPlace } = {}) {
   const baseEl = el("span", "dz-pill dz-base hidden");
   const bombsEl = el("span", "dz-pill dz-bombs hidden");
   const redealEl = el("span", "dz-pill dz-redeals hidden");
+  // 当前回合：明确写出「轮到你 / 等待 XX 出牌」，不只靠高亮颜色。
+  const turnEl = el("span", "dz-pill dz-turn", "");
   const seatRolesEl = el("div", "dz-seat-roles");
   const bidHistoryEl = el("div", "dz-bid-history hidden");
   banner.appendChild(handNoEl);
@@ -201,6 +203,7 @@ export function mountTable(host, { onPlace } = {}) {
   banner.appendChild(baseEl);
   banner.appendChild(bombsEl);
   banner.appendChild(redealEl);
+  banner.appendChild(turnEl);
   // 顶部信息收进一块「奶油纸带」：局数/倍数/阵营/叫分记录都在木桌之上更好读。
   const header = el("div", "dz-header");
   header.appendChild(banner);
@@ -228,7 +231,7 @@ export function mountTable(host, { onPlace } = {}) {
   const recentBox = el("div", "dz-recent", "");
   felt.appendChild(recentBox);
 
-  // 装饰贴纸（爪印 / 星点）：纯视觉，不挡信息，不抢点击。
+  // 装饰贴纸（诺里探头 / 爪印 / 星点）：纯视觉，不挡信息，不抢点击。
   felt.appendChild(stickerImg("dz-sticker dz-sticker-paw", "./games/doudizhu/assets/sticker-paw.png"));
   felt.appendChild(stickerImg("dz-sticker dz-sticker-sparkle", "./games/doudizhu/assets/sticker-sparkle.png"));
 
@@ -324,6 +327,20 @@ export function mountTable(host, { onPlace } = {}) {
     redealEl.textContent = redeals > 0 ? `重发 ×${redeals}` : "";
     redealEl.classList.toggle("hidden", redeals <= 0);
 
+    // 当前回合：本端写「轮到你 / 等待谁」，座位芯片另有高亮（mirror 自己在前）。
+    const activeTurn = Number.isInteger(view.turn) ? view.turn : null;
+    if (phaseOf(view) === "over") {
+      turnEl.textContent = "本局结束";
+      turnEl.dataset.mine = "0";
+    } else if (you != null && activeTurn === you) {
+      turnEl.textContent = opts.delegated ? "AI 代打中" : "轮到你";
+      turnEl.dataset.mine = "1";
+    } else {
+      turnEl.textContent = activeTurn == null ? "等待对方" : `等待 ${seatName(current && current.seats, activeTurn)} 出牌`;
+      turnEl.dataset.mine = "0";
+    }
+    turnEl.classList.toggle("is-mine", turnEl.dataset.mine === "1");
+
     // 叫分记录（服务端 bids 唯一来源）：只做旁白，不参与规则。
     const bids = Array.isArray(view.bids) ? view.bids : [];
     const shownBids = bids.filter((b) => b && Number.isInteger(Number(b.bid))).slice(-4);
@@ -344,23 +361,35 @@ export function mountTable(host, { onPlace } = {}) {
       });
     }
 
-    // 三座位阵营：一眼看清谁是地主/农民/叫分中
+    // 三座位阵营：一眼看清谁是地主/农民/叫分中。
+    // 顺序从自己开始环绕（两端结构对称，只有座号镜像）。
     const seats = Array.isArray(current && current.seats) ? current.seats : [];
+    const order = [];
+    const n = Math.max(3, seats.length);
+    for (let i = 0; i < n; i += 1) order.push(you == null ? i : (you + i) % n);
+    const active = Number.isInteger(view.turn) ? view.turn : null;
     clear(seatRolesEl);
-    seats.forEach((seat, i) => {
-      // 本人座位在座位卡上已写明「你 + 阵营 + 张数」，摘要条不重复
-      if (i === you) return;
+    for (const i of order) {
       const role = seatRoleLabel(view, i);
-      if (!role) return;
+      if (!role) continue;
       const chip = el("span", `dz-role-chip ${seatRoleClass(view, i)}`);
       chip.dataset.seat = String(i);
+      if (i === you) chip.classList.add("is-me");
+      if (active === i && phaseOf(view) !== "over") {
+        chip.classList.add("is-turn");
+        chip.setAttribute("aria-current", "true");
+      }
       chip.appendChild(el("i", "dz-role-dot"));
       chip.appendChild(document.createTextNode(seatName(seats, i)));
+      if (i === you) chip.appendChild(el("span", "dz-role-you", "你"));
       chip.appendChild(el("b", null, role));
       const count = countOf(view, i);
       if (count != null) chip.appendChild(el("span", "dz-role-count", `${count} 张`));
+      if (active === i && phaseOf(view) !== "over") {
+        chip.appendChild(el("span", "dz-role-turn", i === you ? "轮到你" : "出牌中"));
+      }
       seatRolesEl.appendChild(chip);
-    });
+    }
   }
 
   function renderBottom(view) {
@@ -388,9 +417,6 @@ export function mountTable(host, { onPlace } = {}) {
     const info = trickInfo(view);
     clear(trickEl);
     needEl.textContent = needsText(view, you);
-    // 本人先手（桌上没有要压的牌）时毡面中央只剩一句「你先出牌」，
-    // 不再留一张空桌子：空态收成一行，给底部的手牌排与抬起牌腾出空间。
-    stage.classList.toggle("dz-stage-empty", !info && !needEl.textContent);
     if (!info) {
       trickEl.classList.add("empty");
       return;
@@ -412,9 +438,9 @@ export function mountTable(host, { onPlace } = {}) {
 
   function renderRecent(view) {
     clear(recentBox);
-    // 牌桌内只留最近两手作旁白；完整动作顺序在右侧「对局记录」。
-    // 四行会与牌面/贴纸抢高度，也容易在窄屏叠压。
-    const rows = recentActions(view, 2);
+    // 牌桌内只留最近三手作旁白；完整动作顺序在右侧「对局记录」。
+    // 再多几行会与牌面/贴纸抢高度，也容易在窄屏叠压。
+    const rows = recentActions(view, 3);
     if (!rows.length) {
       recentBox.appendChild(el("span", "dz-recent-empty", "出牌后会显示在这里"));
       return;
@@ -575,34 +601,31 @@ export function mountTable(host, { onPlace } = {}) {
     // 用一句等待说明替代（按钮态切换不改变牌桌高度之外的结构）。
     const showPlayRow = phase === "play" && my && !spectator && !opts.delegated;
     playRow.classList.toggle("hidden", !showPlayRow);
+    waitEl.classList.toggle("hidden", showPlayRow);
     hintsBox.classList.toggle("hidden", !hintsOpen);
     hintBtn.classList.toggle("hidden", phase !== "play" || !hints.length);
 
-    // Wait line: compute the single string first, then decide visibility once (empty
-    // text collapses it). The old code toggled the same element from three branches
-    // whose rules overrode one another and relied on the initial toggle as a fallback.
-    let waitText = "";
     if (spectator) {
-      waitText = "观战中";
+      waitEl.textContent = "观战中";
     } else if (phase === "over") {
-      waitText = "本局结束";
+      waitEl.textContent = "本局结束";
     } else if (opts.delegated && my) {
-      // 代打方是宿主主 agent（行动通知回合驱动），名字随配置走，不写死
       const who = getHostAgentName();
-      waitText = phase === "bid" ? `${who}正在替你叫分…` : `${who}正在替你出牌…`;
+      waitEl.textContent = `${who}正在替你${phase === "bid" ? "叫分" : "出牌"}…`;
     } else if (phase === "bid") {
-      waitText = my
+      waitEl.textContent = my
         ? legalBidChoices(view).length
           ? ""
           : "等待可叫的分数…"
         : "等待其他玩家叫分…";
+      waitEl.classList.toggle("hidden", !waitEl.textContent);
     } else if (phase === "play" && !my) {
-      waitText = `等待 ${seatName(current.seats, Number(view.turn))} 出牌…`;
+      waitEl.textContent = `等待 ${seatName(current.seats, Number(view.turn))} 出牌…`;
     } else if (opts.busy) {
-      waitText = "正在提交…";
+      waitEl.textContent = "正在提交…";
+    } else {
+      waitEl.textContent = "";
     }
-    waitEl.textContent = waitText;
-    waitEl.classList.toggle("hidden", !waitText || showPlayRow);
 
     passBtn.classList.toggle("hidden", !passVisible(view, { canAct: opts.canAct, busy: opts.busy, you }));
     syncSelection();
@@ -674,6 +697,7 @@ export function mountTable(host, { onPlace } = {}) {
       busy: !!nextOpts.busy,
       over: !!nextOpts.over,
       delegated: !!nextOpts.delegated,
+      hostName: nextOpts.hostName,
     };
     const sig = JSON.stringify({
       view: match.view,

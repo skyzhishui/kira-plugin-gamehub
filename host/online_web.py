@@ -9,10 +9,12 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.requests import ClientDisconnect
 
-from ..online import OnlineError, _decode
+from ..online import OnlineError, _decode, _resign_payload
 
 _BODY_LIMIT = 20 * 1024
 _ERROR_TEXT = {
+    "installation_seated": "同一安装的玩家和 AI 在同一房间只能占一个席位。可以改为观战、接管或代打。",
+    "not_playing": "只有进行中的对局可以认输。",
     "invalid_origin": "请输入有效的在线服务地址。",
     "origin_blocked": "宿主不允许连接此在线服务地址。",
     "invalid_token": "准入口令格式不正确。",
@@ -20,6 +22,7 @@ _ERROR_TEXT = {
     "remote_unavailable": "无法连接在线大厅，请稍后重试。",
     "online_read_only": "当前 WebUI 不允许在线写入。",
     "request_rate_limited": "操作太频繁，请稍后再试。",
+    "local_avatar_unavailable": "当前 Kira 人设没有可用的头像。",
 }
 
 
@@ -78,7 +81,7 @@ class OnlineWeb:
         link = self._plugin.online_link if getattr(request.app.state, "disable_auth", True) is False else None
         return _response(link.state(allow_write=_can_write(request)) if link is not None else {
             "configured": False, "connected": False, "writable": False, "base_url": None,
-            "profiles": {"human": None, "agent": None}, "lobby": None, "room": None,
+            "profiles": {"human": None, "agent": None}, "lobby": None, "room": None, "installation_seated_rooms": [],
         })
 
     async def write(self, request: Request, operation: str) -> JSONResponse:
@@ -90,14 +93,28 @@ class OnlineWeb:
                 raise OnlineError("online_unavailable", 503)
             body = await _body(request)
             if operation == "login" and body.keys() == {"url", "token"}:
-                await link.login(body["url"], body["token"])
+                await link.login(body["url"], body["token"], displays={
+                    kind: await self._plugin.api.online_local_display(kind) for kind in ("human", "agent")
+                })
                 await link.wait_connected()
             elif operation == "logout" and not body:
                 await link.logout()
             elif operation == "profile" and body.keys() == {"kind", "display"}:
                 return _response(await link.set_profile(body["kind"], body["display"]))
+            elif operation == "profile" and body.keys() == {"kind", "local"} and body["local"] is True:
+                kind = body["kind"]
+                if kind not in ("human", "agent"):
+                    raise OnlineError("invalid_request")
+                return _response(await link.set_profile(kind, await self._plugin.api.online_local_display(kind)))
+            elif (operation == "profile" and body.keys() == {"kind", "local_avatar"}
+                  and body["kind"] == "agent" and body["local_avatar"] is True):
+                from .avatar import online_host_avatar
+
+                return _response(await link.set_agent_avatar(lambda: online_host_avatar(self._plugin)))
             elif operation == "command" and "type" in body and body.keys() <= {"type", "room", "payload", "rid"}:
                 command, room, payload = body["type"], body.get("room"), body.get("payload")
+                if command == "room.resign":
+                    payload = _resign_payload(payload)
                 if command in ("room.chat", "lobby.chat") and isinstance(payload, dict):
                     text = payload.get("text")
                     if isinstance(text, str) and len(text) <= _BODY_LIMIT and not link.safe_chat_text(text):
@@ -106,14 +123,19 @@ class OnlineWeb:
                 if room_chat and (terminal := link.terminal_chat_scope(room)) is not None:
                     return _response(await self._plugin._online_chat.terminal(link, room, terminal, payload, body.get("rid")))
                 scope = link.room_chat_scope(room) if room_chat else None
+                if command == "lobby.chat":
+                    return _response(await link.command(command, room=room, payload=payload, rid=body.get("rid"),
+                                                        local_lobby_chat=True))
                 result = await link.command(command, room=room, payload=payload, rid=body.get("rid"))
-                if command in ("room.chat", "lobby.chat"):
+                if room_chat:
                     await self._plugin._online_chat.accepted(link, command, room, payload, result, generation=scope)
                 return _response(result)
             elif operation == "agent_join" and not body:
                 await self._plugin.join_online_agent()
             elif operation == "agent_control":
-                return _response(await link.control_agent(body))
+                result = await link.control_agent(body)
+                return _response({"room_id": result["room_id"],
+                                  "installation_seated_rooms": link.installation_seated_rooms()})
             else:
                 raise OnlineError("invalid_request")
             return _response(link.state())

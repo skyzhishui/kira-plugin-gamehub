@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>游戏中心</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20100%20100'%3E%3Ctext%20y='.9em'%20font-size='90'%3E%E2%99%9F%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="./app.css?v=k11">
+  <link rel="stylesheet" href="./app.css?v=k19">
   <script>
     /* 主题跟随 KiraAI WebUI（本页不提供独立切换），与宿主 stores/app.ts 同一口径：
        localStorage["theme"]（"light"|"dark"）→ documentElement 上的 dark 类；
@@ -131,16 +131,18 @@
         </div>
       </header>
 
-      <!-- 在线大厅（连接后才出现）：在线名单 / 房间目录 / 大厅聊天；进了房间就换成房间视图。
-           放独立一整行而不是塞进 hero 折叠卡，避免展开后把棋桌列表挤到屏幕外。 -->
-      <section id="online-hall" class="online-hall hidden" aria-label="在线大厅">
-        <div class="hall-head">
-          <p class="hall-eyebrow"><i class="live-dot"></i><span id="hall-title">在线大厅</span></p>
-          <span id="hall-count" class="chip"></span>
-        </div>
-        <div id="online-lobby" class="hall-grid"></div>
-        <div id="online-room" class="online-room hidden"></div>
-      </section>
+      <!-- 视图切换：本地棋桌 / 在线大厅。两个面板互斥，各自占满页面宽度。 -->
+      <nav class="hub-tabs" role="tablist" aria-label="游戏中心视图">
+        <button id="tab-local" class="hub-tab is-active" type="button" role="tab"
+                aria-selected="true" aria-controls="panel-local">本地棋桌</button>
+        <button id="tab-online" class="hub-tab" type="button" role="tab"
+                aria-selected="false" aria-controls="panel-online" tabindex="-1">
+          在线大厅<span id="tab-online-count" class="chip tab-count hidden"></span>
+        </button>
+      </nav>
+
+      <div id="panel-local" class="hub-panel" role="tabpanel" aria-labelledby="tab-local">
+
 
       <section id="continue-slot" class="hidden" aria-label="进行中的对局"></section>
 
@@ -160,8 +162,81 @@
       <footer class="hub-foot">
         <p class="hub-note">对局记录保存在插件数据目录里；座位口令只用于本页对局请求，不会上传到其它服务。</p>
       </footer>
+      </div><!-- /panel-local -->
+
+      <div id="panel-online" class="hub-panel hidden" role="tabpanel" aria-labelledby="tab-online">
+
+        <!-- 在线大厅（连接后才出现）：在线名单 / 房间目录 / 大厅聊天；进了房间就换成房间视图。
+             放独立一整行而不是塞进 hero 折叠卡，避免展开后把棋桌列表挤到屏幕外。 -->
+        <section id="online-hall" class="online-hall hidden" aria-label="在线大厅">
+          <div class="hall-head">
+            <div class="hall-title-wrap">
+              <p class="hall-eyebrow"><i class="live-dot"></i><span id="hall-title">在线大厅</span></p>
+              <p id="hall-sub" class="hall-sub">在线成员、房间目录与大厅聊天</p>
+            </div>
+            <span id="hall-count" class="chip"></span>
+            <div class="hall-actions">
+              <button id="online-create-open" class="btn primary sm" type="button">创建房间</button>
+              <button id="online-agent-create-open" class="btn ghost sm" type="button">AI 开一桌</button>
+              <button id="online-hall-refresh" class="btn ghost sm" type="button">刷新</button>
+            </div>
+          </div>
+          <div id="online-lobby" class="hall-grid"></div>
+          <div id="online-room" class="online-room hidden"></div>
+        </section>
+
+        <!-- 未连接时的落地卡：令牌只在顶部抽屉提交一次 -->
+        <section id="online-connect-prompt" class="online-connect hidden" aria-label="连接在线大厅">
+          <p class="connect-eyebrow"><i class="id-dot" aria-hidden="true"></i>在线大厅</p>
+          <h2>连上别人的机器，一起下棋打牌</h2>
+          <p class="connect-note">在线大厅用一台独立服务器做裁判。填写服务器地址和登录令牌后就能看到在线玩家、
+            开房和聊天；本机的棋桌不用登录。</p>
+          <button id="online-connect-open" class="btn primary" type="button">打开连接设置</button>
+        </section>
+      </div><!-- /panel-online -->
     </div>
   </main>
-  <script type="module" src="./hub.js?v=k20"></script>
+  <!-- 建房弹窗：不常驻占卡片空间；取消不发任何请求。 -->
+  <dialog id="room-dialog" class="hub-dialog" aria-labelledby="room-dialog-title">
+    <form method="dialog" class="dialog-form">
+      <header class="dialog-head">
+        <h2 id="room-dialog-title">创建房间</h2>
+        <button class="dialog-x" value="cancel" type="submit" aria-label="关闭">×</button>
+      </header>
+      <p class="dialog-note">选一个棋种开一间公开房，等对手进来就能开局。</p>
+      <label class="dialog-field">棋种
+        <select id="online-create-kind" aria-label="新房间的棋种"></select>
+      </label>
+      <p id="room-dialog-err" class="id-err hidden" role="alert"></p>
+      <footer class="dialog-actions">
+        <button id="online-create" class="btn primary" type="button">创建房间</button>
+        <button class="btn ghost" value="cancel" type="submit">取消</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- AI 开桌弹窗（同样只在点击后出现） -->
+  <dialog id="agent-dialog" class="hub-dialog" aria-labelledby="agent-dialog-title">
+    <form method="dialog" class="dialog-form">
+      <header class="dialog-head">
+        <h2 id="agent-dialog-title">让本机 AI 开一桌</h2>
+        <button class="dialog-x" value="cancel" type="submit" aria-label="关闭">×</button>
+      </header>
+      <p class="dialog-note">AI 用自己在大厅的身份开桌；公开房会出现在列表里，非公开房只能靠房间号加入。</p>
+      <label class="dialog-field">棋种
+        <select id="online-agent-kind" aria-label="AI 新房间的棋种"></select>
+      </label>
+      <label class="dialog-field">可见性
+        <select id="online-agent-visibility" aria-label="AI 的桌是否公开"></select>
+      </label>
+      <p id="agent-dialog-err" class="id-err hidden" role="alert"></p>
+      <footer class="dialog-actions">
+        <button id="online-agent-create" class="btn primary" type="button">AI 开一桌</button>
+        <button class="btn ghost" value="cancel" type="submit">取消</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <script type="module" src="./hub.js?v=k34"></script>
 </body>
 </html>

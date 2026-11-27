@@ -49,6 +49,23 @@ Import conventions:
 - Host-aware modules use `core.plugin.logger`; some, including the engine,
   fall back to standard-library logging for standalone use.
 
+## Online authority boundary
+
+An installation's human and agent have distinct identities, but cannot own two
+seats in the same room. The authority rejects a second admission with HTTP 409
+`installation_seated`. `/online` exposes only advisory room IDs under
+`installation_seated_rooms` (a delegated chair or spectator does not count).
+Successful `/online/agent/control` responses include the same advisory list
+alongside `room_id`; the response is an acknowledgment, not a state snapshot.
+The authority remains responsible for occupancy, takeover and delegation.
+
+Authenticated, writable browser sessions can send `room.resign` through
+`/online/command` using exactly `{seat, expected_chair_epoch}` and an optional
+request ID (`rid`). The plugin checks the current playing player seat before
+forwarding to `POST /v1/rooms/{room}/resign` with that idempotency key; this is a
+seat-scoped operation, not a turn action. The authority settles the room with
+`outcome.reason = "resign"`. Spectators and read-only sessions cannot resign.
+
 ## Session & adapter
 
 By default, WebUI-origin matches use a dedicated session to keep game notices

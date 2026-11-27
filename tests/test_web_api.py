@@ -1145,7 +1145,7 @@ async def test_ui_config_refreshes_the_host_name_from_the_persona(tmp_path):
         plugin.host_agent_name = str(getattr(name, "name", "") or "").strip() or "AI"
         return plugin.host_agent_name
 
-    plugin._runtime = SimpleNamespace(refresh_host_name=refresh_host_name)
+    plugin.runtime = SimpleNamespace(refresh_host_name=refresh_host_name)
     api = GamehubApi(plugin)
 
     config = await data_of(api.ui_config())
@@ -1170,7 +1170,7 @@ async def test_games_payload_carries_the_host_name(tmp_path):
         plugin.host_agent_name = "汐祈（Seki）"
         return plugin.host_agent_name
 
-    plugin._runtime = SimpleNamespace(refresh_host_name=refresh_host_name)
+    plugin.runtime = SimpleNamespace(refresh_host_name=refresh_host_name)
 
     data = await data_of(api.games())
     assert data["host_agent_name"] == "汐祈（Seki）"

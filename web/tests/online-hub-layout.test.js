@@ -1,0 +1,118 @@
+/* online-hub-layout.test.js — 大厅「独立视图 + 三块 + 弹窗」的静态结构契约。
+ *
+ * 只锁结构，不锁像素（像素与交互由 chrome-online.mjs 量）：
+ * 1) 视图是 tab + 整页面板，本地入口仍在本地面板里；
+ * 2) 大厅三块各有标题、计数容器与可滚动 body；
+ * 3) 建房 / AI 开桌是弹窗，取消走表单 submit（不发请求），没有常驻选择器；
+ * 4) 轮询重建时草稿/滚动/浮层的保护点还在。
+ *
+ * Run: cd web && node --test tests/online-hub-layout.test.js
+ */
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+const html = read("index.html");
+const js = read("online-hub.js");
+
+test("视图切换是 tab + 两个整页面板，本地入口保持在本地面板内", () => {
+  assert.match(html, /<nav class="hub-tabs" role="tablist"/);
+  assert.match(html, /id="tab-local"[^>]*role="tab"[^>]*aria-selected="true"[^>]*aria-controls="panel-local"/);
+  assert.match(html, /id="tab-online"[^>]*role="tab"[^>]*aria-controls="panel-online"/);
+  assert.match(html, /<div id="panel-local" class="hub-panel" role="tabpanel"/);
+  assert.match(html, /<div id="panel-online" class="hub-panel hidden" role="tabpanel"/);
+  // 本地入口（棋桌列表）落在 panel-local 里，不能被搬到在线面板。
+  const localStart = html.indexOf('id="panel-local"');
+  const onlineStart = html.indexOf('id="panel-online"');
+  const localGames = html.indexOf('id="games-grid"');
+  assert.ok(localStart > 0 && onlineStart > localStart, "两个面板都要存在且顺序固定");
+  assert.ok(localGames > localStart && localGames < onlineStart, "本地棋桌入口必须留在本地面板");
+});
+
+test("在线面板占用整页宽度，未连接时有独立落地卡", () => {
+  assert.match(html, /id="online-hall"/);
+  assert.match(html, /id="online-connect-prompt"/);
+  assert.match(html, /id="online-connect-open"/);
+  assert.match(read("app.css"), /\.hub-inner\.is-online \{ max-width:/);
+});
+
+test("大厅三块：标题 + 计数 + 可滚动 body + 空状态", () => {
+  for (const fn of ["rosterBlock", "roomsBlock", "lobbyChatColumn"]) {
+    assert.match(js, new RegExp(`function ${fn}\\(`), `缺少 ${fn}`);
+  }
+  assert.match(js, /function blockHead\(/, "缺少块标题组件");
+  assert.match(js, /block-count/, "计数要挂在块标题里");
+  assert.match(js, /function blockEmpty\(/, "缺少空状态组件");
+  assert.match(js, /el\("div", "block-body"\)/, "在线/房间块要有自己的滚动容器");
+  // 聊天块自己滚（#lobby-chat），发送区在滚动容器之外。
+  assert.match(js, /scroller\.id = "lobby-chat"/);
+  assert.match(js, /el\("div", "chat-scroll-wrap"\)/, "聊天滚动容器不能把发送区包进去");
+  assert.match(js, /roster-row/, "在线玩家逐行可交互");
+  assert.match(js, /room-card/, "房间卡片要有悬停/选中态");
+  assert.match(js, /is-selected/, "房间与在线玩家都需要选中态");
+});
+
+test("建房与 AI 开桌走弹窗；取消用表单 submit，不常驻占卡片", () => {
+  assert.match(html, /<dialog id="room-dialog"/);
+  assert.match(html, /<dialog id="agent-dialog"/);
+  assert.match(html, /<button id="online-create-open"/);
+  assert.match(html, /<button id="online-agent-create-open"/);
+  assert.match(html, /<form method="dialog"/);
+  assert.match(html, /<button class="btn ghost" value="cancel" type="submit">取消<\/button>/);
+  assert.match(js, /function openHubDialog\(/, "缺少弹窗打开helper");
+  assert.match(js, /function closeHubDialog\(/, "缺少弹窗关闭helper");
+  // 大厅里不再常驻 select + 建房按钮。
+  const renderHall = js.slice(js.indexOf("function renderLobbyBlocks"), js.indexOf("function roomCard"));
+  assert.doesNotMatch(renderHall, /kindSelect\(|online-create"/, "大厅不应再内联建房选择器");
+});
+
+test("轮询保护：草稿、阅读滚动、浮层与 tab 同步点都在", () => {
+  assert.match(js, /lobbyDraft/, "草稿要存状态");
+  assert.match(js, /lobbyScroll/, "阅读滚动要存状态");
+  assert.match(js, /captureLobbyScroll\(\)/);
+  assert.match(js, /restoreLobbyScroll\(\)/);
+  assert.match(js, /ONLINE\.lobbyMenu \|\| ONLINE\.lobbyMention/, "浮层打开时暂停重绘");
+  assert.match(js, /function syncOnlineTab\(/);
+});
+
+test("角色标签与徽标：玩家/AI、本机玩家紫色「你」、本机 AI「队友」", async () => {
+  const { profileLabel } = await import("../shared/online.js");
+  assert.equal(profileLabel("human"), "玩家");
+  assert.equal(profileLabel("agent"), "AI");
+
+  // 徽标只看本机身份：isLocalAgent 与 profiles.agent.identity_id 比较。
+  assert.match(js, /function isLocalAgent\(person\)/);
+  assert.match(js, /function isLocalAgent[\s\S]{0,260}identity_id === (?:mine|person)\.identity_id/,
+    "isLocalAgent 必须按 UID 与本机 AI 比较");
+  assert.match(js, /function personNameRow\(/, "名册/档案共用名字行");
+  assert.match(js, /if \(isLocalAgent\(person\)\) row\.appendChild\(agentBadge\(\)\)/,
+    "只有本机 AI 才加「队友」徽标");
+  assert.match(js, /if \(you \|\| isLocalHuman\(person\)\) row\.appendChild\(youBadge\(\)\)/,
+    "本机玩家才加「你」徽标");
+  assert.doesNotMatch(js, /sub\.push\("这台机器"\)/, "「这台机器」不能再作为副标题出现");
+  assert.doesNotMatch(js, /会接 @/, "旧徽标文案应移除");
+
+  const css = read("app.css");
+  assert.match(css, /\.you-badge \{[^}]*color: var\(--pink-deep\)/, "「你」用紫色变量");
+  assert.match(css, /\.agent-badge \{/, "「队友」徽标样式");
+  assert.match(css, /html(?:\[data-theme="dark"\]|\.dark) \.you-badge/, "暗色主题要有可读覆盖");
+});
+
+test("聊天滚动条与房间卡片自适应样式", () => {
+  const css = read("app.css");
+  // WebKit 与 Firefox 两套；gutter 稳定，避免出现/消失时抖布局。
+  assert.match(css, /scrollbar-gutter:\s*stable/, "滚动条出现/消失不得引起布局抖动");
+  assert.match(css, /scrollbar-width:\s*thin/, "Firefox 细滚动条");
+  assert.match(css, /scrollbar-color:\s*var\(--sky-light\)/, "Firefox 用主题色");
+  // 只给 Gecko 设 scrollbar-width/color：在 Blink 上设了会让 ::-webkit-scrollbar 失效。
+  assert.match(css, /@supports \(-moz-appearance: none\)[\s\S]{0,200}scrollbar-width:\s*thin/,
+    "Firefox 的细滚动条要圈在 @supports 里");
+  assert.match(css, /::-webkit-scrollbar\s*\{[^}]*width:\s*8px/, "WebKit 细滚动条");
+  assert.match(css, /::-webkit-scrollbar-thumb/, "WebKit 滑块样式");
+  // 房间列表是自适应 grid，卡片不写死宽度/高度。
+  assert.match(css, /\.room-list\s*\{[^}]*grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(min\(100%,\s*15rem\),\s*1fr\)\)/);
+  const card = css.match(/\.room-card\s*\{([^}]*)\}/)?.[1] || "";
+  assert.doesNotMatch(card, /\bwidth:\s*\d+px/, "卡片不要固定像素宽");
+  assert.doesNotMatch(card, /\bheight:\s*\d+px/, "卡片不要固定像素高");
+});
