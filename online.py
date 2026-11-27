@@ -1079,6 +1079,10 @@ class OnlineLink:
                     self._set_room(role, None)
                 role.room_id = room
             if not watching and role.room_id == room and seq >= role.room_seq:
+                if following and payload.get("status") in ("waiting", "starting") and payload.get("delegate") is not True:
+                    # The authority checks live occupancy for room.subscribe
+                    # in these phases, even before it assigns a numbered chair.
+                    role.admitted_room = room
                 old = role.chat_replay[1] if role.chat_replay is not None and role.chat_replay[0] == room else None
                 if "chat" in payload:
                     chat = self._chat_page(room, payload["chat"], old)

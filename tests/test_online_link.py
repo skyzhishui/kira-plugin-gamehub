@@ -75,6 +75,51 @@ async def test_discarded_delegate_snapshot_settles_the_follow(tmp_path):
     assert role.room_id is None and link.role_view("agent") is None and not seen and not role.pending
 
 
+@pytest.mark.live
+@pytest.mark.asyncio
+@pytest.mark.parametrize("visibility", ["public", "unlisted"])
+async def test_cold_waiting_member_requires_authorized_resubscribe(tmp_path, authority, visibility):
+    host, guest, stranger = [OnlineLink(tmp_path / name, EgressPolicy(dev_loopback=True))
+                             for name in ("host", "guest", "stranger")]
+    restarted = OnlineLink(tmp_path / "guest", EgressPolicy(dev_loopback=True))
+    try:
+        for link in (host, guest, stranger):
+            await link.login(*authority)
+            await link.wait_connected()
+        room = (await host.command("room.create", payload={"kind": "gomoku", "visibility": visibility}))["room_id"]
+        await guest.command("room.join", room=room)
+        assert guest.installation_seated_rooms() == [room]
+        enrolled_uid = guest.local_chat_identity()
+        await guest.close()
+        await restarted.start()
+        await restarted.wait_connected()
+        # The client persisted its enrollment, not its room. Public listings
+        # contain no member IDs and unlisted rooms are absent altogether.
+        assert enrolled_uid is not None and restarted.local_chat_identity() == enrolled_uid
+        assert restarted.role_view("human") is None and restarted.installation_seated_rooms() == []
+        cards = restarted.state()["lobby"]["rooms"]
+        assert any(card["room_id"] == room for card in cards) == (visibility == "public")
+
+        for nonmember, kind in ((stranger, "human"), (restarted, "agent")):
+            await nonmember.wait_connected(kind=kind)
+            with pytest.raises(OnlineError, match="^not_in_room$"):
+                await nonmember.command("room.subscribe", room=room, kind=kind)
+            assert nonmember.installation_seated_rooms() == []
+        if visibility == "public":
+            await stranger.command("spectate.subscribe", room=room)
+            assert stranger.state()["spectator_room"]["room_id"] == room
+            assert stranger.installation_seated_rooms() == []
+
+        waiting = await restarted.command("room.subscribe", room=room)
+        assert waiting["status"] == "waiting" and waiting["host_identity"] != restarted.local_chat_identity()
+        assert (waiting["viewer_role"], waiting["seat"], waiting["chairs"]) == ("spectator", None, [])
+        assert restarted.installation_seated_rooms() == [room]
+        await restarted.command("room.leave", room=room)
+        assert restarted.installation_seated_rooms() == []
+    finally:
+        await asyncio.gather(*(link.close() for link in (host, guest, stranger, restarted)))
+
+
 _RESIGN_ROOM = "abcdefghijklmnop"
 _RESIGN_PAYLOAD = {"seat": 1, "expected_chair_epoch": 7}
 

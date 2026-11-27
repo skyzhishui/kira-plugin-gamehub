@@ -78,4 +78,5 @@ node tests/chrome-online.mjs      # 首页在线流程的 Chrome 模拟（在 we
   `room.resign`，载荷严格 `{seat, expected_chair_epoch}`；服务端无此能力时隐藏。
   若已验证的玩家不在进行中的对局，认输请求返回 HTTP 409 `not_playing`。
 - `installation_seated_rooms` 只用于收起另一身份的「加入」/「让 AI 加入」；
-  接管入口统一叫「换席」。
+  接管入口统一叫「换席」。进程重启后不会从公开大厅猜测已加入的桌；等待中的房间
+  可在按已知房号重新订阅并获权威确认成员身份后计入，即便还未分配编号座位。
