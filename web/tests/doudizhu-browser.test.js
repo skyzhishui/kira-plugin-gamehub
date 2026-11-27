@@ -227,9 +227,11 @@ test("叫分：只渲染 legalBids（不叫/1/2/3），点击提交 pass 或数�
     const bottom = byClass(root, "dz-bottom")[0];
     assert.equal(byClass(bottom, "back").length, 3);
     assert.ok(byClass(bottom, "dz-bottom-label")[0].textContent.includes("未公开"));
-    // 三座位阵营片：叫分中
-    assert.equal(byClass(root, "dz-role-chip").length, 2, "本人座位不重复进摘要条");
-    assert.ok(byClass(root, "dz-role-chip").every((c) => c.textContent.includes("叫分中")));
+    // 三座位阵营片：叫分中。两端结构对称：从自己开始环绕，本人也有芯片（带「你」）。
+    const roleChips = byClass(root, "dz-role-chip");
+    assert.equal(roleChips.length, 3, "三个座位都要有芯片（含本人，靠「你」区分）");
+    assert.ok(roleChips.every((c) => c.textContent.includes("叫分中")));
+    assert.ok(roleChips[0].classList.contains("is-me"), "本人芯片排在最前");
     // 出牌操作行收起
     assert.ok(byClass(root, "dz-play-row")[0].classList.contains("hidden"));
 

@@ -14,7 +14,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import os
 import re
+import stat
+import warnings
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -269,3 +273,39 @@ async def host_avatar_url(plugin: Any) -> str:
     except OSError:
         stamp = 0
     return f"/api/plugin/kira-plugin-gamehub/host-avatar?v={stamp}"
+
+
+async def online_host_avatar(plugin: Any) -> bytes | None:
+    """Prepare a publishable thumbnail only from the host-validated persona image."""
+    path = await host_avatar_path(plugin)
+    return await asyncio.to_thread(_online_thumbnail, path) if path is not None else None
+
+
+def _online_thumbnail(path: Path) -> bytes | None:
+    from PIL import Image
+
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+        return None
+    limit = 10 * 1024 * 1024  # Kira's persona-reference upload maximum.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+                return None
+            raw = stream.read(limit + 1)
+        if not 0 < len(raw) <= limit:
+            return None
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(raw), formats=("PNG", "JPEG", "WEBP")) as image:
+                if image.width * image.height > 24_000_000:
+                    return None
+                with image.convert("RGBA") as thumbnail:
+                    thumbnail.thumbnail((128, 128), Image.Resampling.LANCZOS)
+                    thumbnail.info.clear()
+                    out = BytesIO()
+                    thumbnail.save(out, format="PNG")
+                    return out.getvalue()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning):
+        return None

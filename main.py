@@ -247,19 +247,21 @@ class GamehubPlugin(BasePlugin):
         if self.data_dir is None or self.online_link is not None:
             return
         try:
-            link = OnlineLink(Path(self.data_dir))
+            link = OnlineLink(Path(self.data_dir), on_lobby_chat=self._online_chat.lobby)
         except OnlineError:
             logger.warning("GameHub online host policy is invalid; online play disabled")
             return
         agent = RemoteAgent(link, RemoteDecision(self))
         agent.start()
+        self.online_link = link
         try:
             await link.start()
         except BaseException:
+            self.online_link = None
             await agent.close()
             await link.close()
             raise
-        self.online_link, self._online_agent = link, agent
+        self._online_agent = agent
 
     async def _stop_online(self) -> None:
         link, self.online_link = self.online_link, None
@@ -376,7 +378,11 @@ class GamehubPlugin(BasePlugin):
     @on.im_message(priority=_GROUP_ROUTE_PRIORITY)
     async def route_game_group(self, event):
         from .host.group_chat import route_group_message
+        from .host.session import LOBBY_SID
 
+        if str(event.session) == LOBBY_SID:
+            self._online_chat.fence_lobby_event(event)
+            return  # The stock group-chat plugin decides whether to reply.
         await route_group_message(self, event)
 
     @on.im_batch_message(priority=Priority.HIGH)
@@ -509,9 +515,9 @@ class GamehubPlugin(BasePlugin):
         whose triggers are unscoped, or span two matches, writes nothing.
         """
         from .host.group_chat import trigger_match_id
-        from .host.session import GAME_SID
+        from .host.session import GAME_SID, LOBBY_SID
 
-        if str(getattr(event, "sid", "") or "") != GAME_SID:
+        if str(getattr(event, "sid", "") or "") not in (GAME_SID, LOBBY_SID):
             return
         if result is not None and not bool(getattr(result, "ok", True)):
             return  # a failed delivery never reached the room, so no window line

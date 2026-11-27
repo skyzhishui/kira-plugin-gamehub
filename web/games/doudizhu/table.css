@@ -1314,3 +1314,30 @@ html.dark .dz-hints { background: rgba(10, 20, 30, 0.4); border-color: rgba(200,
     --dz-mini-overlap: 13px;
   }
 }
+
+/* ---------------- 回合 / 座位镜像 ----------------
+ * 两端结构一致：自己永远排在最前（座号镜像），当前回合用一枚高亮胶囊 +
+ * 座位芯片上的「轮到你/出牌中」说清，不只靠颜色。 */
+.dz-header .dz-pill.dz-turn { color: var(--dz-brown-soft); }
+.dz-header .dz-pill.dz-turn.is-mine {
+  color: #8a4b1d;
+  border-color: #f0b98a;
+  background: #fdf1e3;
+  font-weight: 700;
+}
+.dz-header .dz-role-chip.is-me { border-style: dashed; }
+.dz-header .dz-role-chip.is-turn {
+  box-shadow: 0 0 0 2px rgba(229, 138, 60, 0.32);
+  outline: 1px solid #e58a3c;
+  outline-offset: 1px;
+}
+.dz-header .dz-role-chip .dz-role-you,
+.dz-header .dz-role-chip .dz-role-turn {
+  font-size: 9.5px;
+  line-height: 1;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  opacity: 0.8;
+}
+.dz-header .dz-role-chip .dz-role-turn { border: 0; padding: 0 2px; opacity: 1; font-weight: 700; }

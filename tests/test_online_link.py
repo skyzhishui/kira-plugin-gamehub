@@ -6,13 +6,15 @@ import secrets
 import socket
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 from aiohttp import ClientSession, ClientTimeout, web
 from aiohttp.test_utils import TestServer
 
-from online import EgressPolicy, OnlineError, OnlineLink, _Role, _Transport
+from online import EgressPolicy, OnlineError, OnlineLink, _Role, _Transport, _server_error
 
 
 @pytest.mark.asyncio
@@ -71,6 +73,113 @@ async def test_discarded_delegate_snapshot_settles_the_follow(tmp_path):
         await asyncio.wait_for(link._follow(role, room), 1)
     assert denied.value.status == 403 and denied.value.room_id is None
     assert role.room_id is None and link.role_view("agent") is None and not seen and not role.pending
+
+
+_RESIGN_ROOM = "abcdefghijklmnop"
+_RESIGN_PAYLOAD = {"seat": 1, "expected_chair_epoch": 7}
+
+
+def _resign_link(tmp_path, kind="human"):
+    link = OnlineLink(tmp_path, EgressPolicy())
+    role = _Role(kind, f"{kind}-id", room_id=_RESIGN_ROOM, socket=SimpleNamespace(closed=False))
+    role.ready.set()
+    role.room = {"room_id": _RESIGN_ROOM, "viewer_role": "player", "status": "playing", "seat": 1,
+                 "chair_epoch": 7, "turn": {"seat": 0, "phase": "expired", "deadline": 0}}
+    link._roles[kind] = role
+    return link, role
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["human", "agent"])
+async def test_resign_forwards_exact_payload_and_replays_receipt(tmp_path, monkeypatch, kind):
+    link, role = _resign_link(tmp_path, kind)
+    response = {"applied": True, "outcome": {"reason": "resign"}}
+
+    async def send(request_role, path, *, body, rid, before_send):
+        before_send()
+        assert request_role is role and link._gate.locked()
+        assert path == f"/v1/rooms/{_RESIGN_ROOM}/resign" and rid == "same-rid"
+        assert body == _RESIGN_PAYLOAD
+        role.room["status"] = "settled"
+        return response
+
+    request = AsyncMock(side_effect=send)
+    monkeypatch.setattr(link, "_request", request)
+    assert link.state()["installation_seated_rooms"] == [_RESIGN_ROOM]
+    first = await link.command("room.resign", room=_RESIGN_ROOM, kind=kind, payload=_RESIGN_PAYLOAD, rid="same-rid")
+    first["outcome"]["reason"] = "client mutation"
+    replay = await link.command("room.resign", room=_RESIGN_ROOM, kind=kind, payload=_RESIGN_PAYLOAD, rid="same-rid")
+    assert replay["outcome"]["reason"] == "resign"
+    assert link.state()["installation_seated_rooms"] == []
+    with pytest.raises(OnlineError, match="^rid_conflict$"):
+        await link.command("room.resign", room=_RESIGN_ROOM, kind=kind, payload={**_RESIGN_PAYLOAD, "seat": 0}, rid="same-rid")
+    request.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change,code", [({"status": "waiting"}, "not_in_room"), ({"viewer_role": "spectator"}, "not_in_room"),
+                                        ({"seat": True}, "not_in_room"),
+                                        ({"chair_epoch": None}, "not_in_room"), ({"chair_epoch": 8}, "stale_epoch")])
+async def test_resign_preflight_rejects_invalid_current_seat(tmp_path, monkeypatch, change, code):
+    link, role = _resign_link(tmp_path)
+    role.room.update(change)
+    request = AsyncMock()
+    monkeypatch.setattr(link, "_request", request)
+    with pytest.raises(OnlineError, match=f"^{code}$"):
+        await link.command("room.resign", room=_RESIGN_ROOM, payload=_RESIGN_PAYLOAD)
+    request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resign_rechecks_after_auth_and_rejects_spectator(tmp_path, monkeypatch):
+    link, role = _resign_link(tmp_path)
+    role.spectator_id = _RESIGN_ROOM
+    request = AsyncMock()
+    monkeypatch.setattr(link, "_request", request)
+    with pytest.raises(OnlineError, match="^spectator_readonly$"):
+        await link.command("room.resign", room=_RESIGN_ROOM, payload=_RESIGN_PAYLOAD)
+    request.assert_not_awaited()
+    assert link.installation_seated_rooms() == []
+    role.spectator_id = None
+
+    async def after_auth(_, __, *, before_send, **kwargs):
+        role.room["chair_epoch"] += 1
+        before_send()
+        pytest.fail("stale resignation reached transport")
+
+    request.side_effect = after_auth
+    with pytest.raises(OnlineError, match="^stale_epoch$"):
+        await link.command("room.resign", room=_RESIGN_ROOM, payload=_RESIGN_PAYLOAD)
+
+
+def test_installation_seated_error_mapping():
+    error = _server_error("installation_seated", _RESIGN_ROOM)
+    assert (error.code, error.status) == ("installation_seated", 409)
+
+
+@pytest.mark.asyncio
+async def test_resign_rest_wire_bytes(tmp_path, monkeypatch):
+    seen = []
+
+    async def resign(request):
+        seen.append((request.method, request.path, request.headers["Idempotency-Key"], await request.read()))
+        return web.json_response({"applied": True})
+
+    app = web.Application()
+    path = f"/v1/rooms/{_RESIGN_ROOM}/resign"
+    app.router.add_post(path, resign)
+    async with TestServer(app, host="127.0.0.1") as server:
+        origin = str(server.make_url("/").origin())
+        transport = _Transport(origin, await EgressPolicy(dev_loopback=True).pin(origin))
+        link, role = _resign_link(tmp_path)
+        role.token = "test-only"
+        monkeypatch.setattr(link, "_get_transport", AsyncMock(return_value=transport))
+        try:
+            await link.command("room.resign", room=_RESIGN_ROOM, payload={"expected_chair_epoch": 7, "seat": 1}, rid="resign-1")
+            await link.command("room.resign", room=_RESIGN_ROOM, payload=_RESIGN_PAYLOAD, rid="resign-1")
+        finally:
+            await transport.close()
+    assert seen == [("POST", path, "resign-1", b'{"seat": 1, "expected_chair_epoch": 7}')]
 
 
 async def _wait_for(check: Callable, *, timeout: float = 8):

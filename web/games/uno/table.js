@@ -18,6 +18,7 @@ import {
   challengePrompt,
   colorsFor,
   countOf,
+  currentSeat,
   discardFan,
   drawnOf,
   fitOf,
@@ -202,13 +203,16 @@ export function mountTable(host, { onPlace } = {}) {
   const root = el("div", "uno-table");
   root.dataset.kind = "uno";
 
-  /* 顶部纸带：方向 / 阶段 / 各席张数 */
+  /* 顶部纸带：方向 / 阶段 / 回合 / 各席张数 */
   const header = el("div", "uno-header");
   const banner = el("div", "uno-banner");
   const dirEl = el("span", "uno-pill uno-dir", "顺时针");
   const phaseEl = el("span", "uno-pill uno-phase", "");
+  // 当前回合：本端只看得到「轮到我 / 等谁」，座位芯片另有高亮。
+  const turnEl = el("span", "uno-pill uno-turn", "");
   banner.appendChild(dirEl);
   banner.appendChild(phaseEl);
+  banner.appendChild(turnEl);
   const playersEl = el("div", "uno-players");
   header.appendChild(banner);
   header.appendChild(playersEl);
@@ -236,13 +240,21 @@ export function mountTable(host, { onPlace } = {}) {
   const lastEl = el("p", "uno-last hidden", "");
   felt.appendChild(lastEl);
 
+  // 出牌/弃牌记录：用服务端给出的最近若干张公开弃牌（有顺序、有有效颜色），
+  // 随 version 更新；不是只在日志里才看得到。
+  const recentWrap = el("div", "uno-recent hidden");
+  const recentLabel = el("span", "uno-recent-label", "弃牌记录");
+  const recentRow = el("div", "uno-recent-row");
+  recentWrap.appendChild(recentLabel);
+  recentWrap.appendChild(recentRow);
+  felt.appendChild(recentWrap);
+
   const challengeEl = el("div", "uno-challenge hidden");
   felt.appendChild(challengeEl);
 
   const drawnEl = el("div", "uno-drawn hidden");
   felt.appendChild(drawnEl);
 
-  // KiraAI 不带任何角色贴纸：只用泛化的爪印与星点。
   felt.appendChild(stickerImg("uno-sticker uno-sticker-paw", "./games/uno/assets/sticker-paw.png"));
   felt.appendChild(stickerImg("uno-sticker uno-sticker-sparkle", "./games/uno/assets/sticker-sparkle.png"));
 
@@ -335,24 +347,54 @@ export function mountTable(host, { onPlace } = {}) {
 
   /* ---------------- 渲染 ---------------- */
 
+  /** 座位顺序从自己开始环绕：同一局两端结构对称，只有座号在镜像。 */
+  function seatOrder(players) {
+    const out = [];
+    const n = Math.max(0, Math.trunc(Number(players) || 0));
+    for (let i = 0; i < n; i += 1) out.push(you == null ? i : (you + i) % n);
+    return out;
+  }
+
   function renderHeader(view) {
     dirEl.textContent = Number(view.direction) === -1 ? "逆时针" : "顺时针";
     const phase = phaseOf(view);
     phaseEl.textContent = phase === "challenge" ? "+4 待回应" : phase === "over" ? "已结束" : "出牌中";
     phaseEl.dataset.phase = phase;
 
+    // 当前回合：明确写出「轮到你 / 等待对方」，不靠颜色猜。
+    const seatNow = currentSeat(view);
+    if (phase === "over") {
+      turnEl.textContent = "本局结束";
+      turnEl.dataset.mine = "0";
+    } else if (you != null && seatNow === you) {
+      turnEl.textContent = opts.delegated ? "AI 代打中" : "轮到你";
+      turnEl.dataset.mine = "1";
+    } else {
+      turnEl.textContent = seatNow == null ? "等待对方" : `等待 ${seatNameOf(current, seatNow)}`;
+      turnEl.dataset.mine = "0";
+    }
+    turnEl.classList.toggle("is-mine", turnEl.dataset.mine === "1");
+    turnEl.classList.toggle("hidden", phase === "over" && opts.over);
+
     const seats = Array.isArray(current && current.seats) ? current.seats : [];
     const players = Math.max(seats.length, Number(view.players) || 0);
     clear(playersEl);
-    for (let i = 0; i < players; i += 1) {
+    for (const seat of seatOrder(players)) {
       const chip = el("span", "uno-player");
-      chip.dataset.seat = String(i);
-      if (i === you) chip.classList.add("mine");
-      if (phase !== "over" && Number(view.current) === i) chip.classList.add("active");
+      chip.dataset.seat = String(seat);
+      if (seat === you) chip.classList.add("mine");
+      else if (you != null && players === 2) chip.classList.add("rival");
+      if (phase !== "over" && seatNow === seat) chip.classList.add("active");
       chip.appendChild(el("i", "uno-player-dot"));
-      chip.appendChild(document.createTextNode(seatNameOf(current, i)));
-      const count = countOf(view, i);
+      chip.appendChild(document.createTextNode(seatNameOf(current, seat)));
+      if (seat === you) chip.appendChild(el("span", "uno-player-you", "你"));
+      else if (players === 2) chip.appendChild(el("span", "uno-player-rival", "对手"));
+      const count = countOf(view, seat);
       chip.appendChild(el("span", "uno-player-count", count == null ? "—" : `${count} 张`));
+      if (phase !== "over" && seatNow === seat) {
+        chip.setAttribute("aria-current", "true");
+        chip.appendChild(el("span", "uno-player-turn", seat === you ? "轮到你" : "出牌中"));
+      }
       playersEl.appendChild(chip);
     }
   }
@@ -416,7 +458,7 @@ export function mountTable(host, { onPlace } = {}) {
 
   function renderNeed(view) {
     // 挑战阶段整句已由挑战条承担（避免同一句在桌面出现两次）
-    const text = phaseOf(view) === "challenge" ? "" : needText(view, current, you);
+    const text = phaseOf(view) === "challenge" ? "" : needText(view, current, you, { delegated: opts.delegated });
     needEl.textContent = text;
     needEl.classList.toggle("hidden", !text);
   }
@@ -425,6 +467,25 @@ export function mountTable(host, { onPlace } = {}) {
     const text = phaseOf(view) === "over" ? "" : lastMoveText(view);
     lastEl.textContent = text ? `最近：${text}` : "";
     lastEl.classList.toggle("hidden", !text || opts.over);
+  }
+
+  /** 可见的弃牌记录：按服务端顺序列最近 6 张公开弃牌（最新在右）。 */
+  function renderRecent(view) {
+    const fan = discardFan(view, 6);
+    const show = fan.length > 1 && phaseOf(view) !== "over" && !opts.over;
+    recentWrap.classList.toggle("hidden", !show);
+    clear(recentRow);
+    if (!show) return;
+    const latest = fan[fan.length - 1];
+    recentLabel.textContent = latest ? `弃牌记录 · 最新 ${latest.card.label}` : "弃牌记录";
+    fan.forEach((item, i) => {
+      const node = cardNode(item.card, { mini: true, tint: item.color });
+      node.classList.add("uno-recent-card");
+      if (i === fan.length - 1) node.classList.add("is-top");
+      node.dataset.index = String(i);
+      node.title = item.color ? `${item.card.label} · ${COLOR_LABELS[item.color]}` : item.card.label;
+      recentRow.appendChild(node);
+    });
   }
 
   function renderChallenge(view) {
@@ -660,6 +721,7 @@ export function mountTable(host, { onPlace } = {}) {
     renderTable(view);
     renderNeed(view);
     renderLast(view);
+    renderRecent(view);
     renderChallenge(view);
     renderDrawn(view);
     renderOver(view);

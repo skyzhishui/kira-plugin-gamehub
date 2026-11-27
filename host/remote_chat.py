@@ -1,4 +1,4 @@
-"""Bridge only authenticated, accepted local speech into Kira's chat pipeline."""
+"""Bridge accepted room speech and live, authoritative lobby speech to Kira."""
 
 from __future__ import annotations
 
@@ -10,19 +10,33 @@ from typing import NamedTuple
 from .session import GAME_SID, LOBBY_SID, PAGE_USER_ID
 
 if __package__.count("."):
-    from ..online import OnlineError, _RID, _SECRET_TEXT
+    from ..online import OnlineError, _LOBBY_MSG_ID, _RID, _SECRET_TEXT, _UID, _matches
 else:  # Standalone plugin tests.
-    from online import OnlineError, _RID, _SECRET_TEXT
+    from online import OnlineError, _LOBBY_MSG_ID, _RID, _SECRET_TEXT, _UID, _matches
 
 _MAX_TEXT = 500
 _MAX_SEEN = 1024
 _SCOPE_KEY = "gamehub_online_chat"
+_LOBBY_KEY = "gamehub_lobby_chat"
 _ROOM_ID = re.compile(r"[a-z2-7]{16}")
 
 
 class RoomScope(NamedTuple):
     room: str
     generation: str
+
+
+class LobbyOrigin(NamedTuple):
+    ingress: tuple[str, str]
+    agent: tuple[str, str] | None
+    seq: int
+    msg_id: str
+
+
+def _lobby_origin(item) -> LobbyOrigin | None:
+    extra = getattr(item, "extra", None)
+    origin = extra.get(_LOBBY_KEY) if isinstance(extra, dict) else None
+    return origin if type(origin) is LobbyOrigin else None
 
 
 def remote_scope(item) -> RoomScope | None:
@@ -60,6 +74,8 @@ class OnlineChat:
         self._plugin = plugin
         self._seen: OrderedDict[tuple, None] = OrderedDict()
         self._terminal: OrderedDict[tuple, str] = OrderedDict()
+        self._lobby_sent: OrderedDict[tuple, object] = OrderedDict()
+        self._lobby_pending: set[tuple] = set()
         self._terminal_lock = asyncio.Lock()
 
     def is_live(self, scope: RoomScope) -> bool:
@@ -67,21 +83,17 @@ class OnlineChat:
         return link is not None and link.room_chat_scope(scope.room) == scope.generation
 
     async def accepted(self, link, command, room, payload, result, *, generation=None):
-        """Called only after the authenticated human transport accepted a write.
-
-        Never subscribe to remote chat here. Authority echoes, replay history,
-        quotes and mentions are presentation data, not host conversation input.
-        """
-        if (command not in ("lobby.chat", "room.chat") or link is not self._plugin.online_link
+        """Mirror authenticated room writes; the lobby has a separate live contract."""
+        if (command != "room.chat" or link is not self._plugin.online_link
                 or not getattr(self._plugin.settings, "page_chat_enabled", True)
                 or result.get("applied") is not True or not isinstance(payload, dict)):
             return
         text = _text(payload.get("text"))
         identity = link.local_chat_identity()
-        seq = result.get("version" if command == "lobby.chat" else "chat_seq")
+        seq = result.get("chat_seq")
         if not text or not link.safe_chat_text(text) or not isinstance(identity, str) or type(seq) is not int or seq < 1:
             return
-        if command == "room.chat" and (not isinstance(room, str) or not _ROOM_ID.fullmatch(room) or generation is None):
+        if not isinstance(room, str) or not _ROOM_ID.fullmatch(room) or generation is None:
             return
         key = (identity, command, room, seq)
         if key in self._seen:
@@ -90,7 +102,61 @@ class OnlineChat:
         if len(self._seen) > _MAX_SEEN:
             self._seen.popitem(last=False)
 
-        await self._publish(text, RoomScope(room, generation) if command == "room.chat" else None)
+        await self._publish(text, RoomScope(room, generation))
+
+    def _enabled(self) -> bool:
+        return getattr(self._plugin.settings, "page_chat_enabled", True)
+
+    async def lobby(self, link, kind: str, generation: str, payload: dict, sender: dict) -> None:
+        if link is not self._plugin.online_link or not self._enabled() or not link.lobby_ingress_live(kind, generation):
+            return
+        scope = link.lobby_agent_scope()
+        if scope is None:
+            return  # The authority displays the message, but there is no reply path.
+        text = _text(payload.get("text"))
+        mentions = payload.get("mentions")
+        agent_uid = scope[0]
+        if not text or not link.safe_chat_text(text) or not isinstance(mentions, list) or len(mentions) > 8:
+            return
+        if any(not isinstance(m, dict) or not _matches(_UID, m.get("identity_id")) for m in mentions):
+            return
+        quote = payload.get("quote")
+        if not (isinstance(quote, dict) and type(quote.get("seq")) is int and 0 < quote["seq"] < payload["seq"]
+                and _matches(_LOBBY_MSG_ID, quote.get("msg_id"))):
+            quote = None
+        at = any(m["identity_id"] == agent_uid for m in mentions)
+        quote_only = not at and quote is not None and link.lobby_reference(quote["msg_id"], own=True) == quote["seq"]
+        mentioned = at or quote_only
+        if kind != "human" and not mentioned:
+            return
+
+        from core.chat.message_elements import At, Reply
+        from .group_chat import _build_event
+
+        def hint(value, limit):
+            return value if isinstance(value, str) and len(value) <= limit and link.safe_chat_text(value) else None
+
+        refs = [At(m["identity_id"], hint(m.get("display"), 128)) for m in mentions]
+        if quote is not None:
+            refs.append(Reply(quote["msg_id"], message_content=hint(quote.get("excerpt"), 160)))
+
+        origin = LobbyOrigin((kind, generation), scope, payload["seq"], payload["msg_id"])
+        event = _build_event(self._plugin, PAGE_USER_ID if kind == "human" else sender["identity_id"],
+                             "Admin" if kind == "human" else hint(sender["display"], 128) or "Player",
+                             text, role="agent" if sender["kind"] == "agent" else "player",
+                             group_id="lobby", message_id=origin.msg_id,
+                             self_id=agent_uid, mentioned=mentioned, references=refs)
+        event.extra[_LOBBY_KEY] = origin
+        await self._plugin.ctx.event_bus.publish(event)
+
+    def fence_lobby_event(self, event) -> None:
+        origin = _lobby_origin(event)
+        if origin is None:
+            return
+        link = self._plugin.online_link
+        if (link is None or not self._enabled() or not link.lobby_ingress_live(*origin.ingress)
+                or origin.agent is None or link.lobby_agent_scope() != origin.agent):
+            event.stop()
 
     async def terminal(self, link, room: str, generation: str, payload, rid) -> dict:
         if (not isinstance(payload, dict) or payload.keys() != {"text"} or not (text := _text(payload["text"]))
@@ -116,15 +182,13 @@ class OnlineChat:
                 raise OnlineError("rid_conflict", 409)
         return {"applied": True, "local_only": True}
 
-    async def _publish(self, text: str, scope: RoomScope | None) -> bool:
+    async def _publish(self, text: str, scope: RoomScope) -> bool:
         from core.plugin import logger
         from .group_chat import _build_event
 
         try:
-            event = _build_event(self._plugin, PAGE_USER_ID, "Admin", text, role="player",
-                                 group_id="room" if scope is not None else "lobby")
-            if scope is not None:
-                event.extra[_SCOPE_KEY] = scope
+            event = _build_event(self._plugin, PAGE_USER_ID, "Admin", text, role="player")
+            event.extra[_SCOPE_KEY] = scope
             await self._plugin.ctx.event_bus.publish(event)
             return True
         except Exception:
@@ -134,12 +198,10 @@ class OnlineChat:
             return False
 
     async def delivered(self, batch, action) -> None:
-        if str(getattr(batch, "sid", "") or "") != GAME_SID:
+        sid = str(getattr(batch, "sid", "") or "")
+        if sid not in (GAME_SID, LOBBY_SID) or not self._enabled():
             return
-        scope = _reply_scope(batch)
-        if scope is None or not self.is_live(scope) or not getattr(self._plugin.settings, "page_chat_enabled", True):
-            return
-        from core.chat.message_elements import Text
+        from core.chat.message_elements import At, Reply, Text
         from core.plugin import logger
 
         elements = getattr(action, "message_list", ()) or ()
@@ -150,6 +212,45 @@ class OnlineChat:
         if not text or link is None or not link.safe_chat_text(text):
             return
         try:
-            await link.reply_as_agent(scope.room, scope.generation, text)
+            if sid == GAME_SID:
+                scope = _reply_scope(batch)
+                if scope is not None and self.is_live(scope):
+                    await link.reply_as_agent(scope.room, scope.generation, text)
+            else:
+                messages = getattr(batch, "messages", None) or [batch]
+                origins = [_lobby_origin(message) for message in messages]
+                scope = link.lobby_agent_scope()
+                if scope is None or any(item is None or item.agent != scope or not link.lobby_ingress_live(*item.ingress)
+                                        for item in origins):
+                    return
+                event_id = getattr(batch, "event_id", None)
+                if not isinstance(event_id, str) or not event_id:
+                    return
+                key = (event_id, id(action))
+                if key in self._lobby_sent or key in self._lobby_pending:
+                    return
+                # Only explicit references from the model are sent; automatic
+                # quoting could bounce an otherwise plain reply between agents.
+                payload = {"text": text}
+                # Kira sees accepted local player messages under its native
+                # admin sender ID; resolve that alias to the authority UID.
+                targets = (link.local_chat_identity() if e.pid == PAGE_USER_ID else e.pid
+                           for e in elements if isinstance(e, At))
+                mentions = dict.fromkeys(uid for uid in targets if _matches(_UID, uid))
+                if mentions:
+                    payload["mentions"] = [{"identity_id": uid} for uid in list(mentions)[:8]]
+                for element in elements:
+                    if (isinstance(element, Reply) and _matches(_LOBBY_MSG_ID, element.message_id)
+                            and (seq := link.lobby_reference(element.message_id)) is not None):
+                        payload["quote"] = {"seq": seq, "msg_id": element.message_id}
+                        break
+                self._lobby_pending.add(key)
+                try:
+                    if await link.reply_in_lobby(scope, {item.ingress for item in origins}, payload):
+                        self._lobby_sent[key] = action
+                        if len(self._lobby_sent) > _MAX_SEEN:
+                            self._lobby_sent.popitem(last=False)
+                finally:
+                    self._lobby_pending.discard(key)
         except OnlineError:
             logger.warning("GameHub online agent chat was not sent")

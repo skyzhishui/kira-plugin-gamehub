@@ -12,6 +12,8 @@ from .session import GAME_SID
 def _build_event(
     plugin, uid: str, name: str, text: str, *, role: str, match_id: str = "",
     is_notice: bool = False, group_id: str = "room",
+    message_id: str | None = None, self_id: str = "gamehub-ai", mentioned: bool | None = None,
+    references: list | None = None,
 ):
     """Build the native group event for one line (no dispatch).
 
@@ -29,14 +31,14 @@ def _build_event(
         raise RuntimeError("Game Hub adapter is unavailable")
     now = int(time.time())
     return KiraMessageEvent(
-        adapter=adapter.info, supported_elements=["text"], timestamp=now,
+        adapter=adapter.info, supported_elements=["text", "at", "reply"] if group_id == "lobby" else ["text"], timestamp=now,
         message=KiraIMMessage(
-            message_id=uuid.uuid4().hex, self_id="gamehub-ai", timestamp=now,
+            message_id=message_id or uuid.uuid4().hex, self_id=self_id, timestamp=now,
             sender=User(user_id=uid, nickname=name),
             group=Group(group_id=group_id, group_name="游戏大厅" if group_id == "lobby" else "游戏房间"),
-            chain=MessageChain([Text(text)]),
+            chain=MessageChain([Text(text), *(references or ())]),
             is_notice=is_notice,
-            is_mentioned=is_notice or role == "player",
+            is_mentioned=mentioned if mentioned is not None else is_notice or role == "player",
             extra={"gamehub_role": role, "match_id": match_id},
         ),
     )
@@ -154,6 +156,11 @@ async def route_group_message(plugin, event):
 
     scope = remote_scope(event)
     if scope is not None:
+        message = event.message
+        sender = getattr(message.sender, "user_id", None)
+        if (extra.get("gamehub_role") != "player" or event.is_notice
+                or not sender or sender == message.self_id):
+            return
         bridge = getattr(plugin, "_online_chat", None)
         # Terminal or revoked scopes use the stock conversation path, not a
         # local grant. A queued message cannot become a new room's trigger.

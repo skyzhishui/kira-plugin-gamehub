@@ -22,6 +22,7 @@ import socket
 import stat
 import tempfile
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import suppress
 from copy import deepcopy
@@ -55,11 +56,14 @@ _TICKET = re.compile(r"ght_[A-Za-z0-9_-]{43}")
 _SECRET_TEXT = re.compile(r"gh[ibntr]_[A-Za-z0-9_-]{43}")
 _ROOM = re.compile(r"[a-z2-7]{16}")
 _RID = re.compile(r"[!-~]{1,128}")
+_LOBBY_MSG_ID = re.compile(r"m-[A-Za-z0-9_-]{16}")
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _DNS = re.compile(rf"(?:{_LABEL}\.)+[a-z](?:[a-z0-9-]{{0,61}}[a-z0-9])?")
 _MAX_REPLY = 512 * 1024
 _MAX_BODY = 16 * 1024
+_MAX_AVATAR_UPLOAD = 1024 * 1024
 _HISTORY = 200
+_LOBBY_REFERENCES = 512
 _CHAT_BYTES = 128 * 1024
 _ROOM_DENIED = {"not_in_room", "room_not_found", "forbidden"}
 _LIVE = {"waiting", "starting", "playing"}
@@ -76,13 +80,15 @@ _ROOM_STATUSES = ("waiting", "starting", "playing", "settled", "archived", "aban
 _REST_WRITES = {
     "room.join": "join", "room.leave": "leave", "room.ready": "ready", "room.start": "start",
     "room.kick": "kick", "room.action": "actions", "room.chat": "chat", "room.extend_turn": "extend_turn",
+    "room.resign": "resign",
 }
 _SERVER_ERRORS = {
     **dict.fromkeys(("invalid_request", "invalid_quote", "illegal_move", "invalid_kind", "invalid_visibility"), 400),
     **dict.fromkeys(("not_host", "forbidden", "spectator_readonly"), 403),
     **dict.fromkeys(("room_not_found", "not_found"), 404),
     **dict.fromkeys(("stale_version", "stale_turn", "stale_epoch", "turn_expired", "seat_taken", "already_in_room",
-                     "not_ready", "room_full", "session_conflict", "not_in_room", "rid_conflict", "room_not_joinable"), 409),
+                    "not_ready", "room_full", "session_conflict", "not_in_room", "rid_conflict", "room_not_joinable",
+                    "installation_seated"), 409),
     "unauthorized": 401, "rate_limited": 413, "auth_rate_limited": 429, "spectator_rate_limited": 429,
     # The authority's transport limiter uses its own code and a 429 + Retry-After;
     # keep that distinct from the oversize `rate_limited` above.
@@ -95,6 +101,13 @@ class OnlineError(Exception):
     def __init__(self, code: str, status: int = 400, *, room_id: str | None = None) -> None:
         super().__init__(code)
         self.code, self.status, self.room_id = code, status, room_id
+
+
+def _resign_payload(payload: object) -> dict:
+    if (not isinstance(payload, dict) or payload.keys() != {"seat", "expected_chair_epoch"}
+            or any(type(value) is not int or not 0 <= value < (1 << 63) for value in payload.values())):
+        raise OnlineError("invalid_request")
+    return {"seat": payload["seat"], "expected_chair_epoch": payload["expected_chair_epoch"]}
 
 
 def _matches(pattern: re.Pattern, value: object) -> bool:
@@ -288,14 +301,16 @@ class _Transport:
         await self.session.close()
 
     async def json(self, path: str, token: str, *, body: dict | None = None, rid: str | None = None,
-                   query: dict | None = None) -> dict:
+                   query: dict | None = None, avatar_png: bytes | None = None) -> dict:
         headers = {"Authorization": f"Bearer {token}"}
+        if avatar_png is not None:
+            headers["Content-Type"] = "image/png"
         if rid is not None:
             headers["Idempotency-Key"] = rid
         try:
             async with self.session.request(
-                "GET" if body is None else "POST", self.origin.with_path(path).with_query(query), json=body, headers=headers,
-                allow_redirects=False,
+                "GET" if body is None and avatar_png is None else "POST", self.origin.with_path(path).with_query(query),
+                json=body, data=avatar_png, headers=headers, allow_redirects=False,
             ) as response:
                 if 300 <= response.status < 400:
                     raise OnlineError("remote_redirect", 502)
@@ -456,6 +471,7 @@ class _Role:
     profile: dict | None = None
     room_id: str | None = None
     admission_kind: tuple[str, str] | None = None
+    admitted_room: str | None = None
     room_chat_scope: str | None = None
     chat_replay: tuple[str, dict] | None = None
     spectator_id: str | None = None
@@ -467,6 +483,12 @@ class _Role:
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     token_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: dict = field(default_factory=dict, repr=False)
+    lobby_generation: str | None = None
+    lobby_seq: int = -1
+    lobby_local_seq: int | None = None
+    lobby_refs: OrderedDict[str, int] = field(default_factory=OrderedDict, repr=False)
+    lobby_sent: OrderedDict[str, int] = field(default_factory=OrderedDict, repr=False)
+    resign_receipts: OrderedDict[str, tuple[str, dict, dict]] = field(default_factory=OrderedDict, repr=False)
 
 
 class OnlineLink:
@@ -479,7 +501,7 @@ class OnlineLink:
     schedule longer work rather than blocking the link's reader.
     """
 
-    def __init__(self, data_dir: Path, policy: EgressPolicy | None = None) -> None:
+    def __init__(self, data_dir: Path, policy: EgressPolicy | None = None, *, on_lobby_chat: Callable | None = None) -> None:
         self._path = data_dir / "online-install.json"
         self._policy = policy if policy is not None else EgressPolicy.from_env()
         self._install: _Install | None = None
@@ -490,6 +512,7 @@ class OnlineLink:
         self._closed = False
         self._storage_error = False
         self._lobby: dict | None = None
+        self._on_lobby_chat = on_lobby_chat
         self._fixed_fingerprint: tuple[int, bytes] | None = None
         self._delegation: tuple[str, int, int] | None = None
         self._agent_fenced_room: str | None = None
@@ -528,7 +551,7 @@ class OnlineLink:
         for role in self._roles.values():
             role.task = asyncio.create_task(self._run(role), name=f"gamehub-online-{role.kind}")
 
-    async def login(self, origin: str, fixed: str) -> None:
+    async def login(self, origin: str, fixed: str, *, displays: dict[str, str] | None = None) -> None:
         async with self._gate:
             if self._closed:
                 raise OnlineError("online_unavailable", 503)
@@ -560,6 +583,12 @@ class OnlineLink:
                 await transport.close()
                 raise
             self._activate(install, transport=transport, roles=roles)
+            for kind, role in roles.items():
+                name = (displays or {}).get(kind, "").strip()[:80].rstrip()
+                # Naming is optional and must not publish admission credentials.
+                if name and name.isprintable() and self.safe_chat_text(name):
+                    with suppress(OnlineError):
+                        await self._update_display(role, name)
 
     async def logout(self) -> None:
         async with self._gate:
@@ -617,7 +646,8 @@ class OnlineLink:
                 await asyncio.wait_for(role.ready.wait(), timeout)
 
     async def _request(self, role: _Role, path: str, *, body: dict | None = None, rid: str | None = None,
-                       query: dict | None = None, before_send: Callable[[], None] | None = None) -> dict:
+                       query: dict | None = None, before_send: Callable[[], None] | None = None,
+                       avatar_png: bytes | None = None) -> dict:
         install = self._install
         transport = await self._get_transport()
         for attempt in range(2):
@@ -632,6 +662,8 @@ class OnlineLink:
             if before_send is not None:
                 before_send()
             try:
+                if avatar_png is not None:
+                    return await transport.json(path, token, avatar_png=avatar_png)
                 return await transport.json(path, token, body=body, rid=rid, query=query)
             except OnlineError as exc:
                 if exc.code != "unauthorized" or attempt:
@@ -651,12 +683,31 @@ class OnlineLink:
             "profiles": {kind: self._roles[kind].profile if kind in self._roles else None for kind in _ROLES},
             "lobby": self._lobby if connected else None,
             "room": human.room if connected else None,
+            "installation_seated_rooms": self.installation_seated_rooms(),
         })
         if (agent_room := self.agent_room()) is not None:
             data["agent_room"] = agent_room
         if connected and human.spectator is not None:
             data["spectator_room"] = deepcopy(human.spectator)
         return data
+
+    def installation_seated_rooms(self) -> list[str]:
+        """Advisory live room IDs only; neither a delegated chair nor a spectator counts."""
+        rooms = set()
+        for role in self._roles.values():
+            current = self._current_room(role)
+            if role.spectator_id is not None or current is None or current.get("status") not in _LIVE:
+                continue
+            room = current["room_id"]
+            if current.get("status") in {"waiting", "starting"}:
+                # Waiting memberships may not have a numbered chair yet.
+                seated = role.admitted_room == room or current.get("host_identity") == role.uid
+            else:
+                seated = (current.get("viewer_role") == "player" and type(current.get("seat")) is int
+                          and not (role.kind == "agent" and current.get("delegate") is True))
+            if seated:
+                rooms.add(room)
+        return sorted(rooms)
 
     def agent_room(self) -> dict | None:
         """Project six safe scalars. Never return an authority room or action ACK here."""
@@ -737,6 +788,8 @@ class OnlineLink:
 
     def _set_room(self, role: _Role, room: dict | None, seq: int = -1) -> None:
         changed = role.room != room
+        if room is not None and (role.admitted_room != room.get("room_id") or room.get("status") not in _LIVE):
+            role.admitted_room = None
         if room is None:
             role.room_chat_scope = None
         elif role.room is None or role.room.get("room_id") != room.get("room_id"):
@@ -785,6 +838,55 @@ class OnlineLink:
         human = self._roles.get("human")
         return human.uid if human is not None else None
 
+    def lobby_agent_scope(self) -> tuple[str, str] | None:
+        agent = self._roles.get("agent")
+        if (agent is not None and agent.ready.is_set() and agent.socket is not None and not agent.socket.closed
+                and agent.lobby_generation is not None):
+            return agent.uid, agent.lobby_generation
+        return None
+
+    def lobby_agent_uid(self) -> str | None:
+        agent = self._roles.get("agent")
+        return agent.uid if agent is not None else None
+
+    def lobby_ingress_live(self, kind: str, generation: str) -> bool:
+        role = self._roles.get(kind)
+        return (role is not None and role.ready.is_set() and role.socket is not None and not role.socket.closed
+                and role.lobby_generation == generation and role.spectator_id is None)
+
+    def lobby_reference(self, msg_id: str, *, own: bool = False) -> int | None:
+        if self.lobby_agent_scope() is None:
+            return None
+        agent = self._roles["agent"]
+        if own:
+            return agent.lobby_sent.get(msg_id)
+        seq = agent.lobby_refs.get(msg_id)
+        if seq is not None or self._lobby is None:
+            return seq
+        # The human reader can publish a local event before the agent reader
+        # catches up. Use its validated live reference for explicit output only.
+        return next((event["seq"] for event in reversed(self._lobby["events"])
+                     if isinstance(event, dict) and event.get("msg_id") == msg_id
+                     and event.get("visibility") == "public" and event.get("scope") == {"type": "lobby", "id": "lobby"}
+                     and type(event.get("seq")) is int and 0 < event["seq"] < (1 << 63)), None)
+
+    @staticmethod
+    def _remember_lobby_ref(index: OrderedDict[str, int], msg_id: str, seq: int) -> None:
+        index[msg_id] = seq
+        index.move_to_end(msg_id)
+        if len(index) > _LOBBY_REFERENCES:
+            index.popitem(last=False)
+
+    async def reply_in_lobby(self, scope: tuple[str, str], ingress: set[tuple[str, str]], payload: dict) -> bool:
+        def live() -> bool:
+            return self.lobby_agent_scope() == scope and all(self.lobby_ingress_live(*source) for source in ingress)
+
+        async with self._gate:
+            if not live():
+                return False
+            result = await self._socket_command(self._roles["agent"], "lobby.chat", payload, None, uuid4().hex, may_send=live)
+            return result.get("applied") is True
+
     async def reply_as_agent(self, room: str, scope: str, text: str) -> None:
         async with self._gate:
             if self.room_chat_scope(room) != scope:
@@ -812,7 +914,7 @@ class OnlineLink:
                 # A bounded fresh snapshot is sufficient for the polling UI.
                 # No resume token is retained or exposed; the server chooses
                 # its truncation behavior and the complete directory/roster.
-                if role.kind == "human":
+                if role.kind == "human" or self._on_lobby_chat is not None:
                     await self._send(ws, "lobby.subscribe", {})
                     frame = self._frame(await ws.receive(timeout=6))
                     if frame.get("type") != "lobby.state":
@@ -831,6 +933,9 @@ class OnlineLink:
             finally:
                 role.ready.clear()
                 role.socket = None
+                role.lobby_generation, role.lobby_seq, role.lobby_local_seq = None, -1, None
+                role.lobby_refs.clear()
+                role.lobby_sent.clear()
                 if role.kind == "human":
                     self._lobby = None
                 role.spectator = None
@@ -855,13 +960,19 @@ class OnlineLink:
         return data
 
     @staticmethod
-    async def _send(ws, command: str, payload: dict, *, room: str | None = None, rid: str | None = None) -> None:
+    async def _send(ws, command: str, payload: dict, *, room: str | None = None, rid: str | None = None,
+                    may_send: Callable[[], bool] | None = None) -> None:
         frame = {"v": 1, "type": command, "payload": payload}
         if room is not None:
             frame["room"] = room
         if rid is not None:
             frame["rid"] = rid
-        await asyncio.wait_for(ws.send_json(frame), 3)
+        async def send() -> None:
+            if may_send is not None and not may_send():
+                raise OnlineError("not_connected", 503)
+            await ws.send_json(frame)
+
+        await asyncio.wait_for(ws.send_json(frame) if may_send is None else send(), 3)
 
     @staticmethod
     def _history(events: list) -> list:
@@ -972,18 +1083,37 @@ class OnlineLink:
             pending, expected_room, _ = tracked
             if not pending.done() and (typ == "room.error" or (typ == "ack" and expected_room is None)
                                       or (typ == "room.state" and room == expected_room)):
+                if (typ == "ack" and tracked[2] == "lobby.local_chat" and payload.get("applied") is True
+                        and type(seq := payload.get("version")) is int and seq > role.lobby_seq):
+                    # The authority always queues the origin ACK ahead of the live broadcast.
+                    # An idempotent replay can ACK, but has no new broadcast to enter Kira.
+                    role.lobby_local_seq = seq
                 pending.set_result((typ, payload))
 
-        if typ == "lobby.state" and role.kind == "human":
+        if typ == "lobby.state":
             if not all(isinstance(payload.get(key), list) for key in ("rooms", "roster", "events")):
                 raise OnlineError("remote_protocol", 502)
-            self._lobby = {"rooms": [card for row in payload["rooms"][:512] if (card := _card(row)) is not None],
-                           "roster": [person for row in payload["roster"][:512] if (person := _roster_row(row)) is not None],
-                           "events": self._history(payload["events"])}
+            seq = payload.get("seq")
+            if type(seq) is not int or not 0 <= seq < (1 << 63) or frame.get("seq") != seq:
+                raise OnlineError("remote_protocol", 502)
+            role.lobby_generation, role.lobby_seq, role.lobby_local_seq = uuid4().hex, seq, None
+            role.lobby_refs.clear()
+            role.lobby_sent.clear()
+            if role.kind == "agent":
+                # History can resolve explicit outbound references but never arms a trigger.
+                for event in payload["events"][-_HISTORY:]:
+                    if (isinstance(event, dict) and event.get("scope") == {"type": "lobby", "id": "lobby"}
+                            and event.get("visibility") == "public" and _matches(_LOBBY_MSG_ID, event.get("msg_id"))
+                            and type(event.get("seq")) is int and 0 < event["seq"] <= seq):
+                        self._remember_lobby_ref(role.lobby_refs, event["msg_id"], event["seq"])
+            if role.kind == "human":
+                self._lobby = {"rooms": [card for row in payload["rooms"][:512] if (card := _card(row)) is not None],
+                               "roster": [person for row in payload["roster"][:512] if (person := _roster_row(row)) is not None],
+                               "events": self._history(payload["events"])}
+        elif typ == "lobby.chat":
+            await self._live_lobby_chat(role, frame, payload)
         elif role.kind == "human" and self._lobby is not None:
-            if typ == "lobby.chat":
-                self._lobby["events"] = self._history([*self._lobby["events"], payload])
-            elif typ == "presence" and _matches(_UID, payload.get("identity_id")):
+            if typ == "presence" and _matches(_UID, payload.get("identity_id")):
                 uid = payload["identity_id"]
                 roster = [row for row in self._lobby["roster"] if isinstance(row, dict) and row.get("identity_id") != uid]
                 profile = _roster_row(payload.get("profile"))
@@ -1012,11 +1142,13 @@ class OnlineLink:
         if (typ == "room.error" and rid is None and isinstance(payload.get("code"), str)
                 and payload["code"] in _ROOM_DENIED):
             role.room_id = None
+            role.admitted_room = None
             role.chat_replay = None
             self._set_room(role, None)
         elif role.room_id is not None and room == role.room_id:
             if typ in {"kicked", "room.closed", "chair.revoked"}:
                 role.room_id = None
+                role.admitted_room = None
                 role.chat_replay = None
                 self._set_room(role, None)
             elif typ == "room.chat" and role.room is not None and type(payload.get("seq")) is int:
@@ -1043,14 +1175,48 @@ class OnlineLink:
                           and chair["profile"].get("identity_id") == uid else chair for chair in role.room.get("chairs", [])]
                 self._set_room(role, {**role.room, "chairs": chairs}, role.room_seq)
 
-    async def _socket_command(self, role: _Role, typ: str, payload: dict, room: str | None, rid: str) -> dict:
+    async def _live_lobby_chat(self, role: _Role, frame: dict, payload: dict) -> None:
+        generation, seq = role.lobby_generation, payload.get("seq")
+        if (generation is None or not self.lobby_ingress_live(role.kind, generation) or self._roles.get(role.kind) is not role
+                or type(seq) is not int or not role.lobby_seq < seq < (1 << 63) or frame.get("seq") != seq
+                or frame.get("rid") is not None or frame.get("room") is not None
+                or payload.get("scope") != {"type": "lobby", "id": "lobby"} or payload.get("visibility") != "public"
+                or not _matches(_LOBBY_MSG_ID, payload.get("msg_id"))):
+            return
+        role.lobby_seq = seq
+        if role.kind == "human" and self._lobby is not None:
+            self._lobby["events"] = self._history([*self._lobby["events"], payload])
+        if self._on_lobby_chat is None:
+            return
+        sender = _roster_row(payload.get("sender"))
+        if sender is None or payload.get("role") != ("agent" if sender["kind"] == "agent" else "player"):
+            return
+        if role.kind == "agent":
+            msg_id = payload["msg_id"]
+            self._remember_lobby_ref(role.lobby_refs, msg_id, seq)
+            if sender["identity_id"] == role.uid and sender["kind"] == "agent":
+                # The authority broadcasts only committed messages; ACK carries only seq.
+                self._remember_lobby_ref(role.lobby_sent, msg_id, seq)
+        if role.kind == "human":
+            if sender["kind"] != "human" or sender["identity_id"] != role.uid or role.lobby_local_seq != seq:
+                return
+            role.lobby_local_seq = None
+        elif sender["identity_id"] in (role.uid, self.local_chat_identity()):
+            return
+        try:
+            await self._on_lobby_chat(self, role.kind, generation, payload, sender)
+        except Exception:
+            _LOG.warning("GameHub online lobby callback failed")
+
+    async def _socket_command(self, role: _Role, typ: str, payload: dict, room: str | None, rid: str, *,
+                              local_chat: bool = False, may_send: Callable[[], bool] | None = None) -> dict:
         ws = role.socket
         if ws is None or not role.ready.is_set() or ws.closed:
             raise OnlineError("not_connected", 503)
         future = asyncio.get_running_loop().create_future()
-        role.pending[rid] = future, room, typ
+        role.pending[rid] = future, room, "lobby.local_chat" if local_chat else typ
         try:
-            await self._send(ws, typ, payload, room=room, rid=rid)
+            await self._send(ws, typ, payload, room=room, rid=rid, may_send=may_send)
             reply, result = await asyncio.wait_for(future, 6)
         except (ClientError, OSError, asyncio.TimeoutError):
             raise OnlineError("remote_unavailable", 502) from None
@@ -1079,8 +1245,24 @@ class OnlineLink:
             raise OnlineError("invalid_request")
         async with self._gate:
             role = self._require_role(kind)
-            data = await self._request(role, "/v1/profile", body={"display": display})
-            role.profile = _profile(data.get("profile"), kind, role.uid)
+            await self._update_display(role, display)
+            return deepcopy(role.profile)
+
+    async def _update_display(self, role: _Role, display: str) -> None:
+        data = await self._request(role, "/v1/profile", body={"display": display})
+        role.profile = _profile(data.get("profile"), role.kind, role.uid)
+
+    async def set_agent_avatar(self, load_png: Callable) -> dict:
+        """Explicit admin action. Never upload on reconnect or status polling."""
+        role = self._require_role("agent")
+        png = await load_png()
+        if not isinstance(png, bytes) or not 0 < len(png) <= _MAX_AVATAR_UPLOAD:
+            raise OnlineError("local_avatar_unavailable", 409)
+        async with self._gate:
+            if self._roles.get("agent") is not role:
+                raise OnlineError("not_configured", 409)
+            data = await self._request(role, "/v1/profile/avatar", avatar_png=png)
+            role.profile = _profile(data.get("profile"), role.kind, role.uid)
             return deepcopy(role.profile)
 
     def _require_role(self, kind: str) -> _Role:
@@ -1216,7 +1398,7 @@ class OnlineLink:
 
     async def command(self, typ: str, *, room: str | None = None, payload: dict | None = None,
                       rid: str | None = None, kind: str = "human", own_agent_move: bool = False,
-                      on_agent_dispatch: Callable[[], None] | None = None) -> dict:
+                      on_agent_dispatch: Callable[[], None] | None = None, local_lobby_chat: bool = False) -> dict:
         if not isinstance(typ, str) or typ not in {*_REST_WRITES, *_PUBLIC_COMMANDS, "room.create", "room.subscribe", "lobby.chat"}:
             raise OnlineError("unsupported_command", 400)
         need_room = typ not in {"room.create", "lobby.chat", "spectate.unsubscribe"}
@@ -1232,6 +1414,8 @@ class OnlineLink:
         except (ValueError, TypeError, RecursionError):
             raise OnlineError("invalid_request") from None
         rid = rid or uuid4().hex
+        if typ == "room.resign":
+            payload = _resign_payload(payload)
         async with self._gate:
             role = self._require_role(kind)
             if typ in _PUBLIC_COMMANDS:
@@ -1240,13 +1424,42 @@ class OnlineLink:
                 return await self._human_extension(role, typ, room, payload, rid)
             if role.spectator_id is not None:
                 raise OnlineError("spectator_readonly", 403)
+            if local_lobby_chat and kind == "human" and typ == "lobby.chat":
+                return await self._socket_command(role, typ, payload, None, rid, local_chat=True)
             if own_agent_move:
                 if kind != "agent" or typ != "room.action":
                     raise OnlineError("stale_turn", 409)
                 return await self._agent_action(role, room, payload, rid, on_agent_dispatch)
             elif kind == "human" and typ == "room.action" and "delegate" in payload:
                 raise OnlineError("invalid_request")
+            if typ == "room.resign":
+                return await self._resign(role, room, payload, rid)
             return await self._command_locked(role, typ, room, payload, rid)
+
+    async def _resign(self, role: _Role, room: str, payload: dict, rid: str) -> dict:
+        if (receipt := role.resign_receipts.get(rid)) is not None:
+            saved_room, saved_payload, result = receipt
+            if (room, payload) != (saved_room, saved_payload):
+                raise OnlineError("rid_conflict", 409)
+            return deepcopy(result)
+
+        def may_send() -> None:
+            current = self._current_room(role)
+            if (role.spectator_id is not None or current is None or current["room_id"] != room
+                    or current.get("viewer_role") != "player" or current.get("status") != "playing"
+                    or (role.kind == "agent" and current.get("delegate") is True)
+                    or type(current.get("seat")) is not int or type(current.get("chair_epoch")) is not int):
+                raise OnlineError("not_in_room", 409)
+            if (current["seat"], current["chair_epoch"]) != (payload["seat"], payload["expected_chair_epoch"]):
+                raise OnlineError("stale_epoch", 409)
+
+        may_send()
+        result = _clean_wire(await self._request(role, f"/v1/rooms/{room}/{_REST_WRITES['room.resign']}",
+                                                 body=payload, rid=rid, before_send=may_send))
+        role.resign_receipts[rid] = room, payload, deepcopy(result)
+        if len(role.resign_receipts) > _HISTORY:
+            role.resign_receipts.popitem(last=False)
+        return result
 
     async def _agent_action(self, role: _Role, room: str, payload: dict, rid: str,
                             on_dispatch: Callable[[], None] | None) -> dict:
@@ -1301,6 +1514,7 @@ class OnlineLink:
                 # A historical create replay must not steal the agent's
                 # follow from a newer room or restore a terminal context.
                 return result
+            role.admitted_room = existing
             previous_kind = role.admission_kind
             if role.kind == "agent":
                 role.admission_kind = (existing, result["kind"]) if _matches(_GAME, result.get("kind")) else None
@@ -1311,6 +1525,7 @@ class OnlineLink:
             except OnlineError as exc:
                 if exc.code in _ROOM_DENIED:
                     role.admission_kind = previous_kind
+                    role.admitted_room = None
                 else:
                     role.room_id = existing
                     self._set_room(role, None)
@@ -1319,6 +1534,7 @@ class OnlineLink:
                             await asyncio.wait_for(role.socket.close(), 2)
         elif typ == "room.leave" and room == role.room_id and result.get("left") is True:
             role.room_id = None
+            role.admitted_room = None
             role.admission_kind = None
             role.chat_replay = None
             self._set_room(role, None)

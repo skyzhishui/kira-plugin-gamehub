@@ -1,6 +1,6 @@
 /* games/uno/table.css — UNO 牌桌皮肤（在 app.css 之后加载，作用域 .uno-shell）。
  *
- * 设计口径（对齐宿主游戏中心主题；不含任何角色形象）：
+ * 设计口径（对齐诺里游戏中心）：
  * - 木桌（暖蜂蜜橡木）+ 粉蓝天空色毡面 + 奶油纸感牌面，和斗地主同一套材质关系，
  *   但 UNO 的变量全部在 .uno-shell 内定义，不继承 .dz-shell。
  * - 牌面：四色实底 + 白描边 + 奶油色斜椭圆 + 深墨数字；功能牌中央是共享符号位，
@@ -434,8 +434,10 @@
   filter: drop-shadow(0 4px 8px rgba(30, 60, 80, 0.22));
   opacity: 0.92;
 }
+.uno-sticker-peek { right: 6px; bottom: -6px; width: 96px; }
 .uno-sticker-paw { left: 8px; bottom: 6px; width: 30px; opacity: 0.8; transform: rotate(-12deg); }
 .uno-sticker-sparkle { right: 10px; top: 8px; width: 38px; opacity: 0.85; }
+.uno-sticker-peek,
 .uno-sticker-paw,
 .uno-sticker-sparkle { animation: uno-bob 6s ease-in-out infinite; }
 
@@ -463,6 +465,14 @@
   color: var(--uno-brown);
   text-align: center;
   animation: uno-over-in 0.28s ease-out backwards;
+}
+.uno-over-sticker {
+  position: absolute;
+  right: 8px;
+  bottom: 6px;
+  width: 62px;
+  pointer-events: none;
+  opacity: 0.95;
 }
 .uno-over-sparkle {
   position: absolute;
@@ -967,6 +977,7 @@ html.dark .uno-actions-row .btn.uno-challenge-btn {
   /* 窄屏按内容增高（与斗地主同一取舍）：手牌与操作行不被裁掉，页面纵向滚动 */
   .board-shell.uno-shell { flex: none; height: auto; min-height: 0; }
   .uno-table { max-width: 100%; max-height: none; border-radius: 22px; }
+  .uno-sticker-peek { width: 82px; }
 }
 
 @media (max-width: 480px) {
@@ -993,6 +1004,7 @@ html.dark .uno-actions-row .btn.uno-challenge-btn {
   .uno-header-paw { display: none; }
   .uno-felt { padding: 10px 9px 14px; gap: 6px; border-radius: 16px; }
   .uno-table-area { min-height: 104px; gap: 6px; }
+  .uno-sticker-peek { width: 74px; right: 4px; }
   .uno-sticker-paw { width: 24px; left: 7px; bottom: 5px; }
   .uno-sticker-sparkle { width: 30px; right: 7px; top: 6px; }
   .uno-hand { padding: var(--uno-hand-pad-top) 3px 4px; border-radius: 13px; }
@@ -1022,6 +1034,7 @@ html.dark .uno-actions-row .btn.uno-challenge-btn {
   .uno-table { padding: 7px 8px 8px; border-radius: 16px; }
   .uno-felt { padding: 8px 7px 12px; }
   .uno-sticker-sparkle { display: none; }
+  .uno-sticker-peek { width: 64px; }
   .uno-hand { padding: var(--uno-hand-pad-top) 2px 3px; }
   .uno-hand-row { padding: 0; }
   .uno-actions-row .btn { padding-inline: 8px; }
@@ -1046,6 +1059,7 @@ html.dark .uno-actions-row .btn.uno-challenge-btn {
     --uno-pad-top: 34px;
   }
   .uno-table { max-width: 980px; gap: 10px; padding: 12px 16px 14px; }
+  .uno-sticker-peek { width: 132px; }
   .uno-sticker-sparkle { width: 48px; }
 }
 
@@ -1065,6 +1079,7 @@ html.dark .uno-actions-row .btn.uno-challenge-btn {
     --uno-pad-top: 38px;
   }
   .uno-table { max-width: 1180px; }
+  .uno-sticker-peek { width: 150px; }
 }
 
 /* 手牌张数档位：牌越少越舒展、越多越紧（375/320 也不横向溢出）。
@@ -1102,4 +1117,78 @@ html.dark .uno-actions-row .btn.uno-challenge-btn {
     --uno-hand-min: 112px;
     --uno-pad-top: 22px;
   }
+}
+
+/* ---------------- 回合 / 座位镜像 / 弃牌记录 ----------------
+ * 两端看到的结构一致：自己永远排在最前，对手随后（座号镜像）。
+ * 当前回合用一条高亮胶囊说清「轮到你 / 出牌中」，不只靠颜色。 */
+.uno-pill.uno-turn {
+  color: var(--uno-brown-soft);
+  border-color: var(--uno-paper-line);
+}
+.uno-pill.uno-turn.is-mine {
+  color: #8a4b1d;
+  border-color: #f0b98a;
+  background: #fdf1e3;
+  font-weight: 700;
+}
+.uno-player.rival { color: var(--uno-brown-soft); }
+.uno-player-you,
+.uno-player-rival,
+.uno-player-turn {
+  font-size: 9.5px;
+  line-height: 1;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  opacity: 0.78;
+}
+.uno-player-turn { border: 0; padding: 0 2px; opacity: 1; font-weight: 700; }
+.uno-player.active {
+  box-shadow: 0 0 0 2px rgba(229, 138, 60, 0.35);
+  outline: 1px solid #e58a3c;
+  outline-offset: 1px;
+}
+.uno-player.mine.active { box-shadow: 0 0 0 2px rgba(47, 143, 224, 0.28); outline-color: #2f8fe0; }
+
+.uno-recent {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  min-height: 26px;
+  overflow: hidden;
+}
+.uno-recent-label {
+  flex: none;
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.92);
+  text-shadow: 0 1px 2px rgba(30, 60, 80, 0.5);
+}
+.uno-recent-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  min-width: 0;
+  overflow: hidden;
+}
+.uno-recent-card { flex: none; transform: none !important; }
+.uno-recent-card.is-top { box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.85); }
+.uno-recent-card .uno-corner { display: none; }
+.uno-recent-card { width: 30px; height: 43px; }
+.uno-recent-card .uno-glyph { font-size: 13px; }
+.uno-recent-card .uno-num { font-size: 13px; }
+.uno-recent-card .uno-symbol { display: none; }
+.uno-recent-card .uno-wheel { display: none; }
+
+@media (max-width: 480px) {
+  .uno-recent { gap: 4px; padding: 2px 7px; }
+  .uno-recent-card { width: 24px; height: 34px; }
+  .uno-table[data-players="3"] .uno-players,
+  .uno-table[data-players="4"] .uno-players { display: flex; flex-wrap: nowrap; overflow-x: auto; }
+  .uno-player { max-width: none; }
 }

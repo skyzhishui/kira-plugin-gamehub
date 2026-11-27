@@ -10,6 +10,7 @@ import stat
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -53,6 +54,70 @@ def _bind(kira, plugin):
                                   "tv": _access_token_fingerprint(app.state.access_token)})
 
     return app, session, f"https://kira.example/api/plugin/{kira.PLUGIN_ID}/online"
+
+
+@pytest.mark.asyncio
+async def test_browser_resign_payload_and_installation_error(kira, tmp_path):
+    from httpx import ASGITransport, AsyncClient
+
+    link = SimpleNamespace(command=AsyncMock(return_value={"applied": True}))
+    plugin = kira.GamehubPlugin(SimpleNamespace(get_plugin_data_dir=lambda: tmp_path), {})
+    plugin.online_link = link
+    app, session, url = _bind(kira, plugin)
+    room, rid = "abcdefghijklmnop", "explicit-resign-rid"
+    payload = {"seat": 1, "expected_chair_epoch": 7}
+    body = {"type": "room.resign", "room": room, "payload": payload, "rid": rid}
+    async with AsyncClient(transport=ASGITransport(app=app), cookies={"kira_token": session()}) as web:
+        for invalid in ({**payload, "uid": "impersonated"}, {**payload, "seat": True}, {"seat": 1},
+                        {**payload, "delegate": True}, {**payload, "turn_id": 3}):
+            assert (await web.post(f"{url}/command", json={**body, "payload": invalid})).status_code == 400
+        assert (await web.post(f"{url}/command", json={**body, "kind": "agent"})).status_code == 400
+        assert (await web.post(f"{url}/command", json=body, headers={"Origin": "https://other.example"})).status_code == 403
+        link.command.assert_not_awaited()
+        assert (await web.post(f"{url}/command", json=body)).is_success
+        link.command.assert_awaited_once_with("room.resign", room=room, payload=payload, rid=rid)
+        link.command.side_effect = kira.OnlineError("installation_seated", 409)
+        denied = await web.post(f"{url}/command", json={"type": "room.join", "room": room})
+        assert denied.status_code == 409 and denied.json()["code"] == "installation_seated"
+        assert all(word in denied.json()["error"] for word in ("观战", "接管", "代打"))
+
+
+@pytest.mark.live
+@pytest.mark.asyncio
+async def test_live_single_installation_seat_and_out_of_turn_resign(kira, authority, tmp_path, monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+
+    plugin = await _plugin(kira, tmp_path, monkeypatch, None)
+    opponent = await _plugin(kira, tmp_path / "opponent", monkeypatch, None)
+    app, session, url = _bind(kira, plugin)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), cookies={"kira_token": session()}) as web:
+            login = await web.post(f"{url}/login", json={"url": authority[0], "token": authority[1]})
+            assert login.is_success
+            link, other = plugin.online_link, opponent.online_link
+            await link.wait_connected(kind="agent")
+            await other.login(*authority)
+            await other.wait_connected()
+            room = (await other.command("room.create", payload={"kind": "gomoku"}))["room_id"]
+            await link.command("room.join", room=room)
+            assert (await web.get(url)).json()["data"]["installation_seated_rooms"] == [room]
+            denied = await web.post(f"{url}/agent/control", json={"op": "join", "room": room})
+            assert denied.status_code == 409 and denied.json()["code"] == "installation_seated"
+            await other.command("room.ready", room=room, payload={"ready": True})
+            await link.command("room.ready", room=room, payload={"ready": True})
+            await other.command("room.start", room=room)
+            view = await _wait_for(lambda: (v := link.role_view("human")) and v["status"] == "playing" and v)
+            assert view["turn"]["seat"] != view["seat"]
+            body = {"type": "room.resign", "room": room, "rid": "live-resign-1",
+                    "payload": {"seat": view["seat"], "expected_chair_epoch": view["chair_epoch"]}}
+            first = await web.post(f"{url}/command", json=body)
+            assert first.is_success, first.json().get("code")
+            settled = await _wait_for(lambda: (v := link.role_view("human")) and v["status"] == "settled" and v)
+            assert settled["outcome"]["reason"] == "resign"
+            assert (await web.get(url)).json()["data"]["installation_seated_rooms"] == []
+            assert (await web.post(f"{url}/command", json=body)).json() == first.json()
+    finally:
+        await asyncio.gather(plugin._stop_online(), opponent._stop_online())
 
 
 @pytest.mark.asyncio
@@ -215,49 +280,42 @@ async def _plugin(kira, tmp_path, monkeypatch, provider):
     return plugin
 
 
-async def _start_match(web, url, authority, kind):
-    origin, fixed = authority
-
-    async def post(path, body):
-        r = await web.post(f"{url}/{path}", json=body, headers={"origin": "https://kira.example"})
-        assert r.status_code == 200, r.json()
-        assert r.json()["ok"] is True and fixed not in r.text
-        assert not any(prefix in r.text for prefix in ("ghn_", "ghb_", "ght_", "ghr_"))
-        return r.json()["data"]
-
-    profiles = (await post("login", {"url": origin, "token": fixed}))["profiles"]
-    assert {p["kind"] for p in profiles.values()} == {"human", "agent"}
-    assert profiles["human"]["identity_id"] != profiles["agent"]["identity_id"]
-    for kind_name, display in (("human", "Test Human"), ("agent", "Test Agent")):
-        assert (await post("profile", {"kind": kind_name, "display": display}))["display"] == display
-    room = (await post("command", {"type": "room.create", "payload": {"kind": kind}}))["room_id"]
-    await post("agent/join", {})
-    await post("command", {"type": "room.ready", "room": room, "payload": {"ready": True}})
-    await post("command", {"type": "room.start", "room": room, "payload": {"timeout_policy": "forfeit"}})
-    return room, post
-
-
+@pytest.mark.live
 @pytest.mark.asyncio
 async def test_complete_kira_agent_and_browser_gomoku(kira, authority, tmp_path, monkeypatch):
     from httpx import ASGITransport, AsyncClient
 
     provider = ScriptedProvider(lambda view: f"{'ABCDE'[view['moves'] // 2]}{view['you']}")
     plugin = await _plugin(kira, tmp_path, monkeypatch, provider)
+    opponent = await _plugin(kira, tmp_path / "opponent", monkeypatch, None)
     app, session, url = _bind(kira, plugin)
+    other_app, other_session, other_url = _bind(kira, opponent)
     try:
-        async with AsyncClient(transport=ASGITransport(app=app), cookies={"kira_token": session()}) as web:
-            room, post = await _start_match(web, url, authority, "gomoku")
-            link = plugin.online_link
+        async with (AsyncClient(transport=ASGITransport(app=app), cookies={"kira_token": session()}) as web,
+                    AsyncClient(transport=ASGITransport(app=other_app), cookies={"kira_token": other_session()}) as browser):
+            link = opponent.online_link
+            # The agent must occupy seat 0 for this scripted first-player win.
+            login = await web.post(f"{url}/login", json={"url": authority[0], "token": authority[1]})
+            assert login.is_success and authority[1] not in login.text
+            await link.login(*authority)
+            await link.wait_connected()
+            agent = plugin.online_link
+            await agent.wait_connected(kind="agent")
+            room = (await agent.control_agent({"op": "create", "payload": {"kind": "gomoku"}}))["room_id"]
+            await link.command("room.join", room=room)
+            await agent.control_agent({"op": "ready", "room": room, "payload": {"ready": True}})
+            await link.command("room.ready", room=room, payload={"ready": True})
+            await agent.control_agent({"op": "start", "room": room})
             for n in range(4):
                 v = await _wait_for(lambda: (p := link.role_view("human")) and p["turn"] is not None
                                     and p["turn"]["seat"] == p["seat"] and p)
                 assert v["view"]["moves"] == 2 * n + 1
-                assert (await web.get(url)).json()["data"]["room"]["view"]["you"] == v["seat"] + 1
-                ack = await post("command", {"type": "room.action", "room": room, "payload": {
+                assert (await web.get(url)).json()["data"]["installation_seated_rooms"] == [room]
+                response = await browser.post(f"{other_url}/command", json={"type": "room.action", "room": room, "payload": {
                     "seat": v["seat"], "expected_chair_epoch": v["chair_epoch"], "expected_version": v["version"],
                     "turn_id": v["turn"]["turn_id"], "action": {"type": "move", "move": f"{'ABCDE'[n]}{v['seat'] + 1}"},
                 }})
-                assert ack["applied"] is True
+                assert response.is_success and response.json()["data"]["applied"] is True
                 await _wait_for(lambda: link.role_view("human")["version"] > v["version"])
             end = await _wait_for(lambda: (p := link.role_view("human")) and p["status"] == "settled" and p)
             assert end["outcome"] == {"winners": [0]} and end["view"]["moves"] == 9
@@ -265,9 +323,10 @@ async def test_complete_kira_agent_and_browser_gomoku(kira, authority, tmp_path,
             assert {v["you"] for v in provider.calls} == {1}
             assert not end.get("chat", {}).get("events") and plugin.rooms is None
     finally:
-        await plugin._stop_online()
+        await asyncio.gather(plugin._stop_online(), opponent._stop_online())
 
 
+@pytest.mark.live
 @pytest.mark.asyncio
 async def test_fixed_token_login_and_restart_screening(
         kira, authority, tmp_path, monkeypatch, caplog):
@@ -277,6 +336,15 @@ async def test_fixed_token_login_and_restart_screening(
     origin, fixed = authority
     near = fixed[:-1] + ("0" if fixed[-1] != "0" else "1")
     first = await _plugin(kira, tmp_path, monkeypatch, None)
+    persona = SimpleNamespace(name="汐祈")
+
+    async def active_persona():
+        return persona
+
+    first.ctx.persona_mgr = SimpleNamespace(get_active_persona=active_persona)
+    runtime = importlib.import_module(f"{kira.__package__}.host.runtime").GamehubRuntime(first)
+    first.runtime = runtime
+    first.api._write_identity("本机玩家")
     app, session, url = _bind(kira, first)
     headers = {"origin": "https://kira.example"}
     try:
@@ -284,6 +352,14 @@ async def test_fixed_token_login_and_restart_screening(
             reply = await web.post(f"{url}/login", json={"url": origin, "token": fixed}, headers=headers)
             assert reply.status_code == 200 and fixed not in reply.text
             profiles = reply.json()["data"]["profiles"]
+            assert profiles["human"]["display"] == "本机玩家"
+            assert profiles["agent"]["display"] == "汐祈"
+            persona.name = "新主 AI"
+            current = (await web.get(url)).json()["data"]["profiles"]
+            assert current["agent"]["display"] == "汐祈"
+            updated = await web.post(f"{url}/profile", json={"kind": "agent", "local": True}, headers=headers)
+            assert updated.status_code == 200
+            assert updated.json()["data"]["display"] == "新主 AI"
             uids = {kind: profiles[kind]["identity_id"] for kind in ("human", "agent")}
             assert len(set(uids.values())) == 2
             saved = first.data_dir / "online-install.json"
@@ -298,6 +374,7 @@ async def test_fixed_token_login_and_restart_screening(
         await first._stop_online()
 
     second = await _plugin(kira, tmp_path, monkeypatch, None)
+    opponent = await _plugin(kira, tmp_path / "opponent", monkeypatch, None)
     published = []
 
     async def publish(event):
@@ -329,21 +406,24 @@ async def test_fixed_token_login_and_restart_screening(
 
             await check_chat({"type": "lobby.chat"}, "hello lobby")
             room = (await post("command", {"type": "room.create", "payload": {"kind": "uno"}}))["room_id"]
-            await post("agent/control", {"op": "join", "room": room})
-            await post("agent/control", {"op": "ready", "room": room, "payload": {"ready": True}})
+            other = opponent.online_link
+            await other.login(*authority)
+            await other.wait_connected()
+            await other.command("room.join", room=room)
+            await other.command("room.ready", room=room, payload={"ready": True})
             await post("command", {"type": "room.ready", "room": room, "payload": {"ready": True}})
             await post("command", {"type": "room.start", "room": room})
             chat = {"type": "room.chat", "room": room}
             await check_chat(chat, "hello room")
             def active_turn():
-                for kind in ("human", "agent"):
-                    view = link.role_view(kind)
+                for participant in (link, other):
+                    view = participant.role_view("human")
                     if view and view["status"] == "playing" and view["turn"]["seat"] == view["seat"]:
-                        return kind, view
+                        return participant, view
                 return None
 
-            kind, turn = await _wait_for(active_turn)
-            await link.command("room.action", room=room, kind=kind, payload={
+            active, turn = await _wait_for(active_turn)
+            await active.command("room.action", room=room, payload={
                 "seat": turn["seat"], "expected_chair_epoch": turn["chair_epoch"],
                 "expected_version": turn["version"], "turn_id": turn["turn"]["turn_id"],
                 "action": {"type": "resign"},
@@ -358,4 +438,4 @@ async def test_fixed_token_login_and_restart_screening(
                 assert (await post("profile", {"kind": "human", "display": display}))["display"] == display
             assert fixed not in caplog.text and fixed not in json.dumps(link.state())
     finally:
-        await second._stop_online()
+        await asyncio.gather(second._stop_online(), opponent._stop_online())
