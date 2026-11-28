@@ -4391,8 +4391,8 @@ html.dark .hall-col { background: rgba(20, 32, 58, 0.46); }
 .avatar-publish-err { margin: 0; }
 
 .online-chat { display: flex; flex-direction: column; gap: 4px; max-height: 190px; overflow-y: auto; padding-right: 2px; }
-#online-lobby > .chat { min-height: clamp(220px, 38vh, 340px); }
-#online-lobby > .chat > .online-chat { max-height: clamp(155px, 30vh, 270px); }
+#online-lobby > .chat { min-height: clamp(200px, 36vh, 320px); }
+#online-lobby > .chat > .online-chat { max-height: clamp(150px, 30vh, 270px); }
 #online-lobby > .chat > .online-compose { margin-top: auto; }
 .online-private-join > summary { cursor: pointer; color: var(--ink-soft); }
 @media (min-width: 1041px) {
@@ -4840,7 +4840,7 @@ html.dark .online-result { background: rgba(20, 32, 58, 0.6); border-color: rgba
   .hall-grid,
   .hall-grid.room-grid { grid-template-columns: minmax(0, 1fr); }
   .hall-block.chat { grid-column: auto; }
-  .online-hall { padding: 12px; }
+  .online-hall { padding: 12px 13px 14px; }
   .block-body { max-height: none; }
   .hall-actions { width: 100%; }
   .hall-actions .btn { flex: 1 1 auto; }
@@ -4856,6 +4856,9 @@ html.dark .online-result { background: rgba(20, 32, 58, 0.6); border-color: rgba
 @media (max-width: 380px) {
   .online-person { flex-wrap: wrap; }
   .online-person .online-role { margin-left: 38px; }
+  /* Narrow lobby rows: match the Nori reference density so the roster block
+   * does not grow taller than the reference on 320/375 px screens. */
+  .online-avatar { width: 24px; height: 24px; font-size: 11px; }
   .online-compose .btn,
   .online-create .btn { padding-inline: 10px; }
 }
@@ -4932,4 +4935,242 @@ html.dark {
 /* iOS 聚焦输入框会放大页面：聊天输入在触屏上保持 16px。 */
 @media (max-width: 700px), (pointer: coarse) {
   .online-compose input { font-size: 16px; }
+}
+
+/* ---------------- Stable room action geometry ----------------
+ * Buttons may appear/disappear or change labels while a match is running.
+ * Reserve their region so neither the board nor a card table is resized or
+ * moved at a fixed viewport. These rules are shared by Kira and Nori. */
+:root {
+  --room-action-h: 88px;
+  --room-action-btn-h: 40px;
+  --room-action-gap: 8px;
+}
+.stage > #status-line {
+  height: 26px;
+  line-height: 26px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.stage > #status-line.hidden { display: block !important; visibility: hidden; }
+.stage > #level-row { height: 30px; min-height: 30px; }
+.stage > #level-row.hidden { display: flex !important; visibility: hidden; }
+.stage > #chat-status,
+.stage > #chat-readonly { height: 24px; min-height: 24px; }
+.stage > #chat-status.hidden,
+.stage > #chat-readonly.hidden { display: flex !important; visibility: hidden; }
+/* Fixed two-row action band: showing/hiding or disabling action buttons must
+   never reflow the board. Each game keeps its action buttons within six slots
+   (3 columns x 2 rows); a real third row has to raise --room-action-h instead of
+   letting this band scroll or clip silently. */
+#actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-auto-rows: var(--room-action-btn-h);
+  gap: var(--room-action-gap);
+  align-content: start;
+  justify-items: stretch;
+  height: var(--room-action-h);
+  overflow: hidden;
+}
+#actions .btn,
+#actions a.btn {
+  width: 100%;
+  min-width: 0;
+  min-height: var(--room-action-btn-h);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#chat-dock { min-height: 36px; }
+.online-person.is-unregistered {
+  border-style: dashed;
+  opacity: 0.9;
+}
+.online-person.is-unregistered .online-role { color: var(--faint); }
+.online-seat-transfer { font-weight: 700; }
+.online-room .online-actions,
+.online-room-body .online-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-auto-rows: 34px;
+  gap: 8px;
+  align-content: start;
+  min-height: 120px;
+}
+.online-room .online-actions .online-note,
+.online-room-body .online-actions .online-note { grid-column: 1 / -1; margin: 0; }
+.online-room .online-actions .btn,
+.online-room-body .online-actions .btn {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 700px) {
+  #actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    --room-action-btn-h: 38px;
+    --room-action-h: 130px;
+  }
+  .online-room .online-actions,
+  .online-room-body .online-actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    min-height: 160px;
+  }
+}
+
+/* Kira parity: room columns use Nori's flat hierarchy instead of nested cards,
+ * while the lobby blocks and the AI panel keep their existing host styling. */
+.hall-grid.room-grid .hall-col {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+@media (min-width: 1041px) {
+  .hall-grid.room-grid { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.45fr); }
+}
+
+/* Lobby parity: own-AI controls live in the online drawer; the lobby grid keeps
+ * exactly the three Nori blocks (roster / rooms / chat). */
+.online { max-width: min(360px, 100%); }
+.online .identity-body { max-width: 360px; }
+.online-agent {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px dashed var(--pink);
+  border-radius: 12px;
+  background: linear-gradient(110deg, var(--pink-soft), transparent 62%), var(--chip-bg);
+}
+.online-agent .agent-panel { gap: 6px; max-width: none; }
+.online-agent .agent-panel-head h3 { font-size: 12.5px; }
+.online-agent .agent-panel-state { font-size: 11.5px; }
+.online-agent .agent-panel .online-actions { margin-top: 0; }
+.online-agent .agent-panel .online-actions .btn { min-height: 28px; padding: 3px 10px; font-size: 11px; }
+.online-agent .agent-panel .online-create { margin-bottom: 0; flex-wrap: wrap; }
+.online-agent .agent-panel .online-create input,
+.online-agent .agent-panel .online-create select { flex: 1 1 120px; width: auto; }
+.online-agent .agent-panel .agent-start-settings { gap: 4px; }
+
+/* ---------------- Live room: one-screen board + rail ----------------
+ * A running match (or spectator view) drops the decorative hero and turns the
+ * room into a viewport-height two-column layout: the board fills the left
+ * column, seats/chat + the action band sit in the right rail. The page keeps a
+ * single scroll container (.hub) and must not grow a scrollbar at desktop sizes.
+ * The min-height on the hall is the safety floor: below it the hub scrolls
+ * again (as before) instead of cropping the card table inside its shell. */
+@media (min-width: 1260px) {
+  .hub-inner.is-online.is-room-live { height: 100%; min-height: 0; gap: 12px; }
+  .hub-inner.is-online.is-room-live > .hero,
+  .hub-inner.is-online.is-room-live > .hub-tabs { display: none; }
+  .hub-inner.is-online.is-room-live > #panel-online { flex: 1 1 auto; min-height: 0; gap: 0; }
+  .hub-inner.is-online.is-room-live #online-hall {
+    flex: 1 1 auto;
+    min-height: 830px;
+    gap: 10px;
+    padding: 12px;
+  }
+  .hub-inner.is-online.is-room-live #online-hall > .hall-head { flex: 0 0 auto; }
+  /* The lobby description is noise inside a room; the title/status stay. */
+  .hub-inner.is-online.is-room-live #online-hall > .hall-head .hall-sub { display: none; }
+  .hub-inner.is-online.is-room-live #online-room {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(360px, 29vw, 480px);
+    grid-template-rows: minmax(0, 1fr);
+    grid-template-areas: "board rail";
+    gap: 12px;
+    align-items: stretch;
+  }
+  .hub-inner.is-online.is-room-live #online-room > .online-board-block {
+    grid-area: board;
+    width: 100%;
+    max-width: none;
+    height: auto;
+    min-height: 0;
+    margin: 0;
+    padding: 8px;
+    gap: 6px;
+  }
+  .hub-inner.is-online.is-room-live #online-room > .online-room-body {
+    grid-area: rail;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+    min-height: 0;
+  }
+  /* Rail order: seats above a chat that fills the rest, action band pinned last.
+   * The band keeps its reserved height so button changes never move the board. */
+  .hub-inner.is-online.is-room-live #online-room .online-room-body > .hall-grid.room-grid {
+    order: 1;
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .hub-inner.is-online.is-room-live #online-room .online-room-body > .hall-grid.room-grid > .hall-col {
+    width: 100%;
+    min-height: 0;
+  }
+  .hub-inner.is-online.is-room-live #online-room .online-room-body > .hall-grid.room-grid > .hall-col:not(.chat) {
+    flex: 0 0 auto;
+  }
+  .hub-inner.is-online.is-room-live #online-room .online-room-body > .hall-grid.room-grid > .hall-col.chat {
+    flex: 1 1 auto;
+  }
+  /* The rail is narrower than the lobby: one seat per row keeps names readable
+   * instead of three truncated columns. */
+  .hub-inner.is-online.is-room-live #online-room .online-room-body .seat-grid.seats-2,
+  .hub-inner.is-online.is-room-live #online-room .online-room-body .seat-grid.seats-3,
+  .hub-inner.is-online.is-room-live #online-room .online-room-body .seat-grid.seats-4 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .hub-inner.is-online.is-room-live #online-room .online-room-body .hall-col.chat .online-chat {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: none;
+  }
+  .hub-inner.is-online.is-room-live #online-room .online-room-body > .online-actions {
+    order: 2;
+    flex: 0 0 auto;
+    margin-top: 0;
+  }
+  /* Board slot: the host takes the column height, the game fits its short side
+   * (canvas) or its shell max-height (card table). Nothing is stretched. */
+  .hub-inner.is-online.is-room-live #online-room .online-board-block > .online-board:not(.is-table) {
+    flex: 1 1 auto;
+    min-height: 0;
+    width: 100%;
+    max-width: 560px;
+    aspect-ratio: auto;
+  }
+  .hub-inner.is-online.is-room-live #online-room .online-board-block > .online-board.is-table {
+    flex: 1 1 auto;
+    min-height: 0;
+    height: auto;
+    max-height: none;
+  }
+  .hub-inner.is-online.is-room-live #online-room .online-board.is-table .dz-table {
+    margin-block: auto;
+  }
+  /* Kira renders the turn notice inside the board block. Let it take the turn
+   * line's place instead of shrinking the board slot when it appears. */
+  .hub-inner.is-online.is-room-live #online-room .online-board-block:has(> .online-notice) > .online-turn {
+    display: none;
+  }
+  /* Chess/reversi keep a fixed-height info strip under the board. Reserve that
+   * band against the block height so the strip mounting (or hiding) never
+   * resizes the board slot; the board stays exactly where it was. */
+  .hub-inner.is-online.is-room-live #online-room .online-board-block:has(> .online-board[data-kind="chess"]) > .online-board,
+  .hub-inner.is-online.is-room-live #online-room .online-board-block:has(> .online-board[data-kind="reversi"]) > .online-board {
+    max-height: calc(100% - 88px);
+  }
 }

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>游戏中心</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20100%20100'%3E%3Ctext%20y='.9em'%20font-size='90'%3E%E2%99%9F%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="./app.css?v=k19">
+  <link rel="stylesheet" href="./app.css?v=k21">
   <script>
     /* 主题跟随 KiraAI WebUI（本页不提供独立切换），与宿主 stores/app.ts 同一口径：
        localStorage["theme"]（"light"|"dark"）→ documentElement 上的 dark 类；
@@ -119,6 +119,7 @@
               <div id="online-body" class="hidden">
                 <p id="online-offline-note" class="identity-note online-warn hidden">已经登记过这台服务器，但现在连不上。会自动重试；也可以手动刷新。</p>
                 <div id="online-profiles" class="online-profiles"></div>
+                <div id="online-agent-room" class="online-agent hidden" aria-label="AI 队友的房间"></div>
                 <p id="online-summary" class="identity-meta"></p>
                 <div class="online-actions">
                   <button id="online-refresh" class="btn ghost sm" type="button">刷新</button>
@@ -237,6 +238,6 @@
     </form>
   </dialog>
 
-  <script type="module" src="./hub.js?v=k34"></script>
+  <script type="module" src="./hub.js?v=k38"></script>
 </body>
 </html>
