@@ -410,9 +410,17 @@ function pollDelay() {
   return $("panel-online")?.classList.contains("hidden") ? 10000 : 3000;
 }
 
+/** 命令成功后的补拉：这是对权威结果的确认，必须越过轮询退避。
+ *  只保留「在途读」与后台页面的限制，避免把刚拿到的确认拖到下一次轮询。 */
+function refreshAfterCommand() {
+  onlineFailures = 0;
+  onlineRetryAt = 0;
+  return refreshOnlineIfReady();
+}
+
 function refreshSoon(delays) {
   for (const delay of delays) {
-    ONLINE.timers.push(setTimeout(refreshOnlineIfReady, delay));
+    ONLINE.timers.push(setTimeout(refreshAfterCommand, delay));
   }
 }
 

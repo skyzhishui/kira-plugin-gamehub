@@ -92,21 +92,25 @@ function stickerImg(cls, src, alt = "") {
   return node;
 }
 
-/** 出牌事件：只认「顶牌真的换了一张」这一权威差值（导出供定向测试使用）。
- * 重复帧（同 id/同色/同张数）签名相同，不重播；重连后的首帧没有上一帧可比值，
- * 调用方据此跳过动效。 */
+/** 出牌事件：只认权威差值（导出供定向测试使用）。
+ * 牌面相同的两家可以先后打出同色同点的牌（牌堆里有重复牌），所以「同 id 同色」不能
+ * 直接当成重复帧：弃牌堆长度增加同样说明发生了新的出牌。重复帧签名相同，不重播；
+ * 重连后的首帧没有上一帧可比值，调用方据此跳过动效。 */
 export function playEventOf(prev, next) {
   if (!prev || !next) return null;
   if (phaseOf(prev) === "over") return null;
   const before = topOf(prev);
   const after = topOf(next);
   if (!before || !after) return null;
-  if (before.card.id === after.card.id && before.color === after.color) return null;
+  const pileSize = (view) => (Array.isArray(view.discardTop) ? view.discardTop.length : null);
+  const grew = pileSize(prev) !== null && pileSize(next) !== null && pileSize(next) > pileSize(prev);
+  const changed = before.card.id !== after.card.id || before.color !== after.color;
+  if (!changed && !grew) return null;
   const counts = Array.isArray(next.counts) ? next.counts.join(",") : "";
   return {
     card: after.card,
     actor: Number.isInteger(prev.current) ? prev.current : null,
-    sig: `${after.card.id}|${after.color || ""}|${counts}`,
+    sig: `${after.card.id}|${after.color || ""}|${counts}|${pileSize(next) ?? ""}`,
   };
 }
 
