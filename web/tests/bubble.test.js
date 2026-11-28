@@ -212,18 +212,20 @@ test("气泡新鲜度按服务端时钟估计：浏览器墙钟偏差在锚定�
   const serverStart = PAGE_START + 3_600_000; // 服务端比浏览器快 1 小时
   const h = speechHarness(serverStart, {
     // 真实浏览器墙钟：滞后服务端 1 小时（随访问时钟同步推进）。
-    // 若未锚定（直接用 wallClock），服务端刚下发的 say (t ≈ serverNow) 在
-    // wallClock 看来是「未来 1 小时」，同时 10 分钟前的旧积压 (serverNow - 600s)
-    // 在 wallClock 看来也是未来 (wallClock - t < 0 <= 20s) 而被误判为新鲜并重放！
+    // 首帧 snapshot() 不带 updated_at 且 chat 为空，因此未触发兜底锚定；
+    // 在调用 refill() 锚定前，直接退回 wallClock，10 分钟前的旧积压 (serverNow - 600s)
+    // 在滞后 1h 的 wallClock 看来是“未来” (wallClock - t < 0 <= 20s) 而被误放行。
     wallClockAt: (elapsedMs) => PAGE_START + elapsedMs,
   });
   h.snapshot();
   // 锚定前：10 分钟前的服务端积压在落后的浏览器墙钟看来仍“未过期”，会被误放行
+  // （此帧到达后 matchServerStamp 会用 preAnchorStale.t 兜底，但偏移被它自身锁在 -600s；
+  // 随后 h.refill() 传入权威 serverNowMs = serverNow() 将 clockSkewMs 修正到精确服务端时间）
   const preAnchorStale = { seat: 1, by: "host", text: "锚定前旧积压", t: h.serverNow() - 600_000, at: 1 };
   h.snapshot([preAnchorStale]);
   assert.deepEqual(h.keys(), [matchSayKey(preAnchorStale)], "未锚定时退回浏览器墙钟");
 
-  // 面板刷新带回 server_now_ms（即使本批无回执）→ 锚定服务端时钟偏移
+  // 面板刷新带回 serverNowMs: serverNow()（即使本批无回执）→ 修正并锚定权威服务端时钟偏移
   h.refill();
   h.advance(5 * 60_000);
   const backlog = { seat: 1, by: "host", text: "积压", t: h.serverNow() - 240_000, at: 2 };
@@ -287,7 +289,7 @@ function speechHarness(serverStartedAt = PAGE_START, { wallClockAt = null } = {}
     frame: (row = COACH_REPLY) => feed.applyFrame({ type: "agent_message", ...row }),
     refill: (...rows) => feed.applyBackfill({
       rows: rows.map((row) => ({ role: "agent", ...row })),
-      serverNowMs: serverStartedAt + (now - pageStartedAt),
+      serverNowMs: serverNow(),
     }),
     keys: (seat = COACH_SEAT) => {
       const state = seats.get(seat);
