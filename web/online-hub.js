@@ -2812,8 +2812,11 @@ function updateBoardBlock(box, room) {
  *  cached player chat, no private fields, and takeover only when the host lane
  *  supplied a verified preview for this paired AI room. */
 function renderSpectator(slot, room) {
+  // Writability is part of the key: a host-side read-only flip changes no room
+  // frame, but must re-render the disabled state of 退出观战 / 换席.
   const uiKey = `watch|${roomFrameKey(room)}|${ONLINE.roomError}|${ONLINE.spectatorBusy ? 1 : 0}`
-    + `|${ONLINE.seatTransferBusy ? 1 : 0}|${ONLINE.takeoverBusy ? 1 : 0}`;
+    + `|${ONLINE.seatTransferBusy ? 1 : 0}|${ONLINE.takeoverBusy ? 1 : 0}`
+    + `|${ONLINE.data && ONLINE.data.writable ? "w" : "ro"}`;
   const shell = ONLINE.roomShell;
   if (ONLINE.spectateFrame === uiKey && shell && shell.slot === slot
     && shell.key === `${room.id}:${room.kind}:watch` && slot.firstChild) {
