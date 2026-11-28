@@ -17,7 +17,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { pickNewMatchSays, matchSayKey, COACH_SEAT, createSpeechBubbleFeed } from "../shared/chat.js";
+import { pickNewMatchSays, matchSayKey, COACH_SEAT, createSpeechBubbleFeed, MATCH_SAY_MAX_AGE_MS } from "../shared/chat.js";
 import { createBubbleQueue } from "../shared/bubble-queue.js";
 
 /* ---------------- Queue watermark (seed / dedupe / order) ---------------- */
@@ -175,6 +175,50 @@ test("match.chat allowSeat 拥有完整裁决权（收整条 say）：可按 by 
   );
 });
 
+/* ---------------- 气泡新鲜度：后台积压不重放 ---------------- */
+
+test("match.chat 新鲜度闸门：过期条目推进水位但不返回；缺 t 不做年龄判断", () => {
+  const now = PAGE_START + 300_000;
+  const oldSay = { seat: 1, text: "旧", t: PAGE_START + 1_000, at: 1 };
+  const freshSay = { seat: 1, text: "新", t: now - 1_000, at: 2 };
+  const noTime = { seat: 1, text: "无时间", at: 3 };
+  const { nextSeen, entries } = pickNewMatchSays([oldSay, freshSay, noTime], new Set(), {
+    practice: true,
+    seats: PRACTICE.seats,
+    me: 0,
+    now,
+    maxAgeMs: MATCH_SAY_MAX_AGE_MS,
+  });
+  assert.deepEqual(entries.map((e) => e.text), ["新", "无时间"]);
+  assert.equal(nextSeen.size, 3, "过期条目也推进水位，下次不再补播");
+});
+
+test("match.chat 后台积压：切回前台只弹新鲜 say，旧 say 不逐条重放", () => {
+  const h = speechHarness();
+  h.snapshot(); // 首帧播种
+  h.advance(5 * 60_000); // 后台 5 分钟
+  const backlog = [
+    { ...MATCH_SAY, text: "五分钟前", t: h.serverNow() - 240_000, at: 1 },
+    { ...MATCH_SAY, text: "四分钟前", t: h.serverNow() - 180_000, at: 2 },
+    { ...MATCH_SAY, text: "刚刚", t: h.serverNow() - 1_000, at: 3 },
+  ];
+  h.snapshot(backlog);
+  assert.deepEqual(h.keys(), [matchSayKey(backlog[2])], "只补播 20s 内的那条");
+  h.snapshot(backlog);
+  assert.deepEqual(h.keys(), [matchSayKey(backlog[2])], "同一批再次下发不重播");
+});
+
+test("气泡新鲜度按服务端时钟估计：浏览器墙钟偏差不影响判断", () => {
+  const h = speechHarness(Date.now() + 3_600_000); // 服务端比浏览器快 1 小时
+  h.snapshot();
+  h.refill(); // 面板刷新锚定服务端时钟（即使本批无回执）
+  h.advance(5 * 60_000);
+  const backlog = { seat: 1, by: "host", text: "积压", t: h.serverNow() - 240_000, at: 1 };
+  const fresh = { seat: 1, by: "host", text: "刚刚", t: h.serverNow() - 2_000, at: 2 };
+  h.snapshot([backlog, fresh]);
+  assert.deepEqual(h.keys(), [matchSayKey(fresh)]);
+});
+
 /* ---------------- match.js wiring: one bubble per seat queue ---------------- */
 
 const PAGE_START = 1_776_000_000_000;
@@ -186,9 +230,11 @@ function speechHarness(serverStartedAt = PAGE_START) {
   const seats = new Map();
   const pageStartedAt = 250;
   let now = pageStartedAt;
+  const serverNow = () => serverStartedAt + (now - pageStartedAt);
   const feed = createSpeechBubbleFeed({
     now: () => now,
     pageStartedAt,
+    wallClock: serverNow,
     enqueue(seat, text, key) {
       if (!seats.has(seat)) seats.set(seat, memoryQueue());
       seats.get(seat).q.enqueue({ key, text });
@@ -201,6 +247,7 @@ function speechHarness(serverStartedAt = PAGE_START) {
   return {
     ...feed,
     advance: (ms) => { now += ms; },
+    serverNow,
     snapshot: (chat = [], match = PRACTICE) => feed.applyMatch({ ...match, chat }),
     frame: (row = COACH_REPLY) => feed.applyFrame({ type: "agent_message", ...row }),
     refill: (...rows) => feed.applyBackfill({

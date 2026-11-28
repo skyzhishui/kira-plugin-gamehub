@@ -13,8 +13,8 @@
  *   and unit-tested.
  */
 
-import { api } from "./api.js?v=k16";
-import { isCoachMatch } from "./mode.js?v=k16";
+import { api } from "./api.js?v=k17";
+import { isCoachMatch } from "./mode.js?v=k17";
 
 /* ---------------- 身份（插件 REST） ---------------- */
 
@@ -104,11 +104,19 @@ export function matchSayKey(entry) {
  * 默认仅陪练局、仅非人类座位（对手 agent）进入结果；人类手打 say 永不弹气泡。
  * allowSeat 可选：提供时拥有**完整裁决权**（不再叠加内置的人类座位/本人过滤），
  * 并以第三参收整条 say —— 代下宿主发言按人类座位落库（by="host"），需要回调
- * 按 by 标记放行这类条目；未提供时保持旧默认语义。返回 {nextSeen, entries}（正序）。 */
-export function pickNewMatchSays(chatArr, seen, { practice = false, seats = [], me = -1, allowSeat = null } = {}) {
+ * 按 by 标记放行这类条目；未提供时保持旧默认语义。返回 {nextSeen, entries}（正序）。
+ *
+ * now/maxAgeMs：新鲜度闸门。后台/断连期间累积的旧 say 在切回前台时会随快照
+ * 一次性下发，只按签名去重就会把它们当成“新发言”逐条补播；``now - e.t``
+ * 超过 maxAgeMs 的条目只推进水位、不进气泡。缺少 ``t`` 或未提供 now 时
+ * 不做年龄判断（保持旧行为）。``now`` 必须与 ``e.t`` 同为服务端毫秒时钟。 */
+export function pickNewMatchSays(chatArr, seen, {
+  practice = false, seats = [], me = -1, allowSeat = null, now = null, maxAgeMs = 0,
+} = {}) {
   const nextSeen = new Set(seen || []);
   const entries = [];
   const custom = typeof allowSeat === "function" ? allowSeat : null;
+  const stale = Number.isFinite(now) && Number.isFinite(maxAgeMs) && maxAgeMs > 0;
   for (const e of Array.isArray(chatArr) ? chatArr : []) {
     const key = matchSayKey(e);
     if (!key) continue;
@@ -121,27 +129,51 @@ export function pickNewMatchSays(chatArr, seen, { practice = false, seats = [], 
         && !(typeof me === "number" && me >= 0 && e.seat === me)
         && practice;
     if (!allowed) continue;
+    if (stale && isExpiredSay(e, now, maxAgeMs)) continue;
     entries.push(e);
   }
   return { nextSeen, entries };
 }
 
+/** say 是否已超出可补播年龄。``t`` 缺失/非法 → 不判断（返回 false）。 */
+function isExpiredSay(entry, now, maxAgeMs) {
+  const t = Number(entry && entry.t);
+  if (!Number.isFinite(t) || t <= 0) return false;
+  return now - t > maxAgeMs;
+}
+
 export const COACH_SEAT = -1;
 const COACH_BACKFILL_MAX_AGE_MS = 10_000;
+/** 座位气泡只补播 20s 内的 say：正常 WS 帧到达即弹，切回前台时更旧的积压
+ * 不再逐条重放（与核心侧 GROUP_BUBBLE_MAX_AGE_MS 同口径）。 */
+export const MATCH_SAY_MAX_AGE_MS = 20_000;
 
 /** Feed seat queues from authoritative sources, never from matching text.
  * The first snapshot only seeds the Match.chat watermark. Chat-window mirrors
- * are never bubble inputs, even if the authoritative say has been truncated. */
+ * are never bubble inputs, even if the authoritative say has been truncated.
+ *
+ * ``now`` is a visit clock (performance.now) used for the coach backfill age cap;
+ * Match.chat ``t`` values are server epoch ms, so freshness is judged on a server
+ * clock estimate: anchored from the chat-history ``serverNowMs`` (same call that
+ * already feeds coach backfill) and advanced with the visit clock. That keeps the
+ * bubble gate immune to browser clock skew while still discarding the backlog
+ * accumulated while the tab was hidden. ``wallClock`` is only the pre-anchor
+ * fallback. */
 export function createSpeechBubbleFeed({
   enqueue,
   reset = () => {},
   now = () => performance.now(),
   pageStartedAt = now(),
+  wallClock = () => Date.now(),
 } = {}) {
   let match = null;
   let seen = new Set();
   let anonymous = 0;
   let disposed = false;
+  let clockSkewMs = null; // server clock - visit clock
+
+  /** 估算的服务端毫秒时钟：已锚定则用访问时钟推进，否则退回浏览器墙钟。 */
+  const serverNowMs = () => (clockSkewMs == null ? wallClock() : now() + clockSkewMs);
 
   function applyMatch(nextMatch) {
     if (disposed || !nextMatch?.id) return;
@@ -157,6 +189,8 @@ export function createSpeechBubbleFeed({
       seats: match.seats,
       allowSeat: (index, seat, entry) => entry.by === "host"
         || (!!seat && seat.kind !== "human" && index !== match.me),
+      now: serverNowMs(),
+      maxAgeMs: MATCH_SAY_MAX_AGE_MS,
     });
     seen = delta.nextSeen;
     for (const row of delta.entries) {
@@ -185,7 +219,13 @@ export function createSpeechBubbleFeed({
       if (frame?.type === "agent_message") enqueueCoachReply(frame);
     },
     applyBackfill({ rows, serverNowMs } = {}) {
-      if (disposed || !Array.isArray(rows) || !Number.isSafeInteger(serverNowMs) || serverNowMs <= 0) return;
+      if (disposed) return;
+      // Anchor the server clock even when this batch is empty: the panel refresh
+      // (initial load and every reconnect) is the authoritative clock reference.
+      if (Number.isSafeInteger(serverNowMs) && serverNowMs > 0) {
+        clockSkewMs = serverNowMs - now();
+      }
+      if (!Array.isArray(rows) || !Number.isSafeInteger(serverNowMs) || serverNowMs <= 0) return;
       // Compare timestamps on the server clock; the visit clock only caps the age.
       const maxAgeMs = Math.min(COACH_BACKFILL_MAX_AGE_MS, now() - pageStartedAt);
       for (const row of rows) enqueueCoachReply(row, { persisted: true, serverNowMs, maxAgeMs });

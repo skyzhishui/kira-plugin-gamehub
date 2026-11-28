@@ -17,9 +17,9 @@
  *   入口，打开后是贴底抽屉，从不全屏。
  */
 
-import { api } from "./shared/api.js?v=k16";
+import { api } from "./shared/api.js?v=k17";
 import { errorText } from "./shared/i18n.js";
-import { spectatorMode } from "./shared/spectator.js?v=k16";
+import { spectatorMode } from "./shared/spectator.js?v=k17";
 
 /* ---------------- 常量 ---------------- */
 
