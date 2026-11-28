@@ -1094,6 +1094,11 @@ class OnlineLink:
                 "truncated": raw.get("truncated") is True or old.get("truncated") is True or len(kept) < len(merged)}
 
     def _waiting_fields(self, role: _Role, payload: dict, *, watching: bool = False) -> None:
+        # These three fields are waiting-room shapes, not general room state: the
+        # authority only fills occupants for waiting rooms, and only emits
+        # room_version / seat_transfer while waiting (server/gameplay.py). Popping
+        # them up-front therefore never discards real data for a live match, and
+        # keeps a stale waiting preview out of playing/terminal frames.
         preview = payload.pop("seat_transfer", None)
         version = payload.pop("room_version", None)
         has_occupants = "occupants" in payload
@@ -1252,6 +1257,12 @@ class OnlineLink:
             if not all(isinstance(payload.get(key), list) for key in ("rooms", "roster", "events")):
                 raise OnlineError("remote_protocol", 502)
             seq = payload.get("seq")
+            # A correlated snapshot can never be older than what this role already
+            # applied: only lobby.subscribe/resume answer with lobby.state, and the
+            # authority queues them in request order on one socket. So a regression
+            # means the frame belongs to another generation (stale socket, replayed
+            # rid); reconnect instead of silently rolling the lobby back. Dropping it
+            # quietly would leave the correlated future waiting for its 6s timeout.
             if (room is not None or type(seq) is not int or not 0 <= seq < (1 << 63)
                     or type(frame.get("seq")) is not int or frame["seq"] != seq
                     or rid is not None and seq < role.lobby_seq):

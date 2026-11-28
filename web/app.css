@@ -4960,6 +4960,10 @@ html.dark {
 .stage > #chat-readonly { height: 24px; min-height: 24px; }
 .stage > #chat-status.hidden,
 .stage > #chat-readonly.hidden { display: flex !important; visibility: hidden; }
+/* Fixed two-row action band: showing/hiding or disabling action buttons must
+   never reflow the board. Each game keeps its action buttons within six slots
+   (3 columns x 2 rows); a real third row has to raise --room-action-h instead of
+   letting this band scroll or clip silently. */
 #actions {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
