@@ -417,12 +417,12 @@ def test_grant_match_wins_the_full_payload_slot() -> None:
     assert "规则（完整）" in block
 
 
-def test_doudizhu_teammate_block_shows_the_human_private_view() -> None:
-    """The doudizhu special case is gone: the block stands with the human.
+def test_doudizhu_teammate_block_is_public_without_a_live_grant() -> None:
+    """A passive teammate block carries no private hand.
 
-    The block is ephemeral (persist=False) and its only reader is this
-    session's host AI, so the user's private hand may appear here — while
-    the persisted history keeps none of it.
+    Hidden-hand games (doudizhu / uno) share one rule: the private hand
+    reaches the injected block only inside a live action turn for that seat
+    (see ``test_doudizhu_grant_block_shows_the_granted_private_view``).
     """
     module = games.get("doudizhu")
     state = module.create(SimpleNamespace(seed=1, options={"hands": "1"}))
@@ -441,8 +441,37 @@ def test_doudizhu_teammate_block_shows_the_human_private_view() -> None:
 
     block = game_context.build_game_state_context(_Plugin([_room(match)]), "s1")
 
-    assert "Your PRIVATE hand" in block
+    assert "Your PRIVATE hand" not in block
     assert "规则（完整）" in block
+
+
+def test_doudizhu_grant_block_shows_the_granted_private_view() -> None:
+    """Inside a live granted turn the block carries that seat's private hand."""
+    module = games.get("doudizhu")
+    state = module.create(SimpleNamespace(seed=1, options={"hands": "1"}))
+    match = Match(
+        id="m-ddz-grant", kind="doudizhu", created_at=0, updated_at=0, version=1,
+        seats=[
+            SeatInfo(kind="human", name="Alice", token=""),
+            SeatInfo(kind="bot", name="陪练A", token=""),
+            SeatInfo(kind="bot", name="陪练B", token=""),
+        ],
+        state=state,
+    )
+    match.mode_options = {"lineup": "bot_bot"}
+    seat = int(state["turn"])
+    grant = _TurnGrant(match.id, seat, "delegated_human")
+    # A delegated human seat is waiting, so the grant is live for this seat.
+    grant.state = "active"
+    grant.deadline = time.monotonic() + 60
+    grant.notice_sent = True
+    grant.move_count = len(match.log)
+
+    block = game_context.build_game_state_context(
+        _GrantMatchPlugin([_room(match)], grant), "s1"
+    )
+
+    assert "Your PRIVATE hand" in block
 
 
 # ----------------------------------------------------------------------
