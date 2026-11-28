@@ -172,6 +172,23 @@ export function createSpeechBubbleFeed({
   let disposed = false;
   let clockSkewMs = null; // server clock - visit clock
 
+  /** 从对局快照推断服务端毫秒时间：updated_at / created_at / log.t / chat.t 最大值。 */
+  function matchServerStamp(m) {
+    let best = 0;
+    for (const v of [m?.updated_at, m?.created_at]) {
+      const n = Number(v);
+      if (Number.isFinite(n) && n > best) best = n;
+    }
+    for (const arr of [m?.log, m?.chat]) {
+      if (!Array.isArray(arr)) continue;
+      for (const e of arr) {
+        const n = Number(e && e.t);
+        if (Number.isFinite(n) && n > best) best = n;
+      }
+    }
+    return best;
+  }
+
   /** 估算的服务端毫秒时钟：已锚定则用访问时钟推进，否则退回浏览器墙钟。 */
   const serverNowMs = () => (clockSkewMs == null ? wallClock() : now() + clockSkewMs);
 
@@ -179,6 +196,10 @@ export function createSpeechBubbleFeed({
     if (disposed || !nextMatch?.id) return;
     const first = match?.id !== nextMatch.id;
     match = nextMatch;
+    if (clockSkewMs == null) {
+      const stamp = matchServerStamp(match);
+      if (stamp > 0) clockSkewMs = stamp - now();
+    }
     const rows = Array.isArray(match.chat) ? match.chat : [];
     if (first) {
       seen = new Set(rows.map(matchSayKey).filter(Boolean));
