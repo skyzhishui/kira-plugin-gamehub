@@ -158,7 +158,14 @@ export const MATCH_SAY_MAX_AGE_MS = 20_000;
  * already feeds coach backfill) and advanced with the visit clock. That keeps the
  * bubble gate immune to browser clock skew while still discarding the backlog
  * accumulated while the tab was hidden. ``wallClock`` is only the pre-anchor
- * fallback. */
+ * fallback.
+ *
+ * Snapshot timestamps (``updated_at`` / ``log[].t`` / ``chat[].t``) are
+ * deliberately NOT used to anchor: they carry the time of the last event, not
+ * the server's current time. Using them would make the newest say in the batch
+ * look 0ms old and re-play the backlog we are trying to gate (and would also
+ * mask the wall-clock fallback). Only the explicit ``server_now_ms`` from the
+ * chat history anchors the estimate. */
 export function createSpeechBubbleFeed({
   enqueue,
   reset = () => {},
@@ -171,24 +178,6 @@ export function createSpeechBubbleFeed({
   let anonymous = 0;
   let disposed = false;
   let clockSkewMs = null; // server clock - visit clock
-  let clockAuthoritative = false; // true once anchored by server_now_ms
-
-  /** 从对局快照推断服务端毫秒时间下界：updated_at / created_at / log.t / chat.t 最大值。 */
-  function matchServerStamp(m) {
-    let best = 0;
-    for (const v of [m?.updated_at, m?.created_at]) {
-      const n = Number(v);
-      if (Number.isFinite(n) && n > best) best = n;
-    }
-    for (const arr of [m?.log, m?.chat]) {
-      if (!Array.isArray(arr)) continue;
-      for (const e of arr) {
-        const n = Number(e && e.t);
-        if (Number.isFinite(n) && n > best) best = n;
-      }
-    }
-    return best;
-  }
 
   /** 估算的服务端毫秒时钟：已锚定则用访问时钟推进，否则退回浏览器墙钟。 */
   const serverNowMs = () => (clockSkewMs == null ? wallClock() : now() + clockSkewMs);
@@ -197,16 +186,6 @@ export function createSpeechBubbleFeed({
     if (disposed || !nextMatch?.id) return;
     const first = match?.id !== nextMatch.id;
     match = nextMatch;
-    if (!clockAuthoritative) {
-      // 快照里的最大时间戳是当前服务端时间的下界：单调上推 clockSkewMs，
-      // 这样即使打开时棋局已空闲 N 分钟，切回前台收到新快照也会推进到最新
-      // 落子/发言时间，不会低估积压年龄；applyBackfill 到达后以权威值锁定。
-      const stamp = matchServerStamp(match);
-      if (stamp > 0) {
-        const candidate = stamp - now();
-        if (clockSkewMs == null || candidate > clockSkewMs) clockSkewMs = candidate;
-      }
-    }
     const rows = Array.isArray(match.chat) ? match.chat : [];
     if (first) {
       seen = new Set(rows.map(matchSayKey).filter(Boolean));
@@ -252,7 +231,6 @@ export function createSpeechBubbleFeed({
       // (initial load and every reconnect) is the authoritative clock reference.
       if (Number.isSafeInteger(serverNowMs) && serverNowMs > 0) {
         clockSkewMs = serverNowMs - now();
-        clockAuthoritative = true;
       }
       if (!Array.isArray(rows) || !Number.isSafeInteger(serverNowMs) || serverNowMs <= 0) return;
       // Compare timestamps on the server clock; the visit clock only caps the age.

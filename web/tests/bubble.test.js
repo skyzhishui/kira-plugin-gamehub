@@ -238,21 +238,25 @@ test("气泡新鲜度按服务端时钟估计：浏览器墙钟偏差在锚定�
   );
 });
 
-test("气泡新鲜度兜底锚定：即使 applyBackfill 未到达，快照时间戳单调上推也能防快钟误杀与空闲陈旧锚点", () => {
-  const serverStart = PAGE_START;
-  const h = speechHarness(serverStart, {
-    // 浏览器墙钟比服务端快 1 小时：若没有快照时间戳兜底且 applyBackfill 未调用，
-    // 刚下发的 say 会被 wallClock - t ≈ 3600s > 20s 误判为过期丢弃。
-    wallClockAt: (elapsedMs) => PAGE_START + 3_600_000 + elapsedMs,
-  });
-  // 打开页面时棋局已空闲 10 分钟（updated_at 比当前服务端时间旧 600s）
-  h.snapshot([], { ...PRACTICE, updated_at: h.serverNow() - 600_000 });
-  h.advance(5 * 60_000);
-  // 切回前台收到新快照：带了后台 3 分钟前的旧积压与 1s 前的刚刚发言（单调上推锚点）
-  const backlog = { seat: 1, by: "host", text: "后台积压", t: h.serverNow() - 180_000, at: 1 };
+test("未锚定时不用本批 say/快照时间自锚：最新 say 的年龄不会被算成 0 而重放积压", () => {
+  // 回归：曾把快照里的 updated_at / log.t / chat.t 最大值当作「服务端此刻」
+  // 锚定 clockSkewMs。这样本批最新一条积压 say 的估算年龄恒为 0，切回前台时
+  // 仍会被当成新发言补播。现在只有 /chat 的权威 server_now_ms 才锚定。
+  const h = speechHarness(PAGE_START); // wallClock == 服务端时钟，无偏差
+  h.snapshot(); // 首帧空棋盘：seeding + 无时间戳，不产生锚点
+  h.advance(10 * 60_000); // 后台 10 分钟
+  const staleSay = {
+    seat: 1, by: "host", text: "九分钟前的积压",
+    t: h.serverNow() - 540_000, at: 1,
+  };
+  // 快照自身携带同样的服务端时间戳；旧实现会拿它自锚，使 age=0 并补播
+  h.snapshot([staleSay], { ...PRACTICE, updated_at: staleSay.t });
+  assert.deepEqual(h.keys(), [], "未锚定时退回浏览器墙钟：540s 前的 say 必须过期");
+
+  // 同一批里的新鲜 say 仍按浏览器墙钟正常弹出
   const fresh = { seat: 1, by: "host", text: "刚刚", t: h.serverNow() - 1_000, at: 2 };
-  h.snapshot([backlog, fresh]);
-  assert.deepEqual(h.keys(), [matchSayKey(fresh)], "无 backfill 时按快照最大时间戳单调上推锚点");
+  h.snapshot([staleSay, fresh], { ...PRACTICE, updated_at: fresh.t });
+  assert.deepEqual(h.keys(), [matchSayKey(fresh)]);
 });
 
 /* ---------------- match.js wiring: one bubble per seat queue ---------------- */
