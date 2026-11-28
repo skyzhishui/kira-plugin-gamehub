@@ -697,6 +697,18 @@ export function seatStoneClass(match, index, fallback) {
   return stoneClass(match?.labels, index, fallback);
 }
 
+const CARD_MARK_KINDS = new Set(["doudizhu", "uno"]);
+
+/** 玩家名旁的身份小标：牌类用牌形小标，其余棋种沿用棋色/色标（五子棋、
+ * 黑白棋、国际象棋的黑白子，飞行棋的粉/蓝/金/紫）。
+ *
+ * UNO 两人局走的是「非三席」渲染分支，若直接套 `seatStoneClass` 会回落成
+ * 五子棋的黑白子——牌桌没有黑白方语义。三席牌局由头像分支承载，不受影响。 */
+export function seatMarkClass(match, index, fallback) {
+  if (CARD_MARK_KINDS.has(String(match?.kind || ""))) return "card-ic";
+  return `stone-ic ${seatStoneClass(match, index, fallback)}`;
+}
+
 export function seatColorName(label) {
   return label === "黑" || label === "白" ? `${label}方` : label;
 }

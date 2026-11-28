@@ -13,7 +13,7 @@ import { api, readSessionToken, writeSessionToken, PLUGIN_ID } from "./shared/ap
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
 import { fetchIdentity, saveIdentity } from "./shared/chat.js?v=k17";
-import { initOnlineHub } from "./online-hub.js?v=k39";
+import { initOnlineHub } from "./online-hub.js?v=k40";
 import {
   parseActiveMatches,
   isControllable,
@@ -52,11 +52,11 @@ import {
   noriSeatOf,
   turnSeatOf,
   seatDisplay,
-  stoneClass,
+  seatMarkClass,
   supportsLevels,
   modeHint,
   AGENT_AVATAR_URL,
-} from "./shared/mode.js?v=k17";
+} from "./shared/mode.js?v=k18";
 import { cardCoverCandidates } from "./games/registry.js?v=k17";
 import { onRadioKey, applyRadioState } from "./shared/radiogroup.js";
 import "./shared/atmo.js";
@@ -349,9 +349,10 @@ function activeMatchCard(m, { mine = false } = {}) {
   m.players.forEach((p) => {
     const chip = el("span", "am-player");
     chip.dataset.key = playerKey(m.id, p); // 对局 ID + 座位号
-    // 三人桌/预设局用座位序号（没有黑白子语义）；两座位棋类保持原棋子色标
+    // 三人桌/预设局用座位序号（没有黑白子语义）；两座位棋类保持原棋子色标，
+    // 牌类（UNO 两人局）改用牌形小标，绝不回落成五子棋黑白子。
     if (m.lineup || m.players.length > 2) chip.appendChild(el("i", "am-seat-ord", String((p.seat ?? 0) + 1)));
-    else chip.appendChild(el("i", `stone-ic sm ${stoneClass(m.labels, p.seat, `s${p.seat + 1}`)}`));
+    else chip.appendChild(el("i", `${seatMarkClass(m, p.seat, `s${p.seat + 1}`)} sm`));
     chip.appendChild(el("span", "am-pname", p.name));
     const kl = activeSeatLabel(p, m);
     if (kl && kl !== p.name) chip.appendChild(el("span", "pill", kl));

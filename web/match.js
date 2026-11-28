@@ -52,6 +52,7 @@ import {
   seatLabelOf,
   seatColorName,
   seatStoneClass,
+  seatMarkClass,
   seatKindLabel,
   levelOf,
   levelVisible,
@@ -67,7 +68,7 @@ import {
   setHostAvatar,
   getAgentAvatar,
   getHostAvatar,
-} from "./shared/mode.js?v=k17";
+} from "./shared/mode.js?v=k18";
 import {
   moveText as doudizhuMoveText,
   parseCard as doudizhuParseCard,
@@ -470,7 +471,7 @@ function renderSeats(match) {
       }
       tile.appendChild(wrap);
     } else {
-      tile.appendChild(el("span", `stone-ic ${seatStoneClass(match, i)}`));
+      tile.appendChild(el("span", seatMarkClass(match, i)));
     }
 
     const main = el("div", "seat-main");
