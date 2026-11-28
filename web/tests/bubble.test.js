@@ -238,19 +238,21 @@ test("气泡新鲜度按服务端时钟估计：浏览器墙钟偏差在锚定�
   );
 });
 
-test("气泡新鲜度兜底锚定：即使 applyBackfill 未到达，快照 updated_at 也能防止快钟误杀", () => {
+test("气泡新鲜度兜底锚定：即使 applyBackfill 未到达，快照时间戳单调上推也能防快钟误杀与空闲陈旧锚点", () => {
   const serverStart = PAGE_START;
   const h = speechHarness(serverStart, {
-    // 浏览器墙钟比服务端快 1 小时：若没有快照 updated_at 兜底且 applyBackfill 未调用，
+    // 浏览器墙钟比服务端快 1 小时：若没有快照时间戳兜底且 applyBackfill 未调用，
     // 刚下发的 say 会被 wallClock - t ≈ 3600s > 20s 误判为过期丢弃。
     wallClockAt: (elapsedMs) => PAGE_START + 3_600_000 + elapsedMs,
   });
-  h.snapshot([], { ...PRACTICE, updated_at: h.serverNow() });
+  // 打开页面时棋局已空闲 10 分钟（updated_at 比当前服务端时间旧 600s）
+  h.snapshot([], { ...PRACTICE, updated_at: h.serverNow() - 600_000 });
   h.advance(5 * 60_000);
+  // 切回前台收到新快照：带了后台 3 分钟前的旧积压与 1s 前的刚刚发言（单调上推锚点）
   const backlog = { seat: 1, by: "host", text: "后台积压", t: h.serverNow() - 180_000, at: 1 };
   const fresh = { seat: 1, by: "host", text: "刚刚", t: h.serverNow() - 1_000, at: 2 };
   h.snapshot([backlog, fresh]);
-  assert.deepEqual(h.keys(), [matchSayKey(fresh)], "无 backfill 时按快照 updated_at 兜底锚定");
+  assert.deepEqual(h.keys(), [matchSayKey(fresh)], "无 backfill 时按快照最大时间戳单调上推锚点");
 });
 
 /* ---------------- match.js wiring: one bubble per seat queue ---------------- */

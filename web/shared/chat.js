@@ -171,8 +171,9 @@ export function createSpeechBubbleFeed({
   let anonymous = 0;
   let disposed = false;
   let clockSkewMs = null; // server clock - visit clock
+  let clockAuthoritative = false; // true once anchored by server_now_ms
 
-  /** 从对局快照推断服务端毫秒时间：updated_at / created_at / log.t / chat.t 最大值。 */
+  /** 从对局快照推断服务端毫秒时间下界：updated_at / created_at / log.t / chat.t 最大值。 */
   function matchServerStamp(m) {
     let best = 0;
     for (const v of [m?.updated_at, m?.created_at]) {
@@ -196,9 +197,15 @@ export function createSpeechBubbleFeed({
     if (disposed || !nextMatch?.id) return;
     const first = match?.id !== nextMatch.id;
     match = nextMatch;
-    if (clockSkewMs == null) {
+    if (!clockAuthoritative) {
+      // 快照里的最大时间戳是当前服务端时间的下界：单调上推 clockSkewMs，
+      // 这样即使打开时棋局已空闲 N 分钟，切回前台收到新快照也会推进到最新
+      // 落子/发言时间，不会低估积压年龄；applyBackfill 到达后以权威值锁定。
       const stamp = matchServerStamp(match);
-      if (stamp > 0) clockSkewMs = stamp - now();
+      if (stamp > 0) {
+        const candidate = stamp - now();
+        if (clockSkewMs == null || candidate > clockSkewMs) clockSkewMs = candidate;
+      }
     }
     const rows = Array.isArray(match.chat) ? match.chat : [];
     if (first) {
@@ -245,6 +252,7 @@ export function createSpeechBubbleFeed({
       // (initial load and every reconnect) is the authoritative clock reference.
       if (Number.isSafeInteger(serverNowMs) && serverNowMs > 0) {
         clockSkewMs = serverNowMs - now();
+        clockAuthoritative = true;
       }
       if (!Array.isArray(rows) || !Number.isSafeInteger(serverNowMs) || serverNowMs <= 0) return;
       // Compare timestamps on the server clock; the visit clock only caps the age.
