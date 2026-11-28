@@ -747,7 +747,7 @@ class OnlineLink:
         return (agent is not None and agent.get("room_id") == human.spectator_id
                 and agent.get("status") == "playing" and agent.get("delegate") is not True
                 and self._agent_fenced_room != human.spectator_id and self.owns_agent_seat(agent)
-                and _room_version(agent.get("chair_epoch"))
+                and type(agent.get("seat")) is int and _room_version(agent.get("chair_epoch"))
                 and human.spectator_takeover == (agent["seat"], agent["chair_epoch"]))
 
     def installation_seated_rooms(self) -> list[str]:
@@ -1157,8 +1157,8 @@ class OnlineLink:
                 tracked is not None and not tracked[0].done() and tracked[1:] == (room, "spectate.subscribe")))
             self._waiting_fields(role, payload, watching=watching)
             waiting = payload.get("status") in {"waiting", "starting"}
-            if (role.kind == "human" and following and waiting and "occupants" in payload
-                    and not self._waiting_member(role, payload)):
+            if (role.kind == "human" and following and waiting and not watching
+                    and "occupants" in payload and not self._waiting_member(role, payload)):
                 tracked[0].set_result(("room.error", {"code": "not_in_room"}))
                 if role.room_id == room:
                     self._drop_room(role)

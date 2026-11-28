@@ -178,6 +178,7 @@ const ONLINE = {
   privateJoinOpen: false,
   readyBusy: false,
   startBusy: false,
+  spectatorBusy: false, // 观战进入/退出在途：按钮自锁，避免重复订阅
   resultKey: "",     // 终局贴纸/彩纸去重（room id + version）
   agentStart: { mode: "casual", timeout_policy: "bot", turn_seconds: 60, allow_takeover: true },
   // 大厅聊天的会话态：只放在内存里（页面禁止写 storage），轮询重建时原样接回。
@@ -2888,7 +2889,7 @@ function renderSpectator(slot, room) {
   leave.type = "button";
   leave.id = "online-spectate-exit";
   leave.disabled = ONLINE.spectatorBusy || !ONLINE.data.writable;
-  leave.addEventListener("click", () => onlineCommand(ONLINE_COMMAND.unspectate, {}));
+  leave.addEventListener("click", exitSpectate);
   actions.appendChild(leave);
   // Actions sit directly under the board so resign/leave never fall below the fold.
   body.insertBefore(actions, grid);
@@ -3034,8 +3035,8 @@ function renderRoom(slot, room) {
     const stop = el("button", "btn ghost sm", "退出观战");
     stop.type = "button";
     stop.id = "online-spectate-stop";
-    stop.disabled = !ONLINE.data.writable;
-    stop.addEventListener("click", () => onlineCommand(ONLINE_COMMAND.unspectate, {}));
+    stop.disabled = ONLINE.spectatorBusy || !ONLINE.data.writable;
+    stop.addEventListener("click", exitSpectate);
     actions.appendChild(stop);
     actions.prepend(el("span", "online-note", hint));
     // Actions sit directly under the board so resign/leave never fall below the fold.
@@ -3250,15 +3251,35 @@ async function joinOnlineRoom(roomId) {
 }
 
 /** 只读观战：spectate.subscribe 后服务端在状态里给独立的 spectator_room。 */
+/** 退出观战：命令在途时锁按钮，避免连点把订阅状态和权威快照搅乱。 */
+async function exitSpectate() {
+  if (!ONLINE.data || !ONLINE.data.writable || ONLINE.spectatorBusy) return;
+  ONLINE.spectatorBusy = true;
+  renderOnline();
+  try {
+    await onlineCommand(ONLINE_COMMAND.unspectate, {});
+  } finally {
+    ONLINE.spectatorBusy = false;
+    renderOnline();
+  }
+}
+
 async function spectateRoom(roomId) {
   const id = String(roomId || "").trim();
-  if (!id || !ONLINE.data || !ONLINE.data.writable) return;
+  if (!id || !ONLINE.data || !ONLINE.data.writable || ONLINE.spectatorBusy) return;
   if (ONLINE.data.room) {
     toast("你还在自己的房间里，先离开房间再观战", "error");
     return;
   }
-  const result = await onlineCommand(ONLINE_COMMAND.spectate, { room: id });
-  if (result.ok) refreshSoon([300, 900]);
+  ONLINE.spectatorBusy = true;
+  renderOnline();
+  try {
+    const result = await onlineCommand(ONLINE_COMMAND.spectate, { room: id });
+    if (result.ok) refreshSoon([300, 900]);
+  } finally {
+    ONLINE.spectatorBusy = false;
+    renderOnline();
+  }
 }
 
 /** 准备/取消准备：只改自己那把椅子。 */
