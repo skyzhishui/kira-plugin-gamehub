@@ -243,6 +243,11 @@ def _alloc_blocks(plugin: Any, shown: list[Any], grant: Any = None) -> list[str]
     for index, room in enumerate(shown):
         match = getattr(room, "match", None)
         grant_here = _grant_for_match(grant, grant_match_id, match)
+        if (
+            games.hides_private_hand(str(getattr(match, "kind", "")))
+            and _hidden_grant_seat(match, grant_here) is None
+        ):
+            grant_here = None
         if index == 0:
             viewer = _viewer_seat_of(match, _grant_seat(grant_here, grant_match_id, room))
             requirement = (

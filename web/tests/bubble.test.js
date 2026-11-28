@@ -208,15 +208,32 @@ test("match.chat 后台积压：切回前台只弹新鲜 say，旧 say 不逐条
   assert.deepEqual(h.keys(), [matchSayKey(backlog[2])], "同一批再次下发不重播");
 });
 
-test("气泡新鲜度按服务端时钟估计：浏览器墙钟偏差不影响判断", () => {
-  const h = speechHarness(Date.now() + 3_600_000); // 服务端比浏览器快 1 小时
+test("气泡新鲜度按服务端时钟估计：浏览器墙钟偏差在锚定后不影响判断", () => {
+  const serverStart = PAGE_START + 3_600_000; // 服务端比浏览器快 1 小时
+  const h = speechHarness(serverStart, {
+    // 真实浏览器墙钟：滞后服务端 1 小时（随访问时钟同步推进）。
+    // 若未锚定（直接用 wallClock），服务端刚下发的 say (t ≈ serverNow) 在
+    // wallClock 看来是「未来 1 小时」，同时 10 分钟前的旧积压 (serverNow - 600s)
+    // 在 wallClock 看来也是未来 (wallClock - t < 0 <= 20s) 而被误判为新鲜并重放！
+    wallClockAt: (elapsedMs) => PAGE_START + elapsedMs,
+  });
   h.snapshot();
-  h.refill(); // 面板刷新锚定服务端时钟（即使本批无回执）
+  // 锚定前：10 分钟前的服务端积压在落后的浏览器墙钟看来仍“未过期”，会被误放行
+  const preAnchorStale = { seat: 1, by: "host", text: "锚定前旧积压", t: h.serverNow() - 600_000, at: 1 };
+  h.snapshot([preAnchorStale]);
+  assert.deepEqual(h.keys(), [matchSayKey(preAnchorStale)], "未锚定时退回浏览器墙钟");
+
+  // 面板刷新带回 server_now_ms（即使本批无回执）→ 锚定服务端时钟偏移
+  h.refill();
   h.advance(5 * 60_000);
-  const backlog = { seat: 1, by: "host", text: "积压", t: h.serverNow() - 240_000, at: 1 };
-  const fresh = { seat: 1, by: "host", text: "刚刚", t: h.serverNow() - 2_000, at: 2 };
-  h.snapshot([backlog, fresh]);
-  assert.deepEqual(h.keys(), [matchSayKey(fresh)]);
+  const backlog = { seat: 1, by: "host", text: "积压", t: h.serverNow() - 240_000, at: 2 };
+  const fresh = { seat: 1, by: "host", text: "刚刚", t: h.serverNow() - 2_000, at: 3 };
+  h.snapshot([preAnchorStale, backlog, fresh]);
+  assert.deepEqual(
+    h.keys(),
+    [matchSayKey(preAnchorStale), matchSayKey(fresh)],
+    "锚定后按服务端时钟剔除 240s 积压，只放行 2s 内的新鲜 say"
+  );
 });
 
 /* ---------------- match.js wiring: one bubble per seat queue ---------------- */
@@ -226,15 +243,18 @@ const COACH_REPLY = { id: "42", ts: PAGE_START + 100, text: "Same line", speech_
 const MATCH_SAY = { seat: 0, by: "host", text: "Same line", t: PAGE_START + 100, at: 1 };
 const MIRROR = { ...COACH_REPLY, id: "15", speech_source: "match_say" };
 
-function speechHarness(serverStartedAt = PAGE_START) {
+function speechHarness(serverStartedAt = PAGE_START, { wallClockAt = null } = {}) {
   const seats = new Map();
   const pageStartedAt = 250;
   let now = pageStartedAt;
   const serverNow = () => serverStartedAt + (now - pageStartedAt);
+  const wallClock = typeof wallClockAt === "function"
+    ? () => wallClockAt(now - pageStartedAt)
+    : serverNow;
   const feed = createSpeechBubbleFeed({
     now: () => now,
     pageStartedAt,
-    wallClock: serverNow,
+    wallClock,
     enqueue(seat, text, key) {
       if (!seats.has(seat)) seats.set(seat, memoryQueue());
       seats.get(seat).q.enqueue({ key, text });
