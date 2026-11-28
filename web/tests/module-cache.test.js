@@ -20,6 +20,12 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
     ["online-hub.js → ./shared/online-core.js", 18],
     ["shared/online-core.js → ./online.js", 18],
     ["match.html → ./match.js", 34],
+    // The registry itself gained a revision: every page that imports it must
+    // bypass the pre-k17 copy, or old module URLs (uno?v=3 / doudizhu?v=k16)
+    // keep loading from the browser cache after an upgrade.
+    ["hub.js → ./games/registry.js", 17],
+    ["match.js → ./games/registry.js", 17],
+    ["online-hub.js → ./games/registry.js", 17],
   ]);
   const revisions = new Map();
 

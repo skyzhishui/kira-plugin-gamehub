@@ -20,7 +20,7 @@
 import { hostApi } from "./shared/api.js?v=k16";
 import { toast } from "./shared/toast.js";
 import { GAME_NAMES } from "./shared/matches.js?v=k16";
-import { ensureGameSheets, loadGameModule } from "./games/registry.js?v=k16";
+import { ensureGameSheets, loadGameModule } from "./games/registry.js?v=k17";
 import { confettiBurst } from "./shared/confetti.js";
 import {
   BOARD_KINDS,

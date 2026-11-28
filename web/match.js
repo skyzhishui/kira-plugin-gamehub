@@ -16,7 +16,7 @@ import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k16";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
 import { confettiBurst } from "./shared/confetti.js";
-import { loadGameModule } from "./games/registry.js?v=k16";
+import { loadGameModule } from "./games/registry.js?v=k17";
 import { createChatPanel } from "./chat-panel.js?v=k16";
 import {
   fetchUiConfig,

@@ -13,7 +13,7 @@ import { api, readSessionToken, writeSessionToken, PLUGIN_ID } from "./shared/ap
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
 import { fetchIdentity, saveIdentity } from "./shared/chat.js?v=k16";
-import { initOnlineHub } from "./online-hub.js?v=k37";
+import { initOnlineHub } from "./online-hub.js?v=k38";
 import {
   parseActiveMatches,
   isControllable,
@@ -57,7 +57,7 @@ import {
   modeHint,
   AGENT_AVATAR_URL,
 } from "./shared/mode.js?v=k16";
-import { cardCoverCandidates } from "./games/registry.js?v=k16";
+import { cardCoverCandidates } from "./games/registry.js?v=k17";
 import { onRadioKey, applyRadioState } from "./shared/radiogroup.js";
 import "./shared/atmo.js";
 
