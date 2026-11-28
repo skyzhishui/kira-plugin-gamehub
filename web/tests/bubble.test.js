@@ -294,6 +294,9 @@ function speechHarness(serverStartedAt = PAGE_START) {
       serverNowMs: serverNow(),
     }),
     keys: (seat = COACH_SEAT) => {
+      // 默认队列是教练座位：`by: "host"` 的代下宿主 say 经 `applyMatch`
+      // 归到 `COACH_SEAT`（见 shared/chat.js），所以新鲜度用例不传 seat
+      // 也能读到真实的 say 队列；普通座位 say 断言时显式传 seat。
       const state = seats.get(seat);
       return state ? [...state.shown, ...state.q.pendingKeys()] : [];
     },
