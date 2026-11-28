@@ -13,8 +13,8 @@
  *   and unit-tested.
  */
 
-import { api } from "./api.js?v=k17";
-import { isCoachMatch } from "./mode.js?v=k17";
+import { api } from "./api.js?v=k18";
+import { isCoachMatch } from "./mode.js?v=k18";
 
 /* ---------------- 身份（插件 REST） ---------------- */
 
@@ -154,24 +154,27 @@ export const MATCH_SAY_MAX_AGE_MS = 20_000;
  *
  * ``now`` is a visit clock (performance.now) used for the coach backfill age cap;
  * Match.chat ``t`` values are server epoch ms, so freshness is judged on a server
- * clock estimate: anchored from the chat-history ``serverNowMs`` (same call that
- * already feeds coach backfill) and advanced with the visit clock. That keeps the
- * bubble gate immune to browser clock skew while still discarding the backlog
- * accumulated while the tab was hidden. ``wallClock`` is only the pre-anchor
- * fallback.
+ * clock estimate anchored from the chat-history ``serverNowMs`` (same call that
+ * already feeds coach backfill) and advanced with the visit clock.
+ *
+ * Pre-anchor policy: the age gate stays OFF (legacy behaviour) until the
+ * authoritative ``server_now_ms`` arrives. An uncorrected browser clock cannot
+ * stand in for the server clock: a fast clock (ahead by more than the gate
+ * window) would expire every fresh say and kill the bubbles for the whole
+ * session, which is worse than briefly replaying a backlog. ``applyBackfill`` is
+ * issued on every (re)connect, so the gate is active as soon as the panel
+ * refresh lands.
  *
  * Snapshot timestamps (``updated_at`` / ``log[].t`` / ``chat[].t``) are
  * deliberately NOT used to anchor: they carry the time of the last event, not
  * the server's current time. Using them would make the newest say in the batch
- * look 0ms old and re-play the backlog we are trying to gate (and would also
- * mask the wall-clock fallback). Only the explicit ``server_now_ms`` from the
- * chat history anchors the estimate. */
+ * look 0ms old and re-play the backlog we are trying to gate. Only the explicit
+ * ``server_now_ms`` from the chat history anchors the estimate. */
 export function createSpeechBubbleFeed({
   enqueue,
   reset = () => {},
   now = () => performance.now(),
   pageStartedAt = now(),
-  wallClock = () => Date.now(),
 } = {}) {
   let match = null;
   let seen = new Set();
@@ -179,8 +182,8 @@ export function createSpeechBubbleFeed({
   let disposed = false;
   let clockSkewMs = null; // server clock - visit clock
 
-  /** 估算的服务端毫秒时钟：已锚定则用访问时钟推进，否则退回浏览器墙钟。 */
-  const serverNowMs = () => (clockSkewMs == null ? wallClock() : now() + clockSkewMs);
+  /** 估算的服务端毫秒时钟；未锚定时返回 null（调用方据此关闭年龄闸门）。 */
+  const serverNowMs = () => (clockSkewMs == null ? null : now() + clockSkewMs);
 
   function applyMatch(nextMatch) {
     if (disposed || !nextMatch?.id) return;
@@ -196,6 +199,7 @@ export function createSpeechBubbleFeed({
       seats: match.seats,
       allowSeat: (index, seat, entry) => entry.by === "host"
         || (!!seat && seat.kind !== "human" && index !== match.me),
+      // 未锚定（还没有权威 server_now_ms）→ 不做年龄判断（旧行为）。
       now: serverNowMs(),
       maxAgeMs: MATCH_SAY_MAX_AGE_MS,
     });

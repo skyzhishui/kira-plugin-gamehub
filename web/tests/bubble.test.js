@@ -197,6 +197,8 @@ test("match.chat 后台积压：切回前台只弹新鲜 say，旧 say 不逐条
   const h = speechHarness();
   h.snapshot(); // 首帧播种
   h.advance(5 * 60_000); // 后台 5 分钟
+  // 重连时面板刷新先到（/chat 带权威 server_now_ms），年龄闸门此时已锚定。
+  h.refill();
   const backlog = [
     { ...MATCH_SAY, text: "五分钟前", t: h.serverNow() - 240_000, at: 1 },
     { ...MATCH_SAY, text: "四分钟前", t: h.serverNow() - 180_000, at: 2 },
@@ -208,55 +210,53 @@ test("match.chat 后台积压：切回前台只弹新鲜 say，旧 say 不逐条
   assert.deepEqual(h.keys(), [matchSayKey(backlog[2])], "同一批再次下发不重播");
 });
 
-test("气泡新鲜度按服务端时钟估计：浏览器墙钟偏差在锚定后不影响判断", () => {
-  const serverStart = PAGE_START + 3_600_000; // 服务端比浏览器快 1 小时
-  const h = speechHarness(serverStart, {
-    // 真实浏览器墙钟：滞后服务端 1 小时（随访问时钟同步推进）。
-    // 首帧 snapshot() 不带 updated_at 且 chat 为空，因此未触发兜底锚定；
-    // 在调用 refill() 锚定前，直接退回 wallClock，10 分钟前的旧积压 (serverNow - 600s)
-    // 在滞后 1h 的 wallClock 看来是“未来” (wallClock - t < 0 <= 20s) 而被误放行。
-    wallClockAt: (elapsedMs) => PAGE_START + elapsedMs,
-  });
-  h.snapshot();
-  // 锚定前：10 分钟前的服务端积压在落后的浏览器墙钟看来仍“未过期”，会被误放行
-  // （此帧到达后 matchServerStamp 会用 preAnchorStale.t 兜底，但偏移被它自身锁在 -600s；
-  // 随后 h.refill() 传入权威 serverNowMs = serverNow() 将 clockSkewMs 修正到精确服务端时间）
-  const preAnchorStale = { seat: 1, by: "host", text: "锚定前旧积压", t: h.serverNow() - 600_000, at: 1 };
-  h.snapshot([preAnchorStale]);
-  assert.deepEqual(h.keys(), [matchSayKey(preAnchorStale)], "未锚定时退回浏览器墙钟");
+test("气泡新鲜度：未锚定时不启用年龄闸门（旧行为），锚定后按服务端时钟剔除积压", () => {
+  const h = speechHarness();
+  h.snapshot(); // 首帧播种
+  h.advance(5 * 60_000); // 后台 5 分钟
 
-  // 面板刷新带回 serverNowMs: serverNow()（即使本批无回执）→ 修正并锚定权威服务端时钟偏移
+  // 还没拿到权威 server_now_ms：不做年龄判断（宁可补播，也不用未经校正的
+  // 浏览器墙钟误杀新鲜 say）；该条同时推进水位，不会重复补播。
+  const preAnchor = { seat: 1, by: "host", text: "锚定前旧积压", t: h.serverNow() - 600_000, at: 1 };
+  h.snapshot([preAnchor]);
+  assert.deepEqual(h.keys(), [matchSayKey(preAnchor)], "未锚定退回旧行为");
+  h.snapshot([preAnchor]);
+  assert.deepEqual(h.keys(), [matchSayKey(preAnchor)], "同一批不重复补播");
+
+  // 面板刷新带回 serverNowMs → 锚定权威服务端时钟；之后的增量按 20s 闸门。
   h.refill();
   h.advance(5 * 60_000);
   const backlog = { seat: 1, by: "host", text: "积压", t: h.serverNow() - 240_000, at: 2 };
   const fresh = { seat: 1, by: "host", text: "刚刚", t: h.serverNow() - 2_000, at: 3 };
-  h.snapshot([preAnchorStale, backlog, fresh]);
+  h.snapshot([preAnchor, backlog, fresh]);
   assert.deepEqual(
-    h.keys(),
-    [matchSayKey(preAnchorStale), matchSayKey(fresh)],
+    h.keys().slice(1),
+    [matchSayKey(fresh)],
     "锚定后按服务端时钟剔除 240s 积压，只放行 2s 内的新鲜 say"
   );
 });
 
-test("未锚定时不用本批 say/快照时间自锚：最新 say 的年龄不会被算成 0 而重放积压", () => {
+test("未锚定时不用本批 say/快照时间自锚：锚定后积压仍按权威时钟剔除", () => {
   // 回归：曾把快照里的 updated_at / log.t / chat.t 最大值当作「服务端此刻」
-  // 锚定 clockSkewMs。这样本批最新一条积压 say 的估算年龄恒为 0，切回前台时
-  // 仍会被当成新发言补播。现在只有 /chat 的权威 server_now_ms 才锚定。
-  const h = speechHarness(PAGE_START); // wallClock == 服务端时钟，无偏差
-  h.snapshot(); // 首帧空棋盘：seeding + 无时间戳，不产生锚点
+  // 锚定 clockSkewMs，本批最新一条积压 say 的年龄因此恒为 0，切回前台会补播。
+  // 现在只有 /chat 的权威 server_now_ms 才锚定；未锚定窗口不做年龄判断。
+  const h = speechHarness(PAGE_START);
+  h.snapshot(); // 首帧空棋盘：seeding
   h.advance(10 * 60_000); // 后台 10 分钟
   const staleSay = {
     seat: 1, by: "host", text: "九分钟前的积压",
     t: h.serverNow() - 540_000, at: 1,
   };
-  // 快照自身携带同样的服务端时间戳；旧实现会拿它自锚，使 age=0 并补播
+  // 快照自身带旧时间戳：未锚定窗口不判断年龄（不重放，也不误杀）。
   h.snapshot([staleSay], { ...PRACTICE, updated_at: staleSay.t });
-  assert.deepEqual(h.keys(), [], "未锚定时退回浏览器墙钟：540s 前的 say 必须过期");
 
-  // 同一批里的新鲜 say 仍按浏览器墙钟正常弹出
-  const fresh = { seat: 1, by: "host", text: "刚刚", t: h.serverNow() - 1_000, at: 2 };
-  h.snapshot([staleSay, fresh], { ...PRACTICE, updated_at: fresh.t });
-  assert.deepEqual(h.keys(), [matchSayKey(fresh)]);
+  // 锚定后再来一批积压：若实现仍用快照时间自锚，540s 会被算成 0s 而重播。
+  h.refill();
+  h.advance(60_000);
+  const backlog = { seat: 1, by: "host", text: "迟到积压", t: h.serverNow() - 300_000, at: 2 };
+  const fresh = { seat: 1, by: "host", text: "刚刚", t: h.serverNow() - 1_000, at: 3 };
+  h.snapshot([staleSay, backlog, fresh], { ...PRACTICE, updated_at: fresh.t });
+  assert.deepEqual(h.keys(), [matchSayKey(staleSay), matchSayKey(fresh)], "锚定后只放行新鲜 say");
 });
 
 /* ---------------- match.js wiring: one bubble per seat queue ---------------- */
@@ -266,18 +266,14 @@ const COACH_REPLY = { id: "42", ts: PAGE_START + 100, text: "Same line", speech_
 const MATCH_SAY = { seat: 0, by: "host", text: "Same line", t: PAGE_START + 100, at: 1 };
 const MIRROR = { ...COACH_REPLY, id: "15", speech_source: "match_say" };
 
-function speechHarness(serverStartedAt = PAGE_START, { wallClockAt = null } = {}) {
+function speechHarness(serverStartedAt = PAGE_START) {
   const seats = new Map();
   const pageStartedAt = 250;
   let now = pageStartedAt;
   const serverNow = () => serverStartedAt + (now - pageStartedAt);
-  const wallClock = typeof wallClockAt === "function"
-    ? () => wallClockAt(now - pageStartedAt)
-    : serverNow;
   const feed = createSpeechBubbleFeed({
     now: () => now,
     pageStartedAt,
-    wallClock,
     enqueue(seat, text, key) {
       if (!seats.has(seat)) seats.set(seat, memoryQueue());
       seats.get(seat).q.enqueue({ key, text });

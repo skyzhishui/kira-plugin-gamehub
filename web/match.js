@@ -11,13 +11,13 @@
  *   and collapsed via CSS :empty
  */
 
-import { api, ApiError, MatchConnection, readSessionToken, writeSessionToken } from "./shared/api.js?v=k17";
-import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k17";
+import { api, ApiError, MatchConnection, readSessionToken, writeSessionToken } from "./shared/api.js?v=k18";
+import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k18";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
 import { confettiBurst } from "./shared/confetti.js";
-import { loadGameModule } from "./games/registry.js?v=k17";
-import { createChatPanel } from "./chat-panel.js?v=k17";
+import { loadGameModule } from "./games/registry.js?v=k18";
+import { createChatPanel } from "./chat-panel.js?v=k18";
 import {
   fetchUiConfig,
   isChatReadOnly,
@@ -27,7 +27,7 @@ import {
   createSpeechBubbleFeed,
   COACH_SEAT,
   CHAT_READ_ONLY_HINT,
-} from "./shared/chat.js?v=k17";
+} from "./shared/chat.js?v=k18";
 import {
   createBubbleQueue,
   BUBBLE_MIN_SHOW_MS,
@@ -75,7 +75,7 @@ import {
   seatRoleLabel as doudizhuRoleLabel,
   seatRoleClass as doudizhuRoleClass,
 } from "./games/doudizhu/logic.js";
-import { cardChip as doudizhuCardChip } from "./games/doudizhu/table.js?v=k17";
+import { cardChip as doudizhuCardChip } from "./games/doudizhu/table.js?v=k18";
 // Aeroplane's colour vocabulary comes from the game module itself (pink/blue/gold/
 // purple). Keeping the same ?v=3 query as games/aeroplane/index.js reuses the one
 // module instance instead of pulling a second, potentially stale copy.
@@ -86,7 +86,7 @@ import {
 // UNO 的日志/牌面口径单独一套：不复用 doudizhuParseCard / doudizhuMoveText，
 // 否则 play/draw/end/challenge 会被翻成斗地主的「过」或原样英文。
 import { logTextOf as unoLogText } from "./games/uno/logic.js?v=2";
-import { GAME_NAMES } from "./shared/matches.js?v=k17";
+import { GAME_NAMES } from "./shared/matches.js?v=k18";
 import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
 import "./shared/atmo.js";
 
@@ -430,6 +430,9 @@ function renderSeats(match) {
   const noriSeatStyle = noriSeat != null && noriRoleOf(match) === "player";
   const seatPractice = (i) => practice || (noriSeatStyle && i !== noriSeat);
   const cardGame = isCardGame(match);
+  // 牌类两人局（UNO 1v1）：座位卡用「头像 + 剩余张数角标」，与三人桌斗地主
+  // 同一显示模式；牌桌没有黑白子语义，也不再留纯色小标。
+  box.classList.toggle("seats-card", cardGame && !three);
 
   seats.forEach((seat, i) => {
     const tile = el("div", "seat");
@@ -453,13 +456,15 @@ function renderSeats(match) {
       avatar = seatAvatarEl(getAgentAvatar(), name, thinking, { agent: true });
     } else if (identity === "nori" && getHostAvatar()) {
       avatar = seatAvatarEl(getHostAvatar(), name, thinking, { agent: true });
-    } else if (three && (identity === "human" || identity === "bot" || identity === "nori")) {
+    } else if ((three || cardGame) && (identity === "human" || identity === "bot" || identity === "nori")) {
       avatar = seatAvatarFallback(name, thinking, false);
     }
+    // 牌类两人局：宿主人设没配自拍参考图时也要有头像（首字占位），不留空槽。
+    if (!avatar && cardGame) avatar = seatAvatarFallback(name, thinking, false);
 
-    // 三人桌：头像在左并带「剩余张数」角标（斗地主的公开信息），
-    // 头像/身份/思考/气泡仍按座位一比一归属，绝不串台。
-    if (three) {
+    // 牌桌（斗地主三席 / UNO 两人局）：头像在左并带「剩余张数」角标
+    // （公开信息），头像/身份/思考/气泡仍按座位一比一归属，绝不串台。
+    if (three || cardGame) {
       const wrap = el("span", "seat-av-wrap");
       if (avatar) wrap.appendChild(avatar);
       const count = seatCountOf(match, i);
@@ -527,7 +532,8 @@ function renderSeats(match) {
 
     // 人设/进阶对手座位都挂公共头像 + 各自的 say 气泡（per-seat 单例，
     // 座位每次重渲染时重新挂载，不重建、不打断计时）。
-    if (!three && identity === "nori") {
+    // 牌类两人局的头像已进左上角头像槽（带张数角标），这里不能再挂一次。
+    if (!three && !cardGame && identity === "nori") {
       tile.appendChild(
         getHostAvatar()
           ? seatAvatarEl(getHostAvatar(), name, thinking, { agent: true })
@@ -536,16 +542,17 @@ function renderSeats(match) {
       const bubble = seatBubbleEl(i);
       bubble.classList.remove("bubble-top");
       tile.appendChild(bubble);
-    } else if (!three && identity === "agent") {
+    } else if (!three && !cardGame && identity === "agent") {
       tile.appendChild(seatAvatarEl(getAgentAvatar(), name, thinking, { agent: true }));
       tile.appendChild(seatBubbleEl(i));
-    } else if (!three && practice && seat.kind !== "human") {
+    } else if (!three && !cardGame && practice && seat.kind !== "human") {
       // 陪练局：对手座位 say 气泡挂对手座位（独立单例）。
       tile.appendChild(seatBubbleEl(i));
     }
 
-    // 三人桌：人设/对手 say 气泡都钉在各自座位卡上（per-seat 单例）。
-    if (three && seat.kind !== "human") {
+    // 牌桌（三人桌斗地主 / 两人局 UNO）：人设/对手 say 气泡都钉在各自座位卡上
+    // （per-seat 单例），几何由 .seats-3 / .seats-card 收敛。
+    if ((three || cardGame) && seat.kind !== "human") {
       const bubble = seatBubbleEl(i);
       bubble.classList.add("bubble-top");
       tile.appendChild(bubble);

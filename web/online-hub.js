@@ -17,10 +17,10 @@
  *   POST /online/agent/control，浏览器永远拿不到 agent 的会话凭据。
  */
 
-import { hostApi } from "./shared/api.js?v=k17";
+import { hostApi } from "./shared/api.js?v=k18";
 import { toast } from "./shared/toast.js";
-import { GAME_NAMES } from "./shared/matches.js?v=k17";
-import { ensureGameSheets, loadGameModule } from "./games/registry.js?v=k17";
+import { GAME_NAMES } from "./shared/matches.js?v=k18";
+import { ensureGameSheets, loadGameModule } from "./games/registry.js?v=k18";
 import { confettiBurst } from "./shared/confetti.js";
 import {
   BOARD_KINDS,
