@@ -17,7 +17,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { pickNewMatchSays, matchSayKey, COACH_SEAT, createSpeechBubbleFeed } from "../shared/chat.js";
+import { pickNewMatchSays, matchSayKey, COACH_SEAT, createSpeechBubbleFeed, MATCH_SAY_MAX_AGE_MS } from "../shared/chat.js";
 import { createBubbleQueue } from "../shared/bubble-queue.js";
 
 /* ---------------- Queue watermark (seed / dedupe / order) ---------------- */
@@ -175,6 +175,90 @@ test("match.chat allowSeat 拥有完整裁决权（收整条 say）：可按 by 
   );
 });
 
+/* ---------------- 气泡新鲜度：后台积压不重放 ---------------- */
+
+test("match.chat 新鲜度闸门：过期条目推进水位但不返回；缺 t 不做年龄判断", () => {
+  const now = PAGE_START + 300_000;
+  const oldSay = { seat: 1, text: "旧", t: PAGE_START + 1_000, at: 1 };
+  const freshSay = { seat: 1, text: "新", t: now - 1_000, at: 2 };
+  const noTime = { seat: 1, text: "无时间", at: 3 };
+  const { nextSeen, entries } = pickNewMatchSays([oldSay, freshSay, noTime], new Set(), {
+    practice: true,
+    seats: PRACTICE.seats,
+    me: 0,
+    now,
+    maxAgeMs: MATCH_SAY_MAX_AGE_MS,
+  });
+  assert.deepEqual(entries.map((e) => e.text), ["新", "无时间"]);
+  assert.equal(nextSeen.size, 3, "过期条目也推进水位，下次不再补播");
+});
+
+test("match.chat 后台积压：切回前台只弹新鲜 say，旧 say 不逐条重放", () => {
+  const h = speechHarness();
+  h.snapshot(); // 首帧播种
+  h.advance(5 * 60_000); // 后台 5 分钟
+  // 重连时面板刷新先到（/chat 带权威 server_now_ms），年龄闸门此时已锚定。
+  h.refill();
+  const backlog = [
+    { ...MATCH_SAY, text: "五分钟前", t: h.serverNow() - 240_000, at: 1 },
+    { ...MATCH_SAY, text: "四分钟前", t: h.serverNow() - 180_000, at: 2 },
+    { ...MATCH_SAY, text: "刚刚", t: h.serverNow() - 1_000, at: 3 },
+  ];
+  h.snapshot(backlog);
+  assert.deepEqual(h.keys(), [matchSayKey(backlog[2])], "只补播 20s 内的那条");
+  h.snapshot(backlog);
+  assert.deepEqual(h.keys(), [matchSayKey(backlog[2])], "同一批再次下发不重播");
+});
+
+test("气泡新鲜度：未锚定时不启用年龄闸门（旧行为），锚定后按服务端时钟剔除积压", () => {
+  const h = speechHarness();
+  h.snapshot(); // 首帧播种
+  h.advance(5 * 60_000); // 后台 5 分钟
+
+  // 还没拿到权威 server_now_ms：不做年龄判断（宁可补播，也不用未经校正的
+  // 浏览器墙钟误杀新鲜 say）；该条同时推进水位，不会重复补播。
+  const preAnchor = { seat: 1, by: "host", text: "锚定前旧积压", t: h.serverNow() - 600_000, at: 1 };
+  h.snapshot([preAnchor]);
+  assert.deepEqual(h.keys(), [matchSayKey(preAnchor)], "未锚定退回旧行为");
+  h.snapshot([preAnchor]);
+  assert.deepEqual(h.keys(), [matchSayKey(preAnchor)], "同一批不重复补播");
+
+  // 面板刷新带回 serverNowMs → 锚定权威服务端时钟；之后的增量按 20s 闸门。
+  h.refill();
+  h.advance(5 * 60_000);
+  const backlog = { seat: 1, by: "host", text: "积压", t: h.serverNow() - 240_000, at: 2 };
+  const fresh = { seat: 1, by: "host", text: "刚刚", t: h.serverNow() - 2_000, at: 3 };
+  h.snapshot([preAnchor, backlog, fresh]);
+  assert.deepEqual(
+    h.keys().slice(1),
+    [matchSayKey(fresh)],
+    "锚定后按服务端时钟剔除 240s 积压，只放行 2s 内的新鲜 say"
+  );
+});
+
+test("未锚定时不用本批 say/快照时间自锚：锚定后积压仍按权威时钟剔除", () => {
+  // 回归：曾把快照里的 updated_at / log.t / chat.t 最大值当作「服务端此刻」
+  // 锚定 clockSkewMs，本批最新一条积压 say 的年龄因此恒为 0，切回前台会补播。
+  // 现在只有 /chat 的权威 server_now_ms 才锚定；未锚定窗口不做年龄判断。
+  const h = speechHarness(PAGE_START);
+  h.snapshot(); // 首帧空棋盘：seeding
+  h.advance(10 * 60_000); // 后台 10 分钟
+  const staleSay = {
+    seat: 1, by: "host", text: "九分钟前的积压",
+    t: h.serverNow() - 540_000, at: 1,
+  };
+  // 快照自身带旧时间戳：未锚定窗口不判断年龄（不重放，也不误杀）。
+  h.snapshot([staleSay], { ...PRACTICE, updated_at: staleSay.t });
+
+  // 锚定后再来一批积压：若实现仍用快照时间自锚，540s 会被算成 0s 而重播。
+  h.refill();
+  h.advance(60_000);
+  const backlog = { seat: 1, by: "host", text: "迟到积压", t: h.serverNow() - 300_000, at: 2 };
+  const fresh = { seat: 1, by: "host", text: "刚刚", t: h.serverNow() - 1_000, at: 3 };
+  h.snapshot([staleSay, backlog, fresh], { ...PRACTICE, updated_at: fresh.t });
+  assert.deepEqual(h.keys(), [matchSayKey(staleSay), matchSayKey(fresh)], "锚定后只放行新鲜 say");
+});
+
 /* ---------------- match.js wiring: one bubble per seat queue ---------------- */
 
 const PAGE_START = 1_776_000_000_000;
@@ -186,6 +270,7 @@ function speechHarness(serverStartedAt = PAGE_START) {
   const seats = new Map();
   const pageStartedAt = 250;
   let now = pageStartedAt;
+  const serverNow = () => serverStartedAt + (now - pageStartedAt);
   const feed = createSpeechBubbleFeed({
     now: () => now,
     pageStartedAt,
@@ -201,13 +286,17 @@ function speechHarness(serverStartedAt = PAGE_START) {
   return {
     ...feed,
     advance: (ms) => { now += ms; },
+    serverNow,
     snapshot: (chat = [], match = PRACTICE) => feed.applyMatch({ ...match, chat }),
     frame: (row = COACH_REPLY) => feed.applyFrame({ type: "agent_message", ...row }),
     refill: (...rows) => feed.applyBackfill({
       rows: rows.map((row) => ({ role: "agent", ...row })),
-      serverNowMs: serverStartedAt + (now - pageStartedAt),
+      serverNowMs: serverNow(),
     }),
     keys: (seat = COACH_SEAT) => {
+      // 默认队列是教练座位：`by: "host"` 的代下宿主 say 经 `applyMatch`
+      // 归到 `COACH_SEAT`（见 shared/chat.js），所以新鲜度用例不传 seat
+      // 也能读到真实的 say 队列；普通座位 say 断言时显式传 seat。
       const state = seats.get(seat);
       return state ? [...state.shown, ...state.q.pendingKeys()] : [];
     },

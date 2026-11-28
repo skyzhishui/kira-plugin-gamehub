@@ -243,7 +243,10 @@ def _alloc_blocks(plugin: Any, shown: list[Any], grant: Any = None) -> list[str]
     for index, room in enumerate(shown):
         match = getattr(room, "match", None)
         grant_here = _grant_for_match(grant, grant_match_id, match)
-        if match.kind == "uno" and _uno_grant_seat(match, grant_here) is None:
+        if (
+            games.hides_private_hand(str(getattr(match, "kind", "")))
+            and _hidden_grant_seat(match, grant_here) is None
+        ):
             grant_here = None
         if index == 0:
             viewer = _viewer_seat_of(match, _grant_seat(grant_here, grant_match_id, room))
@@ -510,13 +513,15 @@ def _viewer_seat_of(match: Any, grant_seat: int | None = None) -> int | None:
     """Whose view the block shows.
 
     A live grant wins (the AI seat, or the delegated human seat). Without a
-    grant, teammate matches stand with the human; opponent matches show the
-    AI's own seat. Doudizhu follows the same rule: the block is ephemeral
-    (persist=False) and its only reader is this session's host AI, so private
-    cards may appear here but never in persisted history.
+    grant, hidden-hand games (doudizhu / uno) stay public: no seat view, so
+    the private hand never rides the passive chat block. Other games follow
+    the stance — teammate matches stand with the human, opponent matches show
+    the AI's own seat.
     """
     if isinstance(grant_seat, int):
         return grant_seat
+    if games.hides_private_hand(str(getattr(match, "kind", ""))):
+        return None
     seats = list(getattr(match, "seats", None) or [])
     if modes.role_of(match) == ROLE_TEAMMATE:
         human = _human_seat(match)
@@ -896,11 +901,12 @@ def _describe_room(
 
 
 def _context_snapshot(match: Any, viewer_seat: int | None, grant: Any) -> str:
-    if match.kind != "uno":
+    if not games.hides_private_hand(str(getattr(match, "kind", ""))):
         return _chat_snapshot(match, viewer_seat)
-    # The passively injected block is public. An active, current grant from
-    # the session-scoped director lookup is the only exception.
-    if _uno_grant_seat(match, grant) is None:
+    # The passively injected block is public for every hidden-hand game
+    # (doudizhu / uno). An active, current grant from the session-scoped
+    # director lookup is the only exception.
+    if _hidden_grant_seat(match, grant) is None:
         return _chat_snapshot(match, None)
     names = [_safe(str(s.name or "")) for s in match.seats]
     try:
@@ -909,7 +915,12 @@ def _context_snapshot(match: Any, viewer_seat: int | None, grant: Any) -> str:
         return _chat_snapshot(match, None)
 
 
-def _uno_grant_seat(match: Any, grant: Any) -> int | None:
+def _hidden_grant_seat(match: Any, grant: Any) -> int | None:
+    """The granted seat when the grant is live for this match and position.
+
+    Shared by every hidden-hand game: a private hand reaches the injected
+    block only inside a real, current action turn for that seat.
+    """
     seat = getattr(grant, "seat", None)
     if (getattr(grant, "state", None) == "active"
             and getattr(grant, "notice_sent", False)
@@ -919,6 +930,10 @@ def _uno_grant_seat(match: Any, grant: Any) -> int | None:
             and type(seat) is int and seat in status_of(match).waiting_on):
         return seat
     return None
+
+
+# Backwards-compatible alias for the previous UNO-only name.
+_uno_grant_seat = _hidden_grant_seat
 
 
 def _chat_snapshot(match: Any, viewer_seat: int | None) -> str:
