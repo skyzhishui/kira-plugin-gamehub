@@ -174,3 +174,49 @@ test("roomToMatchView passes normalized chat, seq and the media reference throug
   assert.equal(match.me, 0);
   assert.equal(match.kind, "gomoku");
 });
+test("roomToMatchView carries engine-order seat labels so chess seats keep their colours", () => {
+  const wire = { room_id: room, kind: "chess", status: "playing", viewer_role: "player", seat: 0, view: {} };
+  assert.deepEqual(roomToMatchView(normalizeRoom(wire)).labels, ["白方", "黑方"]);
+  const gomoku = { ...wire, kind: "gomoku" };
+  assert.deepEqual(roomToMatchView(normalizeRoom(gomoku)).labels, ["黑方", "白方"]);
+  const uno = { ...wire, kind: "uno" };
+  assert.deepEqual(roomToMatchView(normalizeRoom(uno)).labels, []);
+});
+
+test("occupied chairs without profiles still render as taken seats (spectator contract)", () => {
+  const wire = {
+    room_id: room, kind: "gomoku", status: "playing", viewer_role: "spectator",
+    chairs: [
+      { seat: 0, occupied: true, ready: true },
+      { seat: 1, occupied: true, ready: true, profile: { identity_id: "id_" + "p".repeat(22), kind: "human", display: "saku" } },
+    ],
+    view: { stones: [] },
+  };
+  const match = roomToMatchView(normalizeRoom(wire));
+  assert.equal(match.seats[0].joined, true);
+  assert.equal(match.seats[0].name, "座位 1");
+  assert.equal(match.seats[1].joined, true);
+  assert.equal(match.seats[1].name, "saku");
+  const empty = roomToMatchView(normalizeRoom({ ...wire, chairs: [{ seat: 0, occupied: false, ready: false }] }));
+  assert.equal(empty.seats[0].joined, false);
+});
+
+test("a delegated opponent seat shows the driving agent, own seat keeps its owner", () => {
+  const wire = {
+    room_id: room, kind: "gomoku", status: "playing", viewer_role: "player", seat: 0,
+    chairs: [
+      { seat: 0, occupied: true, ready: true, delegated: true,
+        profile: { identity_id: "id_" + "h".repeat(22), kind: "human", display: "me" },
+        delegate_profile: { identity_id: "id_" + "a".repeat(22), kind: "agent", display: "my AI" } },
+      { seat: 1, occupied: true, ready: true, delegated: true,
+        profile: { identity_id: "id_" + "o".repeat(22), kind: "human", display: "opp" },
+        delegate_profile: { identity_id: "id_" + "b".repeat(22), kind: "agent", display: "opp AI" } },
+    ],
+    view: { stones: [] },
+  };
+  const match = roomToMatchView(normalizeRoom(wire));
+  assert.equal(match.seats[0].name, "me");
+  assert.equal(match.seats[0].kind, "human");
+  assert.equal(match.seats[1].name, "opp AI");
+  assert.equal(match.seats[1].kind, "ai");
+});

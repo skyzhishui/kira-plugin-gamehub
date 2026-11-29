@@ -69,6 +69,24 @@ test("roomMatch：座位带上座位号与权威 person，观战人称折成 -1"
   assert.equal(watching.spectator, true);
 });
 
+test("roomMatch uses the opponent driver's avatar profile and keeps the own-seat owner", () => {
+  const room = playingRoom();
+  const ownOwner = room.seats[0].person;
+  const opponentOwner = person({ identity_id: "id_b", display: "Opponent" });
+  const driver = person({ identity_id: "id_d", display: "Driver", kind: "agent", avatar_url: "https://lobby.example/v1/avatars/d" });
+  room.seats[0].driver = driver;
+  room.seats[1] = { ...room.seats[1], person: opponentOwner, driver };
+
+  const match = roomMatch(room);
+  assert.equal(match.seats[0].person, ownOwner);
+  assert.equal(match.seats[1].name, driver.display);
+  assert.equal(match.seats[1].kind, "ai");
+  assert.equal(match.seats[1].person, driver);
+
+  room.seats[1].driver = { ...driver, display: " " };
+  assert.equal(roomMatch(room).seats[1].person, opponentOwner);
+});
+
 test("roomMatch：座位顺序从本人座位起环绕，换座只是镜像", () => {
   const mine = playingRoom({ seat: 1 });
   assert.deepEqual(roomMatch(mine).order, [1, 0]);
@@ -148,6 +166,15 @@ test("roomMatch：等待房按权威成员铺座位卡，没绑椅子的人不�
   });
   assert.equal(withChairs.seats.length, 2);
   assert.equal(withChairs.seats[1].joined, false);
+});
+
+test("waiting rooms mark a chair occupied even without a profile", () => {
+  const match = roomMatch(playingRoom({ status: "waiting", seats: [
+    { seat: 0, occupied: true, ready: true, person: null },
+    { seat: 1, occupied: false, ready: false, person: null },
+  ] }));
+  assert.deepEqual(match.seats.map(({ joined }) => joined), [true, false]);
+  assert.equal(match.seats[0].name, "座位 1");
 });
 
 test("roomSeatChips：等待房三态，非等待房不插手", () => {

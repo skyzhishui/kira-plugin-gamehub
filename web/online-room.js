@@ -18,9 +18,10 @@ import {
   normalizeMoves,
   movesToLog,
   roomToMatchView,
-} from "./shared/online-core.js?v=k39";
+  seatOccupied,
+} from "./shared/online-core.js?v=k40";
 import { normalizeChatMedia, mountChatMedia, disposeChatMedia } from "./shared/kira-media.js?v=k1";
-import { normalizeLobbyMedia, mountLobbyMedia, disposeLobbyMedia } from "./lobby-media.js?v=k39";
+import { normalizeLobbyMedia, mountLobbyMedia, disposeLobbyMedia } from "./lobby-media.js?v=k40";
 import { emptyLogText } from "./shared/match-render.js?v=k19";
 
 /** 座位显示顺序：从自己的座位起环绕，结构与对端对称；观战/无座位按服务端顺序。 */
@@ -79,12 +80,12 @@ export function roomMatch(room, { log = null, logNext = null, logTruncated = nul
   const rawSeats = Array.isArray(room.seats) ? room.seats : [];
   const seats = waiting
     ? waitingSeats(room)
-    : base.seats.map((seat, index) => ({
-      ...seat,
-      seat: index,
-      // 权威头像地址挂在 seat 上，渲染器的 avatars 覆盖只读它，不猜身份。
-      person: (rawSeats[index] && rawSeats[index].person) || null,
-    }));
+    : base.seats.map((seat, index) => {
+      const row = rawSeats[index];
+      // The mirrored view exposes name and kind, but not the profile used for avatars.
+      const driving = row.driver && room.seat !== row.seat && String(row.driver.display || "").trim();
+      return { ...seat, seat: index, person: (driving ? row.driver : row.person) || null };
+    });
   // 走子记录：调用方显式传入优先，其次读调用方写回房间的字段（契约 ②：
   // 「写回 room.log / logNext / logTruncated」，任何走 roomToMatchView 的地方都拿得到）。
   const rows = Array.isArray(log) ? log : Array.isArray(room.log) ? room.log : [];
@@ -120,11 +121,12 @@ function waitingSeats(room) {
     const chair = chairs.find((row) => row && row.seat === i) || null;
     const occ = occupants.find((row) => row && row.seat === i) || null;
     const person = (chair && chair.person) || (occ && occ.profile) || null;
+    const joined = seatOccupied(chair) || !!occ;
     seats.push({
       seat: i,
       kind: person && person.kind === "agent" ? "ai" : "human",
-      name: person ? person.display : "",
-      joined: !!person,
+      name: person ? person.display : joined ? `座位 ${i + 1}` : "",
+      joined,
       ready: !!((chair && chair.ready) || (occ && occ.ready)),
       person,
     });
@@ -135,8 +137,8 @@ function waitingSeats(room) {
     seats.push({
       seat: seats.length,
       kind: person && person.kind === "agent" ? "ai" : "human",
-      name: person ? person.display : "",
-      joined: !!person,
+      name: person ? person.display : `座位 ${seats.length + 1}`,
+      joined: !!occ,
       ready: !!(occ && occ.ready),
       person,
       pending: true,

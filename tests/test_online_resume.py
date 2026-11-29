@@ -1,0 +1,293 @@
+"""Subscription intent survives a host restart; the authority still rules.
+
+The resume record is advisory: these tests pin that a fresh link re-subscribes
+to the recorded room/spectator selection and delegation, and that a denied
+recorded room drops back to the lobby and clears the record instead of
+looping or resurrecting stale state.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from aiohttp import WSMsgType
+
+from online import EgressPolicy, OnlineLink, _read_resume
+
+ROOM = "a" * 16
+HUMAN = "id_" + "h" * 22
+AGENT = "id_" + "a" * 22
+OTHER = "id_" + "o" * 22
+
+
+def envelope(typ, payload, *, room=None, seq=None, rid=None):
+    frame = {"v": 1, "type": typ, "payload": payload}
+    if room is not None:
+        frame["room"] = room
+    if rid is not None:
+        frame["rid"] = rid
+    if seq is not None:
+        frame["seq"] = seq
+    return frame
+
+
+def lobby_state():
+    return envelope("lobby.state", {"rooms": [], "roster": [], "events": [], "seq": 1}, seq=1)
+
+
+def welcome(uid):
+    return envelope("welcome", {"identity_id": uid, "resume_token": "r" * 32})
+
+
+def player_view(*, delegate=False):
+    return envelope("room.state", {
+        "room_id": ROOM, "status": "playing", "viewer_role": "player", "seat": 0,
+        "chair_epoch": 7, "version": 3, "host_identity": HUMAN,
+        **({"delegate": True} if delegate else {}),
+        "chairs": [
+            {"seat": 0, "occupied": True, "ready": True,
+             "profile": {"identity_id": HUMAN, "kind": "human", "display": "Human"}},
+            {"seat": 1, "occupied": True, "ready": True,
+             "profile": {"identity_id": OTHER, "kind": "human", "display": "Other"}},
+        ],
+        "turn": {"seat": 0, "turn_id": 4, "deadline": time.time() + 60, "phase": "active"},
+        "view": {"kind": "gomoku", "size": 15, "cells": [], "moves": 4, "you": 1},
+    }, room=ROOM, seq=5)
+
+
+def spectator_view():
+    return envelope("room.state", {
+        "room_id": ROOM, "status": "playing", "viewer_role": "spectator",
+        "version": 3,
+        "chairs": [{"seat": 0, "occupied": True, "ready": True, "delegated": True,
+                    "profile": {"identity_id": HUMAN, "kind": "human", "display": "Human"},
+                    "delegate_profile": {"identity_id": AGENT, "kind": "agent", "display": "Agent"}},
+                   {"seat": 1, "occupied": True, "ready": True}],
+        "turn": {"seat": 0, "turn_id": 4, "deadline": time.time() + 60, "phase": "active"},
+        "view": {"kind": "gomoku", "size": 15, "cells": [], "moves": 4},
+    }, room=ROOM, seq=6)
+
+
+class FakeSocket:
+    def __init__(self, uid, frames):
+        self.uid = uid
+        self._frames = list(frames)
+        self.sent = []
+        self.closed = False
+        self._idle = asyncio.Event()
+
+    async def send_json(self, frame):
+        self.sent.append(frame)
+
+    async def receive(self, timeout=None):
+        if not self._frames:
+            raise asyncio.TimeoutError
+        return SimpleNamespace(type=WSMsgType.TEXT, data=json.dumps(self._frames.pop(0)))
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._frames:
+            return SimpleNamespace(type=WSMsgType.TEXT, data=json.dumps(self._frames.pop(0)))
+        await self._idle.wait()
+        raise StopAsyncIteration
+
+    async def close(self):
+        self.closed = True
+
+
+class FakeTransport:
+    origin = "https://authority.example"
+
+    def __init__(self, sockets):
+        self.sockets = {kind: (list(sock) if isinstance(sock, (list, tuple)) else [sock])
+                        for kind, sock in sockets.items()}
+
+    async def json(self, path, token, *, body=None, rid=None, query=None):
+        return {}
+
+    async def socket(self, ticket):
+        kind = "human" if "human" in ticket else "agent"
+        queue = self.sockets[kind]
+        return queue[0] if len(queue) == 1 else queue.pop(0)
+
+    async def close(self):
+        return None
+
+
+async def wait_for(check, timeout=5):
+    async def _wait():
+        while not (result := check()):
+            await asyncio.sleep(0.01)
+        return result
+    return await asyncio.wait_for(_wait(), timeout)
+
+
+def start_link(tmp_path, monkeypatch, resume, sockets):
+    from online import _Install
+
+    install = _Install("https://authority.example", "install:" + "i" * 22,
+                       {"human": HUMAN, "agent": AGENT}, "ghn_" + "n" * 43)
+    install.persist(tmp_path / "online-install.json")
+    (tmp_path / "online-resume.json").write_text(json.dumps(resume), encoding="utf-8")
+    link = OnlineLink(tmp_path, EgressPolicy(dev_loopback=True))
+    transport = FakeTransport(sockets)
+
+    async def fake_request(role, path, **kwargs):
+        await asyncio.sleep(0)
+        return {"ticket": "ght_" + (role.kind * 9)[:43]}
+
+    monkeypatch.setattr(link, "_request", fake_request)
+    return link, transport
+
+
+async def activate(link, transport):
+    await link.start()
+    link._transport = transport
+
+
+@pytest.mark.asyncio
+async def test_restart_resubscribes_rooms_and_delegation(tmp_path, monkeypatch):
+    human = FakeSocket(HUMAN, [welcome(HUMAN), lobby_state(), player_view(delegate=True)])
+    agent = FakeSocket(AGENT, [welcome(AGENT), player_view(delegate=True)])
+    link, transport = start_link(tmp_path, monkeypatch,
+                                  {"rooms": {"human": ROOM, "agent": ROOM},
+                                   "delegation": [ROOM, 0, 7]},
+                                  {"human": human, "agent": agent})
+    try:
+        await activate(link, transport)
+        for socket in (human, agent):
+            await wait_for(lambda s=socket: any(f["type"] == "room.subscribe" and f.get("room") == ROOM
+                                                for f in s.sent))
+        assert [f["type"] for f in agent.sent] == ["room.subscribe"]
+        await wait_for(lambda: link.role_view("agent") is not None and link.role_view("human") is not None)
+        assert link._delegation == (ROOM, 0, 7)
+        assert link.role_view("agent")["delegate"] is True
+        assert link.role_view("agent")["seat"] == 0
+        assert link.agent_move_mode(link.role_view("agent")) == "delegate"
+        # The record survives close(): a restart is exactly what it is for.
+        assert (tmp_path / "online-resume.json").is_file()
+    finally:
+        await link.close()
+    assert (tmp_path / "online-resume.json").is_file()
+
+
+@pytest.mark.asyncio
+async def test_clear_bypasses_the_write_retry_cooldown(tmp_path, monkeypatch):
+    """A failed write's retry gate must not swallow a later clear."""
+    link, _ = start_link(tmp_path, monkeypatch, {"rooms": {"human": ROOM}},
+                         {"human": FakeSocket(HUMAN, []), "agent": FakeSocket(AGENT, [])})
+    assert (tmp_path / "online-resume.json").is_file()
+    link._resume_last = {"rooms": {"human": ROOM}}
+    link._resume_retry_at = time.monotonic() + 5.0  # simulate a recent write failure
+    link._remember_resume()
+    assert not (tmp_path / "online-resume.json").exists()
+    assert link._resume == {} and link._resume_last == {"rooms": {}}
+
+
+@pytest.mark.asyncio
+async def test_denied_recorded_room_drops_and_clears_the_record(tmp_path, monkeypatch):
+    denial = envelope("room.error", {"code": "not_in_room"}, room=ROOM)
+    human = FakeSocket(HUMAN, [welcome(HUMAN), lobby_state(), denial, lobby_state()])
+    agent = FakeSocket(AGENT, [welcome(AGENT)])
+    link, transport = start_link(tmp_path, monkeypatch, {"rooms": {"human": ROOM}},
+                                  {"human": human, "agent": agent})
+    try:
+        await activate(link, transport)
+        await wait_for(lambda: any(f["type"] == "room.subscribe" and f.get("room") == ROOM for f in human.sent))
+        await wait_for(lambda: link.role_view("human") is None)
+        await wait_for(lambda: not (tmp_path / "online-resume.json").exists())
+        # The agent never inherited the human's stale selection.
+        assert not any(f["type"] == "room.subscribe" for f in agent.sent)
+        # A same-process reconnect must not resurrect the denied selection:
+        # the in-memory intent was cleared together with the record.
+        human2 = FakeSocket(HUMAN, [welcome(HUMAN), lobby_state()])
+        transport.sockets["human"].append(human2)
+        human.closed = True
+        human._idle.set()
+        await wait_for(lambda: human2.sent and human2.sent[0]["type"] == "lobby.subscribe")
+        await asyncio.sleep(0.2)
+        assert not any(f["type"] == "room.subscribe" for f in human2.sent)
+    finally:
+        await link.close()
+
+
+@pytest.mark.asyncio
+async def test_restart_resumes_spectating_when_no_room_is_recorded(tmp_path, monkeypatch):
+    human = FakeSocket(HUMAN, [welcome(HUMAN), lobby_state(), spectator_view()])
+    agent = FakeSocket(AGENT, [welcome(AGENT)])
+    link, transport = start_link(tmp_path, monkeypatch, {"spectator": ROOM},
+                                  {"human": human, "agent": agent})
+    try:
+        await activate(link, transport)
+        await wait_for(lambda: any(f["type"] == "spectate.subscribe" and f.get("room") == ROOM
+                                   for f in human.sent))
+        await wait_for(lambda: link.state()["spectator_room"] is not None)
+        assert link.state()["spectator_room"]["room_id"] == ROOM
+        assert link.state()["spectator_room"]["chairs"][0] == {
+            "seat": 0, "occupied": True, "ready": True, "delegated": True,
+        }
+    finally:
+        await link.close()
+    assert _read_resume(tmp_path / "online-resume.json") == {"spectator": ROOM}
+
+
+@pytest.mark.asyncio
+async def test_logout_clears_the_resume_record(tmp_path, monkeypatch):
+    human = FakeSocket(HUMAN, [welcome(HUMAN), lobby_state(), player_view()])
+    agent = FakeSocket(AGENT, [welcome(AGENT)])
+    link, transport = start_link(tmp_path, monkeypatch, {"rooms": {"human": ROOM, "agent": ROOM}},
+                                  {"human": human, "agent": agent})
+    try:
+        await activate(link, transport)
+        await wait_for(lambda: link.role_view("human") is not None)
+        await link.logout()
+        assert not (tmp_path / "online-resume.json").exists()
+        assert link._resume == {}
+    finally:
+        await link.close()
+
+
+async def test_logout_does_not_depend_on_removing_the_advisory_record(tmp_path, monkeypatch):
+    human = FakeSocket(HUMAN, [welcome(HUMAN), lobby_state(), player_view()])
+    agent = FakeSocket(AGENT, [welcome(AGENT)])
+    link, transport = start_link(tmp_path, monkeypatch, {"rooms": {"human": ROOM}},
+                                 {"human": human, "agent": agent})
+    unlink = Path.unlink
+
+    def fail_resume_unlink(path, *args, **kwargs):
+        if path == tmp_path / "online-resume.json":
+            raise PermissionError
+        return unlink(path, *args, **kwargs)
+
+    try:
+        await activate(link, transport)
+        await wait_for(lambda: link.role_view("human") is not None)
+        monkeypatch.setattr(Path, "unlink", fail_resume_unlink)
+        await link.logout()
+        assert not (tmp_path / "online-install.json").exists()
+        assert (tmp_path / "online-resume.json").is_file()
+    finally:
+        await link.close()
+
+
+def test_corrupt_resume_degrades_to_no_intent(tmp_path):
+    path = tmp_path / "online-resume.json"
+    path.write_text("{not json", encoding="utf-8")
+    assert _read_resume(path) == {}
+    path.write_text(json.dumps({"rooms": {"human": "nope", "agent": ROOM}, "spectator": 7,
+                                "delegation": [ROOM, "0", 7]}), encoding="utf-8")
+    assert _read_resume(path) == {"rooms": {"agent": ROOM}}
+
+
+def test_oversized_resume_is_ignored(tmp_path):
+    path = tmp_path / "online-resume.json"
+    path.write_text(json.dumps({"spectator": ROOM, "padding": "猫" * 24000}, ensure_ascii=False),
+                    encoding="utf-8")
+    assert _read_resume(path) == {}

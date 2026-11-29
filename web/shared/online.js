@@ -839,6 +839,12 @@ export function seatLabel(kind, seat) {
   return `第 ${seat + 1} 席`;
 }
 
+/** 整排座位名（在线房间投影用）：没有登记的棋种返回空数组，调用方自行兜底。 */
+export function seatLabels(kind) {
+  const named = SEAT_LABEL[String(kind || "").trim()];
+  return named ? [...named] : [];
+}
+
 /**
  * 同一局两个浏览器端看到的座位顺序：从本人座位起环绕一圈。
  * 结构因此完全对称（自己永远在同一个位置），只有座号在镜像。
@@ -856,6 +862,9 @@ export function seatsFromViewer(room) {
 /**
  * 房间帧签名：轮询拿到一帧后先比它，未变化就不重渲染。
  * 只覆盖「一改就得重画」的可见字段；clock/倒计时不参与（由单独的 ticker 改文字）。
+ * seq 与 turn.phase 也不参与：它们在没有可见变化的帧里也会变（权威的阶段
+ * 推进、deadline 延展、重订阅的同内容快照），留着会让整块舞台 DOM 无意义
+ * 重建——画布宿主被搬来搬去、无限循环动画从头播，表现为棋盘「闪动」。
  */
 export function roomFrameKey(room) {
   if (!room || !room.id) return "";
@@ -863,7 +872,7 @@ export function roomFrameKey(room) {
     row.seat, row.occupied ? 1 : 0, row.ready ? 1 : 0,
     row.person ? row.person.identity_id : "", row.person ? row.person.avatar_url : "",
   ]);
-  const turn = room.turn ? [room.turn.seat, room.turn.turnId, room.turn.phase] : null;
+  const turn = room.turn ? [room.turn.seat, room.turn.turnId] : null;
   const roster = (room.participants || []).map((p) => p && p.identity_id);
   const occupants = (room.occupants || []).map((row) => [
     row.identity_id, row.seat, row.ready ? 1 : 0,
@@ -873,7 +882,7 @@ export function roomFrameKey(room) {
   const transfer = room.seatTransfer ? [room.seatTransfer.owner, room.seatTransfer.expectedVersion] : null;
   const takeover = room.takeover ? [room.takeover.seat, room.takeover.expectedChairEpoch] : null;
   return JSON.stringify([
-    room.id, room.kind, room.status, room.version, room.seq, room.viewerRole,
+    room.id, room.kind, room.status, room.version, room.viewerRole,
     room.seat, room.chairEpoch, room.host, room.delegated ? 1 : 0,
     room.roomVersion, occupants, transfer, takeover, room.takeoverAvailable ? 1 : 0,
     turn, room.chatSeq, (room.chat || []).length, room.outcome, seats, roster, notice,
@@ -904,9 +913,22 @@ function roomSeats(raw) {
       seat: Number.isInteger(chair.seat) ? chair.seat : null,
       occupied: chair.occupied === true,
       ready: chair.ready === true,
+      delegated: chair.delegated === true,
+      // 谁在驱动这一席：对手委托给其本机 AI 时，服务端下发 agent 的公开
+      // profile；观战投影按契约只有 delegated 标志、没有身份。
+      // 空/畸形 delegate_profile 不能变成空白驱动者卡片：回退到占席者。
+      driver: chair.delegate_profile && typeof chair.delegate_profile === "object"
+        && String(chair.delegate_profile.display || "").trim()
+        ? normalizePerson(chair.delegate_profile) : null,
       person: chair.profile ? normalizePerson(chair.profile) : null,
     }))
     .filter((row) => row.seat !== null);
+}
+
+/** 座位是否有人：投影给了 profile 就认人；观战投影按契约匿名（playing 房
+ *  的 chairs 不带 profile），此时 occupied 是唯一证据，绝不能渲染成空位。 */
+export function seatOccupied(row) {
+  return !!row && (row.occupied === true || !!row.person);
 }
 
 /** 服务端 `chat` 帧 → `{events, seq, truncated}`（兼容裸数组与旧 messages 字段）。 */
@@ -1217,19 +1239,28 @@ export function waitingReadinessKira(room, { myId = "", admitted = false, specta
  */
 export function roomToMatchView(room) {
   if (!room) return null;
-  const seats = room.seats.map((row) => ({
-    kind: row.person && row.person.kind === "agent" ? "ai" : "human",
-    name: row.person ? row.person.display : `座位 ${row.seat + 1}`,
-    joined: !!row.person,
-    ready: row.ready,
-  }));
+  const seats = room.seats.map((row) => {
+    // 对手把座位委托给其本机 AI 时，名字/阵营跟驱动者走；本方座位保持
+    // 占席者本人 + 代下 pill，不让驱动者抢名字（「你」pill 也还在）。
+    // driver 的 display 为空时回退，避免空白/未命名对手卡。
+    const driving = row.driver && room.seat !== row.seat && String(row.driver.display || "").trim();
+    const shown = driving ? row.driver : row.person;
+    return {
+      kind: shown && shown.kind === "agent" ? "ai" : "human",
+      name: shown ? shown.display : `座位 ${row.seat + 1}`,
+      joined: seatOccupied(row),
+      ready: row.ready,
+    };
+  });
   return {
     id: room.id,
     kind: room.kind,
     version: room.version,
     me: room.seat === null ? null : room.seat,
     seats,
-    labels: [],
+    // 棋色座位名必须跟引擎同序（国际象棋 seat0 是白方）：缺省时 mode.js 的
+    // 兜底按黑方在前，会把在线象棋座位卡的黑白标贴反。
+    labels: seatLabels(room.kind),
     mode_options: {},
     supports_levels: false,
     status: {

@@ -47,19 +47,41 @@ class OnlineRoom:
         state = state_from_public_view(module.kind, view, seat) if module else None
         if state is None:
             return False
-        total = module.players.default
+        chairs = snapshot.get("chairs") or []
+        total = max(module.players.default, seat + 1)
+        for row in chairs:
+            index = row.get("seat") if isinstance(row, dict) else None
+            if type(index) is int and 0 <= index < module.players.max:
+                # An occupied chair can be anonymous or beyond a partial view's count.
+                total = max(total, index + 1)
         for key in ("handCounts", "counts", "players"):
             if isinstance(view.get(key), list):
-                total = len(view[key])
+                total = max(total, len(view[key]))
                 break
-        total = max(total, seat + 1)
         seats = [SeatInfo(kind="human", name=f"座位{i}", token="") for i in range(total)]
-        for row in [*(snapshot.get("chairs") or []), *(snapshot.get("occupants") or [])]:
-            index, profile = row.get("seat"), row.get("profile") or {}
-            if type(index) is int and 0 <= index < total:
-                seats[index].name = str(profile.get("display") or seats[index].name)
         self.mode = self.owner.link.agent_move_mode(snapshot)
         seats[seat].kind = "human" if self.mode == "delegate" else "ai"
+        # Use the opponent's driver even when occupants repeats the same seat.
+        # Our own delegated seat still represents its occupant, not our agent.
+        drivers: dict[int, dict] = {}
+        for row in chairs:
+            if not isinstance(row, dict):
+                continue
+            index, driver = row.get("seat"), row.get("delegate_profile")
+            if (type(index) is int and index != seat and isinstance(driver, dict)
+                    and str(driver.get("display") or "").strip()):
+                drivers[index] = driver
+        for row in [*chairs, *(snapshot.get("occupants") or [])]:
+            if not isinstance(row, dict):
+                continue
+            index = row.get("seat")
+            if type(index) is int and 0 <= index < total:
+                profile = row.get("profile")
+                shown = drivers.get(index) or (profile if isinstance(profile, dict) else {})
+                seats[index].name = str(shown.get("display") or seats[index].name)
+                kind = shown.get("kind")
+                if kind is not None or (index != seat and shown):
+                    seats[index].kind = "ai" if kind == "agent" else "human"
         now = int(time.time() * 1000)
         self.match = Match(id=self.room_id, kind=module.kind, created_at=now, updated_at=now,
                            version=snapshot["version"], seats=seats, state=state,
