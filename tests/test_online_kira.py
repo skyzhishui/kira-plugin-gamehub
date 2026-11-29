@@ -21,7 +21,13 @@ from test_online_link import _wait_for, authority
 @pytest.fixture
 def kira(monkeypatch):
     root = Path(__file__).resolve().parents[1]
-    if importlib.util.find_spec("core.plugin.plugin_context") is None:
+    try:
+        found = importlib.util.find_spec("core.plugin.plugin_context") is not None
+    except ModuleNotFoundError:
+        # find_spec imports the parent package first; when the Kira checkout is
+        # absent `core` is unimportable and it raises instead of returning None.
+        found = False
+    if not found:
         pytest.skip("Kira host checkout required")
     monkeypatch.setenv("JWT_SECRET", secrets.token_hex(32))
     pytest.importorskip("webui.plugin_bindings")
