@@ -61,13 +61,15 @@ class OnlineRoom:
         self.mode = self.owner.link.agent_move_mode(snapshot)
         seats[seat].kind = "human" if self.mode == "delegate" else "ai"
         now = int(time.time() * 1000)
-        previous_log = self.match.log if self.match is not None else []
         self.match = Match(id=self.room_id, kind=module.kind, created_at=now, updated_at=now,
                            version=snapshot["version"], seats=seats, state=state,
                            mode_options=({"mode": "bot", "role": "teammate", "driver": "bot", "delegation": True}
                                          if self.mode == "delegate" else
                                          {"mode": "nori", "role": "opponent", "driver": "turn", "nori_seat": seat}))
-        self.match.log = list(previous_log)
+        # 在线房间不带走子日志：权威只发结构化 view（投影白名单里没有 log 数组），
+        # 所以 match.log 恒为空、move_count 恒为 0，两端一致因而判定始终通过。
+        # 本回合真正的 CAS 是 fence（turn_id/chair_epoch/version）+ _applied/_pending；
+        # 局面本身完全以 view 为准，不依赖日志重建。
         turn = snapshot.get("turn") or {}
         deadline = turn.get("deadline")
         valid = (snapshot.get("status") == "playing" and self.mode is not None
@@ -96,7 +98,10 @@ class OnlineRoom:
     async def apply_ai_move(self, seat, move, *, expected_move_count=None, say=None, persist_say=False):
         async with self._write_lock:
             snap = await self.turn_snapshot(seat)
-            if not snap["active"] or expected_move_count != snap["move_count"]:
+            # None 表示调用方不带计数（与 room.GameRoom 同口径）：此时只由 fence
+            # （active 已校验 turn_id/chair_epoch/version）+ _applied/_pending 兜 CAS。
+            if not snap["active"] or (expected_move_count is not None
+                                      and expected_move_count != snap["move_count"]):
                 return None, "局面已经变化"
             fence = self.fence
             if fence == self._applied:
