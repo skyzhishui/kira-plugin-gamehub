@@ -30,7 +30,8 @@ def _build_event(
     if adapter is None:
         raise RuntimeError("Game Hub adapter is unavailable")
     now = int(time.time())
-    supported = ["text", "at", "reply", "img", "record", "sticker"] if group_id == "lobby" else ["text"]
+    supported = (["text", "at", "reply", "img", "record", "sticker"]
+                 if group_id == "lobby" or group_id.startswith("onlineroom-") else ["text"])
     return KiraMessageEvent(
         adapter=adapter.info, supported_elements=supported, timestamp=now,
         message=KiraIMMessage(
@@ -150,13 +151,22 @@ async def route_group_message(plugin, event):
     flushes only events with the same match scope; unscoped triggers form their
     own batches.
     """
-    if str(event.session) != GAME_SID:
+    sid = str(event.session)
+    online = sid.startswith("gamehub:gm:onlineroom-")
+    if sid != GAME_SID and not online:
         return
     extra = event.extra or {}
     from .remote_chat import remote_scope
 
     scope = remote_scope(event)
     if scope is not None:
+        if online and event.is_notice:
+            bridge = getattr(plugin, "_online_chat", None)
+            if bridge is not None and bridge.is_live(scope):
+                event.flush(force=True, filter_fn=lambda item: remote_scope(item) == scope)
+            else:
+                event.stop()
+            return
         message = event.message
         sender = getattr(message.sender, "user_id", None)
         if (extra.get("gamehub_role") != "player" or event.is_notice

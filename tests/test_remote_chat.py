@@ -532,6 +532,7 @@ def _room_link(tmp_path, *, status="playing"):
 def _room_publish_bridge(link):
     plugin = _Plugin(link)
     plugin.ctx = SimpleNamespace(event_bus=SimpleNamespace(publish=AsyncMock()),
+                                 db=SimpleNamespace(save_chat_session=AsyncMock()),
                                  adapter_mgr=SimpleNamespace(get_adapter=lambda _: SimpleNamespace(info=adapter_info())))
     plugin._online_chat = OnlineChat(plugin)
     return plugin, plugin._online_chat, plugin.ctx.event_bus.publish
@@ -555,6 +556,7 @@ async def test_accepted_room_chat_only_forces_reply_during_play(tmp_path, status
     publish.assert_awaited_once()
     event = publish.await_args.args[0]
     assert event.extra["gamehub_role"] == "player"
+    assert str(event.session) == "gamehub:gm:onlineroom-" + _ROOM
     assert event.is_mentioned is force_reply
     assert event.message.chain[0].text == text
 

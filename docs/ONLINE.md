@@ -57,11 +57,11 @@
 
 ## 在线走子决策
 
-- 提示与本地对局共用同一套局面渲染：服务端视图重建成本地局面后再交给模型，席位名取房间里的真实显示名（拿不到就用「座位N」），只带最近 3 条公开聊天文本。重建失败时退回旧的原始 JSON 提示并记一条 `degraded_prompt` 警告，不会因此丢掉这一手。
-- 一手棋的预算：离服务端回合截止留 3 秒余量、给规则兜底再留 5 秒；剩余预算不足 4 秒时不再调模型。一个回合最多 4 次模型调用（含纠错与阶段重试）。
-- 模型超时只换下一个已配置的模型，不会因此放弃整手；所有模型都没给出合法动作、或模型报错时，用插件自带的规则 bot 按最新局面补一手（搜索有时间上限）。
-- 重试只看回合本身（`turn_id` / 座位代数 / 版本），阶段推进不算新回合：同一回合已经决策过（哪怕没写出任何动作）、或正在决策时不会重复决策；只有回合阶段前进、或服务端延长了回合时间并重新够出预算时才会再试。已经发出但没收到回执的提交会用同一个请求号和同一个动作重放，靠服务端幂等判重，不重新选招。回合结束、服务端判定本回合已不属于本栅栏（CAS 失效）、请求号冲突、代打链路断开都直接归类，不重试；剩余时间不足只是把这一手交给服务端，回合时间被延长后同一回合仍会重新评估。
-- 每一次未落子的回合都会在日志里留一条带分类的警告（如 `skip_expired`、`reconstruct_failed`、`illegal_exhausted`、`fence_lost`）；日志只写分类、座位和阶段，不含局面、暗牌或动作内容。兜底动作被永久判非法通常意味着插件引擎落后于服务端。
+- 每个在线房间使用同一 GameHub 适配器下的独立 `gamehub:gm:onlineroom-<room_id>` 会话；与本地 `gamehub:gm:room` 和大厅历史隔离，不新增适配器。
+- 一套安装在同一个房间至多占一席：玩家入席时主 AI 不占座、只走普通房间聊天（本地队友语义）；主 AI 入席时玩家观战、由主 AI 走子（本地代下语义）。主 AI 进入等待房自动准备；它作为房主时在凑齐可开局成员后自动开局，写操作仍由权威服务复核。
+- 自己席位与受托人类席位统一调用现有 `TurnDirector`：行动通知 → 主 AI 管线 → 本回合 `play_<room_id>` → 服务端落子。通知、上下文、工具与主 AI 人设/记忆沿用本地实现，没有在线专用模型调用或提示词。
+- 主 AI 的正文与可用非文本消息由现有 GameHub 回复通道发送为在线房间聊天。局面只读服务端席位投影，动作只提交给服务端，不创建或持久化另一盘本地对局。
+- 回合权限仍由服务端的 `turn_id`、座位代数与版本核验；旧授权失效，重复快照不重复通知，未确认动作重试复用同一请求号。已移除旧的独立在线决策循环及其专用预算/提示词。
 
 ## 测试
 
@@ -69,8 +69,8 @@
 # 宿主与在线专项（需要真实服务端检出）
 GAMEHUB_SERVER_CHECKOUT=/path/to/gamehub-server PYTHONPATH=/path/to/KiraAI \
   pytest -q tests/test_online_link.py tests/test_online_kira.py tests/test_online_chat.py tests/test_remote_chat.py
-# 在线走子提示/预算/兜底/重试栅栏（纯本地夹具，不需要服务端检出）
-pytest -q tests/test_remote_fallback.py
+# 在线会话复用本地行动机制
+pytest -q tests/test_online_room_turns.py tests/test_turn_director.py tests/test_turn_tag.py
 cd web && node --test        # 前端单元
 node tests/chrome-online.mjs      # 首页在线流程的 Chrome 模拟（在 web/ 下运行）
 node tests/chrome-lobby-media.mjs # 大厅图片解码、点击后语音播放及请求头检查

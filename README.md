@@ -37,7 +37,7 @@ The plugin then appears in the WebUI sidebar as **游戏中心 / Game Hub**.
 | `talk.py` / `notice_judge.py` | Table talk and the local key-event judge (no external judge) |
 | `tools.py` / `tools_turn.py` | Chat tools and request-scoped turn tools |
 | `host/` | KiraAI integration: runtime, store, notices, prompt, WebUI routes and spectator listener |
-| `online.py` / `remote_agent.py` | Online lobby client: fixed-token enrollment, two role sessions, room/chat capabilities, and the paired AI's own-seat remote play |
+| `online.py` / `online_room.py` | Online transport and independent room sessions; action notices, main AI and play tools share the local director |
 | `host/online_web.py` / `host/remote_chat.py` | Authenticated `/online` WebUI facade and the bridge of accepted local speech into Kira's chat pipeline |
 | `adapter/` | The internal `gamehub` IM adapter backing the shared `gamehub:gm:room` group |
 | `web/` | The lobby and match pages (native ESM, no build step) |

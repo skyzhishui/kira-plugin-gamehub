@@ -92,7 +92,7 @@ async def send_notice(plugin: Any, sid: str, text: str, *, match_id: str = "") -
 
     try:
         chain = MessageChain([Text(body)])
-        if match_id and sid == GAME_SID:
+        if match_id and (sid == GAME_SID or sid.startswith("gamehub:gm:onlineroom-")):
             await _publish_game_notice(plugin, body, session, match_id)
         else:
             await publish(session, chain, is_mentioned=True)
@@ -112,5 +112,13 @@ async def _publish_game_notice(plugin: Any, body: str, session: Any, match_id: s
     from .group_chat import build_notice_event
 
     event = await build_notice_event(plugin, body, match_id=match_id)
+    if str(session).startswith("gamehub:gm:onlineroom-"):
+        from .remote_chat import RoomScope, _SCOPE_KEY
+
+        link = plugin.online_link
+        generation = link.agent_room_chat_scope(match_id) or link.room_chat_scope(match_id)
+        event.message.group.group_id = "onlineroom-" + match_id
+        event.supported_elements = ["text", "at", "reply", "img", "record", "sticker"]
+        event.extra[_SCOPE_KEY] = RoomScope(match_id, generation)
     event.session = session
     await plugin.ctx.event_bus.publish(event)

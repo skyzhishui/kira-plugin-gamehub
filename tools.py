@@ -414,7 +414,9 @@ async def _bound_state_text(plugin: Any, bound: dict[str, Any], event: Any) -> s
     rooms = plugin.rooms
     match_id = str(bound.get("match_id") or "")
     loader = getattr(rooms, "get_or_load", None)
-    room = await loader(match_id) if callable(loader) else None
+    director = getattr(plugin, "_director", None)
+    grant = director.grant_of(match_id) if director else None
+    room = getattr(grant, "room", None) or (await loader(match_id) if callable(loader) else None)
     if room is None:
         return "通知回合绑定的对局不存在或已结束。"
     match = room.match

@@ -50,9 +50,7 @@ def remote_scope(item) -> RoomScope | None:
 
 def bypass_game_hooks(event) -> bool:
     sid = str(getattr(event, "sid", "") or "")
-    if sid == LOBBY_SID:
-        return True
-    return sid == GAME_SID and any(remote_scope(m) is not None for m in (getattr(event, "messages", None) or [event]))
+    return sid == LOBBY_SID
 
 
 def _reply_scope(batch) -> RoomScope | None:
@@ -103,10 +101,11 @@ class OnlineChat:
         self._room_pending: set[tuple] = set()
         self._room_media_writes: OrderedDict[tuple, tuple[ref, LobbyMediaWrite, str, tuple[str, bytes]]] = OrderedDict()
         self._terminal_lock = asyncio.Lock()
+        self._sessions = set()
 
     def is_live(self, scope: RoomScope) -> bool:
         link = getattr(self._plugin, "online_link", None)
-        return link is not None and link.room_chat_scope(scope.room) == scope.generation
+        return link is not None and scope.generation in (link.room_chat_scope(scope.room), link.agent_room_chat_scope(scope.room))
 
     def room_playing(self, scope: RoomScope) -> bool:
         link = getattr(self._plugin, "online_link", None)
@@ -256,7 +255,12 @@ class OnlineChat:
         from .group_chat import _build_event
 
         try:
-            event = _build_event(self._plugin, PAGE_USER_ID, "Admin", text, role="player", mentioned=mentioned)
+            from .session import ensure_online_room_session
+            if scope.room not in self._sessions:
+                await ensure_online_room_session(self._plugin.ctx, scope.room)
+                self._sessions.add(scope.room)
+            event = _build_event(self._plugin, PAGE_USER_ID, "Admin", text, role="player", mentioned=mentioned,
+                                 group_id="onlineroom-" + scope.room, match_id=scope.room)
             event.extra[_SCOPE_KEY] = scope
             await self._plugin.ctx.event_bus.publish(event)
             return True
@@ -303,7 +307,7 @@ class OnlineChat:
 
     async def delivered(self, batch, action) -> None:
         sid = str(getattr(batch, "sid", "") or "")
-        if sid not in (GAME_SID, LOBBY_SID) or not self._enabled():
+        if (sid not in (GAME_SID, LOBBY_SID) and not sid.startswith("gamehub:gm:onlineroom-")) or not self._enabled():
             return
         from core.chat.message_elements import Image, Record, Sticker, Text
         from core.plugin import logger
@@ -319,7 +323,7 @@ class OnlineChat:
         if link is None or (text and not link.safe_chat_text(text)):
             return
         try:
-            if sid == GAME_SID:
+            if sid == GAME_SID or sid.startswith("gamehub:gm:onlineroom-"):
                 scope = _reply_scope(batch)
                 if scope is None or not self.is_live(scope):
                     return

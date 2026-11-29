@@ -1933,9 +1933,8 @@ class OnlineLink:
     async def _agent_action(self, role: _Role, room: str, payload: dict, rid: str,
                             on_dispatch: Callable[[], None] | None) -> dict:
         # A local recheck is not the authority's answer: it reports ``fence_lost``
-        # so the caller can tell "we never wrote" (soft: no attempt consumed)
-        # from the server's own stale_turn, which is terminal (§9 D3,
-        # remote_agent.py _SEND_OUTCOMES).
+        # so the room can distinguish a refused local send from a stale
+        # action rejected by the authority.
         def fresh_mode() -> str:
             current = self._current_room(role)
             turn = current.get("turn") if current is not None else None

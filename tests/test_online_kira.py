@@ -21,7 +21,7 @@ from test_online_link import _wait_for, authority
 @pytest.fixture
 def kira(monkeypatch):
     root = Path(__file__).resolve().parents[1]
-    if not any((parent / "core/plugin/plugin_context.py").is_file() for parent in root.parents):
+    if importlib.util.find_spec("core.plugin.plugin_context") is None:
         pytest.skip("Kira host checkout required")
     monkeypatch.setenv("JWT_SECRET", secrets.token_hex(32))
     pytest.importorskip("webui.plugin_bindings")
@@ -177,13 +177,10 @@ async def test_host_auth_write_gate_and_request_contract(kira, tmp_path, monkeyp
             await check("login", 400, "invalid_request", content="{}")
             await check("command", 400, "invalid_request", json={"type": "room.action", "kind": "agent"})
             agent = plugin._online_agent
-            monkeypatch.setattr(agent, "_waiting_room", lambda: "abcdefghijklmnop")
-            monkeypatch.setattr(agent._agent, "remote_available", lambda: True)
-
-            async def reject_admission(room):
+            async def reject_admission():
                 raise kira.OnlineError("room_not_joinable", 409)
 
-            monkeypatch.setattr(agent, "_join", reject_admission)
+            monkeypatch.setattr(agent, "join_current_room", reject_admission)
             await check("agent/join", 409, "room_not_joinable", json={})
             app.state.disable_auth = True
             web.cookies.set("kira_token", session("disabled"))
@@ -194,128 +191,11 @@ async def test_host_auth_write_gate_and_request_contract(kira, tmp_path, monkeyp
         await plugin._stop_online()
 
 
-class ScriptedProvider:
-    def __init__(self, choose):
-        self.choose = choose
-        self.calls = []
-
-    async def chat(self, request, *, reasoning_effort):
-        from core.provider import LLMRequest
-
-        assert isinstance(request, LLMRequest)
-        assert request.tool_choice == "auto" and reasoning_effort == "low"
-        assert [msg["role"] for msg in request.messages] == ["system", "user", "user"]
-        # The view arrives as the same seat prompt local play uses (no raw JSON);
-        # read the two facts the script needs back out of that text.
-        prompt = request.messages[-1]["content"]
-        assert "Game online · Gomoku" in prompt and "本席位当前局面（JSON）" not in prompt
-        # ``you`` is the 1-based colour index the gomoku view used to carry; the
-        # script below turns it into the row of the scripted script.
-        seat = int(re.search(r"in seat (\d+)", prompt).group(1))
-        view = {"you": seat + 1,
-                "moves": int(re.search(r"Moves so far: (\d+)", prompt).group(1))}
-        self.calls.append(view)
-        return SimpleNamespace(text_response="discard model text", tool_calls=[{
-            "id": "game-move", "type": "function",
-            "function": {"name": "play", "arguments": json.dumps({"move": self.choose(view)})},
-        }])
-
-
-@pytest.mark.asyncio
-async def test_remote_turn_deduplicates_and_rechecks_projection(tmp_path, monkeypatch):
-    import time
-    from copy import deepcopy
-
-    from online import OnlineLink, _Role
-    from remote_agent import RemoteAgent
-
-    link = OnlineLink(tmp_path)
-    room = "aaaaaaaaaaaaaaaa"
-    role = _Role("agent", "agent-uid", token="bearer", room_id=room, socket=SimpleNamespace(closed=False))
-    link._roles["agent"] = role
-    role.ready.set()
-
-    started, cancelled, dispatched = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    waiting_for_auth = asyncio.Event()
-    decisions, writes = [], []
-
-    async def send(path, token, *, body, rid, query):
-        assert path == f"/v1/rooms/{room}/actions"
-        writes.append(body)
-        dispatched.set()
-        await asyncio.Future()  # The write may have applied even without a reply.
-
-    async def transport():
-        waiting_for_auth.set()
-        return SimpleNamespace(json=send)
-
-    monkeypatch.setattr(link, "_get_transport", transport)
-
-    async def decide(kind, seat, view, submit, **budget):
-        projected = view()
-        assert (kind, seat, projected["you"]) == ("uno", 0, 0)
-        decisions.append(projected["card"])
-        started.set()
-        try:
-            if len(decisions) == 1:
-                await asyncio.Future()
-            else:
-                await submit("draw")
-        except asyncio.CancelledError:
-            assert await submit("draw") == "fence_lost"
-            cancelled.set()
-            raise
-
-    agent = RemoteAgent(link, SimpleNamespace(run_remote=decide))
-    agent.start()
-    try:
-        snapshot = {"room_id": room, "status": "playing", "viewer_role": "player",
-                    "seat": 0, "chair_epoch": 2, "version": 1,
-                    "chairs": [{"seat": 0, "occupied": True, "profile": {"identity_id": role.uid, "kind": "agent"}}],
-                    "view": {"kind": "uno", "you": 0, "card": "old"},
-                    "turn": {"seat": 0, "phase": "active", "turn_id": 7, "deadline": time.time() + 60}}
-        link._set_room(role, {**snapshot, "view": {"kind": "uno", "you": 1}})
-        assert not agent._tasks
-        link._set_room(role, snapshot)
-        await asyncio.wait_for(started.wait(), 1)
-        reminder = deepcopy(snapshot)
-        reminder["turn"]["phase"] = "reminder"
-        link._set_room(role, reminder)
-        assert len(agent._tasks) == 1 and not cancelled.is_set()
-        link._set_room(role, None)
-        await asyncio.wait_for(cancelled.wait(), 1)
-        started.clear()
-        newer = {**snapshot, "version": 2, "view": {**snapshot["view"], "card": "new"}}
-        async with role.token_lock:
-            link._set_room(role, snapshot)
-            await asyncio.wait_for(waiting_for_auth.wait(), 1)
-            assert started.is_set() and decisions == ["old", "old"] and not writes
-            link._set_room(role, newer)
-        await asyncio.wait_for(dispatched.wait(), 1)
-        assert decisions == ["old", "old", "new"]
-        assert writes == [{"seat": 0, "expected_chair_epoch": 2, "turn_id": 7, "expected_version": 2,
-                           "action": {"type": "move", "move": "draw"}}]
-
-        cancelled.clear()
-        link._set_room(role, None)
-        await asyncio.wait_for(cancelled.wait(), 1)
-        started.clear()
-        dispatched.clear()
-        link._set_room(role, newer)
-        # 未确认的写（断线取消了任务）必须在同一 fence 重连后原样 replay：
-        # 同一个 rid + move，不重新决策（服务端按 rid 去重）。
-        await asyncio.wait_for(dispatched.wait(), 1)
-        assert not started.is_set()
-        assert len(writes) == 2 and writes[1] == writes[0]
-    finally:
-        await agent.close()
-    assert not link._callbacks["agent"] and not agent._tasks
-
-
 async def _plugin(kira, tmp_path, monkeypatch, provider):
     monkeypatch.setenv("KIRA_GAMEHUB_ONLINE_DEV_LOOPBACK", "1")
     monkeypatch.setenv("KIRA_GAMEHUB_ONLINE_PRIVATE_ORIGINS", "{}")
     ctx = SimpleNamespace(get_plugin_data_dir=lambda: tmp_path / "injected",
+                          db=SimpleNamespace(save_chat_session=AsyncMock()),
                           get_llm_client=lambda model: provider if model == "test:game" else None)
     plugin = kira.GamehubPlugin(ctx, {"section_ai": {"ai_models": ["missing:primary", "test:game"],
                                                     "game_agent_reasoning_effort": "low"}})
@@ -329,9 +209,34 @@ async def _plugin(kira, tmp_path, monkeypatch, provider):
 async def test_complete_kira_agent_and_browser_gomoku(kira, authority, tmp_path, monkeypatch):
     from httpx import ASGITransport, AsyncClient
 
-    provider = ScriptedProvider(lambda view: f"{'ABCDE'[view['moves'] // 2]}{view['you']}")
-    plugin = await _plugin(kira, tmp_path, monkeypatch, provider)
+    plugin = await _plugin(kira, tmp_path, monkeypatch, None)
     opponent = await _plugin(kira, tmp_path / "opponent", monkeypatch, None)
+    director_module = importlib.import_module(f"{kira.__package__}.director")
+    plugin._director = director_module.TurnDirector(plugin)
+    calls = []
+
+    async def save_session(*args, **kwargs):
+        pass
+
+    plugin.ctx.db = SimpleNamespace(save_chat_session=save_session)
+
+    async def notice(owner, sid, text, *, match_id=""):
+        from core.chat.message_elements import Text
+        from core.chat.message_utils import MessageChain
+        assert sid == "gamehub:gm:onlineroom-" + match_id
+        grant = owner._director.grant_of(match_id)
+        view = owner.online_link.role_view("agent")["view"]
+        calls.append(view)
+        move = f"{'ABCDE'[view['moves'] // 2]}{view['you']}"
+        result = await owner._director.submit_play(match_id, grant.key, move)
+        assert result.ok
+        bridge = importlib.import_module(f"{kira.__package__}.host.remote_chat")
+        scope = bridge.RoomScope(match_id, owner.online_link.agent_room_chat_scope(match_id))
+        batch = SimpleNamespace(sid=sid, extra={bridge._SCOPE_KEY: scope})
+        await owner._online_chat.delivered(batch, MessageChain([Text("轮到我了")]))
+        return True
+
+    monkeypatch.setattr(director_module, "send_notice", notice)
     app, session, url = _bind(kira, plugin)
     other_app, other_session, other_url = _bind(kira, opponent)
     try:
@@ -347,9 +252,9 @@ async def test_complete_kira_agent_and_browser_gomoku(kira, authority, tmp_path,
             await agent.wait_connected(kind="agent")
             room = (await agent.control_agent({"op": "create", "payload": {"kind": "gomoku"}}))["room_id"]
             await link.command("room.join", room=room)
-            await agent.control_agent({"op": "ready", "room": room, "payload": {"ready": True}})
             await link.command("room.ready", room=room, payload={"ready": True})
-            await agent.control_agent({"op": "start", "room": room})
+            # The owner AI auto-readies on create and auto-starts once both seats are ready.
+            await _wait_for(lambda: (agent.role_view("agent") or {}).get("status") == "playing")
             for n in range(4):
                 v = await _wait_for(lambda: (p := link.role_view("human")) and p["turn"] is not None
                                     and p["turn"]["seat"] == p["seat"] and p)
@@ -363,11 +268,12 @@ async def test_complete_kira_agent_and_browser_gomoku(kira, authority, tmp_path,
                 await _wait_for(lambda: link.role_view("human")["version"] > v["version"])
             end = await _wait_for(lambda: (p := link.role_view("human")) and p["status"] == "settled" and p)
             assert end["outcome"] == {"winners": [0]} and end["view"]["moves"] == 9
-            assert [v["moves"] for v in provider.calls] == [0, 2, 4, 6, 8]
-            assert {v["you"] for v in provider.calls} == {1}
-            assert not end.get("chat", {}).get("events") and plugin.rooms is None
+            assert [v["moves"] for v in calls] == [0, 2, 4, 6, 8]
+            assert {v["you"] for v in calls} == {1}
+            assert plugin.rooms is None
     finally:
         await asyncio.gather(plugin._stop_online(), opponent._stop_online())
+        await plugin._director.stop()
 
 
 @pytest.mark.live

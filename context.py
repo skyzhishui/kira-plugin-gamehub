@@ -160,7 +160,10 @@ def build_game_state_context(
     grant = _active_grant(plugin, sid, scope)
     grant_match_id = str(getattr(grant, "match_id", "") or "")
     matched: list[Any] = []
-    for room in _active_rooms(plugin):
+    online_grant_room = getattr(grant, "room", None)
+    rooms = ([online_grant_room] if getattr(online_grant_room, "session_id", None) == sid
+             else _active_rooms(plugin))
+    for room in rooms:
         try:
             if not _room_active(room):
                 continue
@@ -666,6 +669,8 @@ def _sync_notice_target(plugin: Any, room: Any) -> str:
     Only trusts ``plugin.notice_target_session_sync(room) -> str | None``:
     ``None`` / empty / non-string / raising counts as no target.
     """
+    if getattr(room, "session_id", None):
+        return room.session_id
     helper = getattr(plugin, "notice_target_session_sync", None)
     if not callable(helper):
         return ""

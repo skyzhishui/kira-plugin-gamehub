@@ -173,6 +173,20 @@ def test_turn_tools_are_state_only_now():
 
 # ----------------------------------------------------------------------
 #  submit_play_from_actions
+async def test_online_play_keeps_normal_reply_delivery_and_removes_control_tag():
+    director = _Director()
+    plugin = _plugin(director)
+    grant = _Grant()
+    event = _Event()
+    line = _Chain("这一手我来了")
+    actions = [_TagAction(play_tool_name(grant.match_id), "H8"), line]
+    result = await submit_play_from_actions(plugin, director, grant, actions,
+                                           "gamehub:gm:onlineroom-aaaaaaaaaaaaaaaa", event)
+    assert result is True and not event.stopped
+    assert actions == [line]
+    assert director.calls == [(grant.match_id, grant.key, "H8", None, False)]
+    assert not plugin._runtime.lines
+
 # ----------------------------------------------------------------------
 async def test_submit_extracts_tag_rides_say_stops_and_records():
     director = _Director()
