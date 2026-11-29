@@ -38,9 +38,10 @@ import {
   roomSeatChips,
   roomStatusOverride,
   settledText,
-} from "./online-room.js?v=k2";
+} from "./online-room.js?v=k3";
 import {
   BOARD_KINDS,
+  MAX_CHAT_MENTIONS,
   SPECTATE_NOTE,
   agentControlBody,
   avatarFallback,
@@ -76,7 +77,7 @@ import {
   shortUid,
   stateLabel,
   waitingReadiness,
-} from "./shared/online-core.js?v=k36";
+} from "./shared/online-core.js?v=k37";
 
 const $ = (id) => document.getElementById(id);
 
@@ -235,6 +236,7 @@ function resetOnlineChatState() {
   ONLINE.lobbySeenSeq = 0;
   ONLINE.lobbyNewCount = 0;
   ONLINE.chatExpanded = false;
+  dropLobbyChatBackdrop();
   ONLINE.roomError = "";
   ONLINE.resignArmed = "";
   clearTimeout(ONLINE.resignTimer);
@@ -877,7 +879,7 @@ function lobbyChatColumn(events) {
   const col = el("section", "hall-block chat lobby-chat");
   col.setAttribute("aria-label", "大厅聊天");
   const head = blockHead("大厅聊天", null, "长按或右键可引用");
-  // 放大/还原：只在窄屏出按钮（CSS 控制），状态由 applyLobbyChatSheet 统一写回。
+  // 放大/还原：宽窄屏都出按钮（几何由 CSS 断点决定），状态由 applyLobbyChatSheet 统一写回。
   const expand = el("button", "chat-expand");
   expand.type = "button";
   expand.id = "lobby-chat-expand";
@@ -885,6 +887,13 @@ function lobbyChatColumn(events) {
   expand.addEventListener("click", toggleLobbyChatSheet);
   head.appendChild(expand);
   col.appendChild(head);
+  // Esc 还原：开面板后焦点就在面板里（输入框或按钮），事件从那里冒泡上来。
+  // 输入框自己拦掉的 Esc（关 @ 候选）已经 preventDefault，不再顺手关面板。
+  col.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || e.defaultPrevented || !ONLINE.chatExpanded) return;
+    e.preventDefault();
+    closeLobbyChatSheet();
+  });
 
   const people = lobbyPeople();
   const lines = Array.isArray(events) ? events : [];
@@ -973,29 +982,40 @@ function updateChatJump() {
   if (text && text.textContent !== label) text.textContent = label;
 }
 
-/* ---------------- 大厅群聊放大（窄屏整屏面板） ----------------
+/* ---------------- 大厅群聊放大（窄屏整屏 / 桌面居中面板） ----------------
  *
- * 复用对局聊天窗那套「一个按钮切面板状态类」的做法，不另开弹层：
+ * 复用对局页聊天窗那套「一个按钮切面板状态类」的做法，不另开弹层：
  * 面板还是同一个 DOM（#lobby-chat 不搬家），所以轮询重建后只要把状态类写回去，
  * 阅读位置和草稿就仍由 captureLobbyScroll / ONLINE.lobbyDraft 接住。
  * 状态只存在内存里（本页禁止写 storage），换服/登出随 resetOnlineChatState 归零。
+ *
+ * 几何交给 CSS：桌面是居中的 min(760px, 92vw) × min(680px, 86vh) 面板；
+ * 窄屏是整屏 sheet，高度得跟视觉视口走（软键盘弹出时输入框仍在屏幕内），
+ * 所以只有窄屏才由 JS 写 --chat-sheet-h/-top，桌面绝不写死高度。
  */
 const LOBBY_CHAT_SHEET_MQ = "(max-width: 720px)";
+const LOBBY_CHAT_BACKDROP_CLASS = "lobby-chat-backdrop";
 
-/** 当前是否真的处于「整屏群聊」：宽度在窄屏断点内、面板还在、且没被 tab 藏起来。 */
+/** 面板此刻是不是窄屏整屏口径（决定要不要 JS 量高度、开面板后焦点落哪）。 */
+function lobbyChatSheetNarrow() {
+  return typeof window.matchMedia === "function" && window.matchMedia(LOBBY_CHAT_SHEET_MQ).matches;
+}
+
+/** 当前是否真的处于「放大」：面板还在、且没被 tab 藏起来。宽窄屏都算，
+ *  两边只是几何不同（CSS 断点覆盖同一套状态类）。 */
 function lobbyChatSheetOn() {
   if (!ONLINE.chatExpanded) return false;
-  if (typeof window.matchMedia === "function" && !window.matchMedia(LOBBY_CHAT_SHEET_MQ).matches) return false;
   const col = document.querySelector("#online-lobby .lobby-chat");
   return !!(col && col.isConnected && col.getClientRects().length);
 }
 
-/** 整屏面板按视觉视口取高：软键盘弹出时页面可视区变小，输入框才不会被顶出屏幕。 */
+/** 窄屏整屏面板按视觉视口取高：软键盘弹出时页面可视区变小，输入框才不会被顶出屏幕。
+ *  桌面面板不写任何高度变量 —— 固定一个 visualViewport 高度会把居中面板拉变形。 */
 function syncLobbyChatSheetSize() {
   const col = document.querySelector("#online-lobby .lobby-chat");
   const vv = window.visualViewport;
   if (!col) return;
-  if (!vv || !col.classList.contains("is-expanded")) {
+  if (!vv || !col.classList.contains("is-expanded") || !lobbyChatSheetNarrow()) {
     col.style.removeProperty("--chat-sheet-h");
     col.style.removeProperty("--chat-sheet-top");
     return;
@@ -1004,7 +1024,30 @@ function syncLobbyChatSheetSize() {
   col.style.setProperty("--chat-sheet-top", `${Math.round(vv.offsetTop)}px`);
 }
 
-/** 把 ONLINE.chatExpanded 落到 DOM 上：面板类 + 按钮文案 + 面板高度。
+/* 遮罩：放大时才存在的一个 body 侧节点，点它等于「还原」。
+ * 放 body 而不是 #online-lobby：轮询重绘清空大厅节点时不会把它带走，
+ * 也不去动页面的 title / aria-hidden。z-index 比面板低，压不住输入区。 */
+let lobbyChatBackdrop = null;
+
+function dropLobbyChatBackdrop() {
+  if (!lobbyChatBackdrop) return;
+  lobbyChatBackdrop.remove();
+  lobbyChatBackdrop = null;
+}
+
+function ensureLobbyChatBackdrop() {
+  const host = document.body;
+  if (!host) return null;
+  if (lobbyChatBackdrop && lobbyChatBackdrop.isConnected) return lobbyChatBackdrop;
+  const node = el("div", LOBBY_CHAT_BACKDROP_CLASS);
+  node.setAttribute("aria-hidden", "true"); // 纯装饰层：读屏不念它
+  node.addEventListener("click", closeLobbyChatSheet);
+  host.appendChild(node);
+  lobbyChatBackdrop = node;
+  return node;
+}
+
+/** 把 ONLINE.chatExpanded 落到 DOM 上：面板类 + 按钮文案 + 面板高度 + 遮罩。
  *  每次大厅重绘后都要跑一次（重绘出来的节点是新的）。 */
 function applyLobbyChatSheet() {
   const on = lobbyChatSheetOn();
@@ -1020,17 +1063,45 @@ function applyLobbyChatSheet() {
     btn.setAttribute("aria-expanded", String(on));
   }
   syncLobbyChatSheetSize();
+  if (on) ensureLobbyChatBackdrop();
+  else dropLobbyChatBackdrop();
 }
 
-function toggleLobbyChatSheet() {
-  const next = !lobbyChatSheetOn();
-  ONLINE.chatExpanded = next;
+/** 打开后把焦点送进输入框 —— 放大本来就是为了说话。
+ *  窄屏整屏时不抢焦点：一按就弹软键盘会盖掉半屏，那里保持按钮焦点更顺手。 */
+function focusLobbyChatComposer() {
+  const input = document.querySelector("#online-lobby .lobby-chat .compose-input");
+  if (!input || input.disabled) return false;
+  input.focus({ preventScroll: true });
+  return true;
+}
+
+function focusLobbyChatButton() {
+  const btn = document.querySelector("#lobby-chat-expand");
+  if (btn) btn.focus({ preventScroll: true });
+}
+
+function openLobbyChatSheet() {
+  ONLINE.chatExpanded = true;
   applyLobbyChatSheet();
   // 贴底阅读时放大后仍停在最新一条；向上翻着的保持原位（不改阅读位置）。
   const box = document.querySelector("#online-lobby #lobby-chat");
   if (box && ONLINE.lobbyScroll.atBottom) box.scrollTop = box.scrollHeight;
-  const btn = document.querySelector("#lobby-chat-expand");
-  if (btn) btn.focus({ preventScroll: true });
+  if (!ONLINE.chatExpanded) return; // 面板已经不在了（切走/被房间接管）
+  if (lobbyChatSheetNarrow() || !focusLobbyChatComposer()) focusLobbyChatButton();
+}
+
+/** 还原：Esc、点遮罩、再点按钮都走这里，焦点还回按钮。 */
+function closeLobbyChatSheet() {
+  if (!ONLINE.chatExpanded) return;
+  ONLINE.chatExpanded = false;
+  applyLobbyChatSheet();
+  focusLobbyChatButton();
+}
+
+function toggleLobbyChatSheet() {
+  if (ONLINE.chatExpanded) closeLobbyChatSheet();
+  else openLobbyChatSheet();
 }
 
 /** 只在启动时绑一次：监听只做「已展开时同步高度」，没展开直接返回，开销可忽略。 */
@@ -1452,7 +1523,9 @@ async function sendLobbyChat(input) {
   const dropped = ONLINE.lobbyMentions.filter((m) => !online.has(m.identity_id));
   const picked = ONLINE.lobbyMentions.filter((m) => online.has(m.identity_id));
   // 手打的 @昵称 / @UID 短尾也在页面解析成结构化提及；正文保持原样。
-  const typed = resolveTypedMentions(text, roster);
+  // 只能占「挑选区用剩的名额」：合并后不可能超服务端上限（chatPayload 仍会兜一层，
+  // 这里写明白是为了让上限在发送路径上就是显式的，而不是靠下游截断）。
+  const typed = resolveTypedMentions(text, roster, { limit: MAX_CHAT_MENTIONS - picked.length });
   const pickedIds = new Set(picked.map((m) => m.identity_id));
   const mentions = [...picked, ...typed.filter((m) => !pickedIds.has(m.identity_id))];
   if (dropped.length) toast("有人已离开大厅，已移除对应的 @", "error");

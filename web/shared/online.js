@@ -558,7 +558,7 @@ function uniqueMentionIndex(people, keyOf) {
 /**
  * 把手打的 `@昵称` / `@UID末4位` 解析成结构化提及 `[{identity_id}]`。
  *
- * 只认词首的 `@`（行首，或前一个字符不是字母/数字/下划线/`@`；中文可以紧跟），
+ * 只认词首的 `@`（行首，或前一个字符不是字母/数字/下划线/`@`/斜杠；中文可以紧跟），
  * 昵称最长优先，重名或短尾相同一律不猜；候选只来自传入的在线名单，显式标成
  * `online:false` / `present:false` 的人跳过。结果按 UID 去重、最多 `limit`
  * （默认 8）个。**完全不改正文**：页面照原样发送用户输入，只额外附带提及。
@@ -580,7 +580,7 @@ export function resolveTypedMentions(text, people, { limit = TYPED_MENTION_LIMIT
   const names = [...displays.keys()].sort((a, b) => b.length - a.length);
   const out = [];
   const seen = new Set();
-  const at = /(^|[^A-Za-z0-9_@])@/g;
+  const at = /(^|[^A-Za-z0-9_@/\\])@/g;
   let matchedAt;
   let consumedUntil = 0;
   while ((matchedAt = at.exec(src))) {
@@ -591,7 +591,9 @@ export function resolveTypedMentions(text, people, { limit = TYPED_MENTION_LIMIT
     let identityId = "";
     for (const name of names) {
       // 最长优先：名字后面必须已经是词边界，避免把 "@Anna" 截成 "Ann"。
-      if (!rest.startsWith(name) || isMentionNameChar(src.charAt(start + name.length))) continue;
+      // 边界字符从**小写切片**里取：name 是 lower 过的，而大小写映射会改长度
+      // （"İ".toLowerCase() 是两个码元），拿 src 的下标会读错位。
+      if (!rest.startsWith(name) || isMentionNameChar(rest.charAt(name.length))) continue;
       matched = name;
       identityId = displays.get(name);
       break;
@@ -599,7 +601,7 @@ export function resolveTypedMentions(text, people, { limit = TYPED_MENTION_LIMIT
     if (!identityId) {
       // 昵称对不上时再看 UID 末 4 位；同样要求唯一且后面是词边界。
       const tail = rest.slice(0, 4);
-      if (tail.length === 4 && !isMentionNameChar(src.charAt(start + 4))) {
+      if (tail.length === 4 && !isMentionNameChar(rest.charAt(4))) {
         const id = tails.get(tail);
         if (id) {
           matched = tail;
