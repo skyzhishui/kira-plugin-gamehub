@@ -385,6 +385,7 @@ class _Turn:
     move: str | None = None
     committed: bool = False
     done: str | None = None  # terminal outcome for this fence
+    replay_at: float = 0.0  # 未确认写的重放节流（防止按帧速率重试）
 
     def take_call(self) -> bool:
         if self.model_calls >= MAX_MODEL_CALLS_PER_TURN:
@@ -484,6 +485,15 @@ class RemoteAgent:
             return
         if self._task is not None and not self._task.done():
             return  # §5: the running first attempt is never cancelled by a phase change.
+        if record.rid is not None and record.move is not None:
+            # 断线会取消任务但保留 ledger；同一 fence 恢复时 phase/deadline 往往
+            # 没变，若被下面的 spawned 闸门挡掉，未确认的写会饿到回合结束。
+            # 原样 replay（_attempt 复用同一 rid + move），15s 节流防重试风暴。
+            now = time.time()
+            if now >= record.replay_at:
+                record.replay_at = now + 15.0
+                self._task = self._spawn(self._play(grant), "gamehub-online-agent-turn")
+            return
         if record.attempts >= MAX_MODEL_CALLS_PER_TURN and not (
                 grant.phase == "final" and not record.final_tried):
             # 写次数用尽，但 final 的规则 bot 兜底是最后一次机会：只要还没在

@@ -286,6 +286,37 @@ async def test_ack_lost_same_rid_move(tmp_path, monkeypatch, warnings):
 
 
 @pytest.mark.asyncio
+async def test_pending_replay_after_transient_disconnect(tmp_path, monkeypatch, warnings):
+    """断线取消任务后，同一 fence 重连仍要 replay 未确认的写（不能被闸门饿死）。"""
+    link, role = _link(tmp_path)
+    wire = _wire(link, monkeypatch, [OSError("response lost"), {"applied": True, "room_id": ROOM}])
+
+    async def step(script, read_view, submit, options):
+        return await submit("H8")
+
+    script = Script(step)
+    agent = RemoteAgent(link, script)
+    agent.start()
+    view, _state, _seat = _project("gomoku", 2, [], 0)
+    room = _room(view=view, kind="gomoku", version=1)
+    try:
+        link._set_room(role, room)
+        await _until(lambda: wire.writes and not agent._tasks)
+        record = agent._turns[ROOM]
+        assert record.rid is not None and not record.committed
+        link._set_room(role, None)  # 链路短暂丢失：取消任务但保留 ledger
+        link._set_room(role, room)  # 同一 fence、phase/deadline 都没变
+        await _until(lambda: len(wire.writes) == 2)
+        await _until(lambda: not agent._tasks)
+        assert script.calls == 1, "a pending replay must not decide again"
+        assert wire.writes[1]["rid"] == wire.writes[0]["rid"]
+        assert wire.writes[1]["body"] == wire.writes[0]["body"]
+        assert record.committed and record.rid is None
+    finally:
+        await agent.close()
+
+
+@pytest.mark.asyncio
 async def test_rid_reuse_different_move(tmp_path, monkeypatch, warnings):
     """3. rid_reuse_different_move → rid_conflict 归类，无热循环。"""
     link, role = _link(tmp_path)
@@ -538,15 +569,18 @@ async def test_reminder_retry_after_failed_first(tmp_path, monkeypatch, warnings
         released.set()
         await _until(lambda: not agent._tasks)
         assert record.attempts == 1 and not record.committed
-        # Same fence, no phase progress: an unanswered turn is not decided twice.
+        # Same fence, no phase progress: the unanswered write is replayed as-is
+        # (same rid + move), never decided again.
         link._set_room(role, room)
-        await asyncio.sleep(0.05)
-        assert (agent._task is None or agent._task.done()) and script.calls == 1 and len(wire.writes) == 1
-        # Phase progress opens exactly one retry, which replays the unanswered write.
-        link._set_room(role, reminder)
         await _until(lambda: len(wire.writes) == 2)
         await _until(lambda: not agent._tasks)
         assert script.calls == 1 and record.committed
+        assert wire.writes[1]["rid"] == wire.writes[0]["rid"]
+        assert wire.writes[1]["body"] == wire.writes[0]["body"]
+        # A committed turn ignores a later phase frame (no second write).
+        link._set_room(role, reminder)
+        await asyncio.sleep(0.05)
+        assert script.calls == 1 and len(wire.writes) == 2
         # attempts cap: a new fence record at the cap is not dispatched again.
         fresh = _room(view=view, kind="gomoku", version=3, phase="reminder")
         agent._turns[ROOM] = remote_agent._Turn((7, 2, 3), "active", attempts=MAX_MODEL_CALLS_PER_TURN)

@@ -300,8 +300,13 @@ async def test_remote_turn_deduplicates_and_rechecks_projection(tmp_path, monkey
         link._set_room(role, None)
         await asyncio.wait_for(cancelled.wait(), 1)
         started.clear()
+        dispatched.clear()
         link._set_room(role, newer)
-        assert agent._task is None and not started.is_set()
+        # 未确认的写（断线取消了任务）必须在同一 fence 重连后原样 replay：
+        # 同一个 rid + move，不重新决策（服务端按 rid 去重）。
+        await asyncio.wait_for(dispatched.wait(), 1)
+        assert not started.is_set()
+        assert len(writes) == 2 and writes[1] == writes[0]
     finally:
         await agent.close()
     assert not link._callbacks["agent"] and not agent._tasks
