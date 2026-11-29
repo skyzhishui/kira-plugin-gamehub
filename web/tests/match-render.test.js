@@ -289,6 +289,15 @@ test("座位卡片：代下 pill 只在本方人类座位、且未终局时出�
   const pills = findClass(seatsHost, "delegate-pill");
   assert.equal(pills.length, 1, "只有本方人类座位挂代下 pill");
   assert.equal(pills[0].textContent, "诺里代下", "pill 文案 = 注入的名字 + 棋种措辞");
+  // 对手席也是人类时，不得把本方代下 pill 挂到对手席上。
+  renderer.seats({
+    kind: "gomoku", me: 0, delegated: true,
+    seats: [seat({ name: "阿空" }), seat({ name: "阿岚" })],
+    status: { waitingOn: [0] }, view: { toPlay: 1 },
+  });
+  const cards = byClass(seatsHost, "seat");
+  assert.equal(findClass(cards[0], "delegate-pill").length, 1, "本方人类座位挂 pill");
+  assert.equal(findClass(cards[1], "delegate-pill").length, 0, "对手人类座位不挂本方代下 pill");
   // 终局不再挂。
   renderer.seats({ ...base, status: { outcome: { winners: [0] }, resultText: "阿空 胜" } });
   assert.equal(findClass(seatsHost, "delegate-pill").length, 0);
