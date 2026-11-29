@@ -380,6 +380,7 @@ class _Turn:
     spawned: bool = False
     attempts: int = 0
     model_calls: int = 0
+    final_tried: bool = False
     rid: str | None = None  # kept only while a write is unanswered (for the replay)
     move: str | None = None
     committed: bool = False
@@ -483,7 +484,10 @@ class RemoteAgent:
             return
         if self._task is not None and not self._task.done():
             return  # §5: the running first attempt is never cancelled by a phase change.
-        if record.attempts >= MAX_MODEL_CALLS_PER_TURN:
+        if record.attempts >= MAX_MODEL_CALLS_PER_TURN and not (
+                grant.phase == "final" and not record.final_tried):
+            # 写次数用尽，但 final 的规则 bot 兜底是最后一次机会：只要还没在
+            # final 试过就放行一次（bot 自身有 BOT_BOUND 上限），与 Nori 同账本。
             return
         # §9 D2: the retry gate keys off ``spawned``, never off ``attempts`` — a
         # decision that wrote nothing still ran the model, and an unrelated room
@@ -537,6 +541,8 @@ class RemoteAgent:
             return
         # §6: one write per decision; only a definitive ``illegal`` reopens it.
         gate = [True]
+        if grant.phase == "final":
+            record.final_tried = True
 
         def read_room() -> dict | None:
             return self._fresh_room(grant)

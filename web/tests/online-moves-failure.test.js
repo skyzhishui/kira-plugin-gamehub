@@ -1,11 +1,12 @@
 /* online-moves-failure.test.js — 走子日志的**失败面**行为（假 DOM + 假 fetch）。
  *
  * 锁三件事（对应 Pass 3 门禁裁决）：
- * 1) 瞬时失败（网络 / 5xx / 503）不得演变成请求风暴：每一版只自动尝试一次，
- *    失败进入 15s 退避；窗口内同一帧反复重绘不再发请求；窗口到期用**同一游标**
- *    续拉（不丢行）；窗口内的重试只来自面板按钮。
- * 2) 畸形信封（502 remote_protocol）与旧服务端（404/405/501/unsupported_command）
- *    同等对待：会话级 markUnsupported("moves")，之后不再请求。
+ * 1) 瞬时失败（网络 / 5xx / 503 / 网关 HTML 页）不得演变成请求风暴：每一版只自动
+ *    尝试一次，失败进入 15s 退避；窗口内同一帧反复重绘不再发请求；窗口到期用
+ *    **同一游标**续拉（不丢行），房间静止（帧不变）也靠轮询补上；窗口内的重试
+ *    只来自面板按钮。
+ * 2) 旧服务端（404/405/501/unsupported_command/text-plain 404 的 remote_protocol）
+ *    会话级 markUnsupported("moves")，之后不再请求。
  * 3) 403/409 只记本房 moveDenied（不封全局能力）：换一间房当玩家仍然能拉。
  *
  * 回归探针：把 loadMoveHistory 的 finally 里 `ONLINE.moveVersion = target` 删掉，
@@ -101,7 +102,16 @@ async function setup(t, handler) {
   const card = makeElement("details");
   const hiddenPanel = makeElement("div");
   hiddenPanel.classList.add("hidden");
-  const nodes = { online: card, "panel-online": hiddenPanel };
+  const nodes = {
+    online: card,
+    "panel-online": hiddenPanel,
+    // 大厅/房间宿主：renderHall 得先把这些槽位找齐才会往下画（轮询侧回归用）。
+    "online-hall": makeElement("section"),
+    "online-lobby": makeElement("div"),
+    "online-room": makeElement("div"),
+    "hall-title": makeElement("h2"),
+    "hall-count": makeElement("p"),
+  };
   const document = {
     body: makeElement("body"),
     head: makeElement("head"),
@@ -140,7 +150,7 @@ async function setup(t, handler) {
 
   // 每个用例一份全新模块实例（data URL 相同会被 ESM 缓存，用注释区分）。
   harnessSeq += 1;
-  const code = `${source}\nexport { ONLINE, renderRoom, loadMoveHistory, roomContext, capability };\n// case-${harnessSeq}`;
+  const code = `${source}\nexport { ONLINE, renderRoom, renderHall, loadMoveHistory, roomContext, capability, pollMoveLog };\n// case-${harnessSeq}`;
   const hub = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
 
   const moveCalls = () => calls.filter((call) => call.body?.type === "room.move.history")
@@ -194,15 +204,19 @@ test("5xx：每一版只自动尝试一次，失败进 15s 退避，窗口内重
   hub.ONLINE.data.room = room({ seq: 21 });
   hub.renderRoom(view, hub.ONLINE.data.room);
   await env.flush();
-  hub.ONLINE.data.room = room({ seq: 22 });
+  // 帧没变（renderRoom 提早返回）时，轮询路径同样不得再发。
   hub.renderRoom(view, hub.ONLINE.data.room);
+  hub.pollMoveLog();
   await env.flush();
   assert.deepEqual(moveCalls(), [0], `退避窗口内不得重复请求：${JSON.stringify(moveCalls())}`);
 
-  // 窗口到期：同游标续拉（不跳行），且只补这一次。
+  // 窗口到期：房间静止（帧不变、不 bump seq）也要用同一游标续拉（不跳行），
+  // 且只补这一次。旧实现只在 renderRoom 真的重绘时才补拉，这里会一行都不补。
   hub.ONLINE.moveRetryAt = Date.now() - 1;
-  hub.ONLINE.data.room = room({ seq: 23 });
   hub.renderRoom(view, hub.ONLINE.data.room);
+  await env.flush();
+  assert.deepEqual(moveCalls(), [0], "帧不变时 renderRoom 本身不补拉（提早返回）");
+  hub.pollMoveLog();
   await env.flush();
   assert.deepEqual(moveCalls(), [0, 0], "退避到期后同 since 续拉，绝不留空洞");
   assert.ok(hub.ONLINE.moveRetryAt > Date.now(), "再次失败重新进入退避");
@@ -236,20 +250,53 @@ test("5xx 之后版本前进：新版本可以再试（不因上一次失败卡�
 
 /* ---------------- 2) 畸形信封 / 旧服务端：会话级无能力 ---------------- */
 
-test("畸形信封（502 remote_protocol）：会话级无能力，之后不再请求", async (t) => {
+test("轮询渲染在 renderHall 之后补拉记录（静止房间的重试靠这句接线）", () => {
+  const js = readFileSync(hubUrl, "utf8");
+  const start = js.indexOf("function renderOnline()");
+  assert.ok(start > 0, "renderOnline 必须存在");
+  const body = js.slice(start, js.indexOf("/* ---------------- 命令 ---------------- */", start));
+  const hallAt = body.indexOf("renderHall()");
+  const pollAt = body.indexOf("pollMoveLog()");
+  assert.ok(hallAt > 0, "renderOnline 必须调用 renderHall");
+  assert.ok(pollAt > hallAt, "renderOnline 必须在 renderHall 之后调用 pollMoveLog，否则静止房间永远不重试");
+});
+
+test("网关 HTML 页（502 remote_protocol）：瞬时失败，不封能力，退避后同游标续拉", async (t) => {
   const env = await setup(t, () => reply(502, { ok: false, code: "remote_protocol", error: "上游回包不是走子页" }));
   const { hub, moveCalls, room } = env;
   const view = slot();
   hub.renderRoom(view, room());
   await env.flush();
   assert.deepEqual(moveCalls(), [0]);
-  assert.equal(hub.ONLINE.unsupported.moves, true, "畸形页 = 这间服务器没有对局记录接口");
+  assert.equal(hub.ONLINE.unsupported.moves, undefined, "一次网关抖动不得封掉整会话的对局记录");
+  assert.equal(hub.capability("moves"), true);
+  assert.ok(hub.ONLINE.moveRetryAt > Date.now(), "按瞬时失败进入退避");
+  assert.equal(hub.ONLINE.moveVersion, 7);
+
+  // 退避到期：房间静止也能用同一游标续拉（不跳行、不重复）。
+  hub.ONLINE.moveRetryAt = Date.now() - 1;
+  hub.pollMoveLog();
+  await env.flush();
+  assert.deepEqual(moveCalls(), [0, 0], "同 since 重试，缺的行补回来");
+  assert.equal(hub.ONLINE.unsupported.moves, undefined);
+});
+
+test("旧服务端 text/plain 404（remote_protocol + 404）：会话级无能力，之后不再请求", async (t) => {
+  const env = await setup(t, () => reply(404, { ok: false, code: "remote_protocol", error: "<html>not found</html>" }));
+  const { hub, moveCalls, room } = env;
+  const view = slot();
+  hub.renderRoom(view, room());
+  await env.flush();
+  assert.deepEqual(moveCalls(), [0]);
+  assert.equal(hub.ONLINE.unsupported.moves, true, "旧权威没有这个端点：404 仍判无能力");
   assert.equal(hub.ONLINE.moveRetryAt, 0, "无能力不进退避");
   assert.equal(hub.capability("moves"), false);
 
-  // 之后同房、换房、版本前进都不再请求。
+  // 之后同房、换房、轮询都不再请求。
+  hub.pollMoveLog();
   hub.ONLINE.data.room = room({ room_id: OTHER, version: 9, seq: 25 });
   hub.renderRoom(view, hub.ONLINE.data.room);
+  hub.pollMoveLog();
   await env.flush();
   assert.deepEqual(moveCalls(), [0], "能力位是会话级：不再打服务端");
 });
@@ -342,4 +389,78 @@ test("成功分页：next 当 since 续拉、truncated 停下、写回房间投�
   assert.deepEqual(hub.ONLINE.data.room.log, hub.ONLINE.moveLog);
   assert.equal(hub.ONLINE.data.room.logNext, 3);
   assert.equal(hub.ONLINE.data.room.logTruncated, false);
+});
+
+/* ---------------- 5) 拉取在途的副作用面 ---------------- */
+
+test("拉记录在途：棋盘/认输不 busy（只看 moveBusy），日志面板自己说「载入中…」", async (t) => {
+  // 卡住记录请求，把「在途」这段时间本身拿来断言。
+  let release = () => {};
+  const gate = new Promise((resolve) => { release = resolve; });
+  const env = await setup(t, async () => {
+    await gate;
+    return reply(200, { ok: true, data: { moves: [], next: 0, truncated: false } });
+  });
+  const { hub, room } = env;
+  const view = slot();
+  hub.renderRoom(view, room());
+  await env.flush();
+  assert.equal(hub.ONLINE.logBusy, true, "记录拉取在途");
+  assert.equal(hub.ONLINE.moveBusy, false, "拉记录不是写命令");
+
+  // 帧推进（对手落子 → 真的重绘）：棋盘与认输按钮必须照常可用。
+  hub.ONLINE.data.room = room({ seq: 30 });
+  hub.renderRoom(view, hub.ONLINE.data.room);
+  const resignBtn = hub.ONLINE.roomShell.actionRow.children.find((node) => node.id === "online-resign");
+  assert.ok(resignBtn, "进行中的对局要留下认输按钮");
+  assert.equal(resignBtn.disabled, false, "拉记录期间认输按钮不得被锁");
+  assert.equal(resignBtn.textContent, "认输");
+  // 日志面板自己的载入态仍然工作（这把锁是 logBusy 的）。
+  const more = hub.ONLINE.roomShell.logMore;
+  assert.equal(more.disabled, true);
+  assert.equal(more.textContent, "载入中…");
+
+  // 写命令才开始锁棋盘与认输按钮。
+  hub.ONLINE.moveBusy = true;
+  hub.ONLINE.data.room = room({ seq: 31 });
+  hub.renderRoom(view, hub.ONLINE.data.room);
+  const locked = hub.ONLINE.roomShell.actionRow.children.find((node) => node.id === "online-resign");
+  assert.equal(locked.disabled, true);
+  assert.equal(locked.textContent, "认输中…");
+  hub.ONLINE.moveBusy = false;
+
+  release();
+  await env.flush();
+  assert.equal(hub.ONLINE.logBusy, false, "拉完必须放锁");
+});
+
+test("房间视图静止轮询不再清媒体缓存（节点身份不变）", async (t) => {
+  // 与 online-hub 走同一条 import 链（shared/online-core → lobby-media?v=…），
+  // 才能共享同一份节点缓存。
+  const lobbyMediaHref = readFileSync(new URL("../shared/online-core.js", import.meta.url), "utf8")
+    .match(/\.\.\/lobby-media\.js\?v=([^"']+)/)[1];
+  const { mountLobbyMedia } = await import(`../lobby-media.js?v=${lobbyMediaHref}`);
+
+  const env = await setup(t, () => reply(200, { ok: true, data: { moves: [], next: 0 } }));
+  const { hub } = env;
+  // 这个用例只关心轮询对媒体缓存的副作用：不挂棋盘（没有走子可取），
+  // 免得补拉的渲染把面板切走。
+  hub.ONLINE.data.room = env.room({ view: null });
+  const media = { kind: "image", media_id: "a1b2c3d4".repeat(8) };
+  const opts = { baseUrl: "https://lobby.example", title: "照片", key: "m-1" };
+
+  // 第一次进房是真正的视图切换：允许清一次（旧大厅节点不跨视图复用）。
+  hub.renderHall();
+  const first = mountLobbyMedia(media, opts);
+  assert.ok(first, "合法附件要挂出节点");
+
+  // 之后每 3 秒一次的轮询是同一视图：缓存与节点必须原样保留。
+  hub.renderHall();
+  hub.renderHall();
+  assert.equal(mountLobbyMedia(media, opts), first, "轮询清掉了媒体缓存：图片会重建、语音芯片会失联");
+
+  // 换一间房才是真切换：这时清缓存是对的。
+  hub.ONLINE.data.room = env.room({ room_id: OTHER, version: 9, view: null });
+  hub.renderHall();
+  assert.notEqual(mountLobbyMedia(media, opts), first, "换房后不得复用上一间的节点");
 });

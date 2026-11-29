@@ -283,14 +283,16 @@ def _finite_json(raw: str) -> float:
     return value
 
 
-def _decode(raw: bytes | str) -> dict:
+def _decode(raw: bytes | str, status: int = 502) -> dict:
     try:
         value = json.loads(raw, parse_constant=_bad_json, parse_float=_finite_json)
         if not isinstance(value, dict):
             raise ValueError
         return value
     except (ValueError, RecursionError):
-        raise OnlineError("remote_protocol", 502) from None
+        # Keep the real HTTP status: a gateway 502/503 HTML page must not look
+        # like an old authority that has no endpoint (404/405/501).
+        raise OnlineError("remote_protocol", status) from None
 
 
 def _server_error(code: object, room: object = None) -> OnlineError:
@@ -350,7 +352,7 @@ class _Transport:
                     raw.extend(chunk)
                     if len(raw) > _MAX_REPLY:
                         raise OnlineError("remote_protocol", 502)
-                data = _decode(raw)
+                data = _decode(raw, response.status)
                 if response.status != 200:
                     raise _server_error(data.get("error"), data.get("room_id"))
                 return data

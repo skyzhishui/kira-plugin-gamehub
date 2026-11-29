@@ -13,7 +13,7 @@ import { api, readSessionToken, writeSessionToken, PLUGIN_ID } from "./shared/ap
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
 import { fetchIdentity, saveIdentity } from "./shared/chat.js?v=k18";
-import { initOnlineHub } from "./online-hub.js?v=k47";
+import { initOnlineHub } from "./online-hub.js?v=k48";
 import {
   parseActiveMatches,
   isControllable,

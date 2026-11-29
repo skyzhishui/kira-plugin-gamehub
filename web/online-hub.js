@@ -158,12 +158,14 @@ const ONLINE = {
   admittedRooms: new Set(), // 本会话 create/join 已被服务端受理的房（等待房准备前的成员凭证）
   roomShell: null,   // { key, slot, root, renderer, chat }：房间舞台+侧栏只建一次，轮询只更新内容
   roomFrame: "",     // 上次渲染的房间 UI 签名
+  hallView: "",      // 当前渲染的视图种类："lobby" / "room:<id>" / "watch:<id>"（只在切换时清缓存）
   moveRoom: "",      // 走子记录属于哪间房
   moveRows: [],      // normalizeMoves 累积（分页按 seq 去重升序）
   moveLog: [],       // movesToLog 结果（本地 renderLog 直接吃）
   moveNext: 0,       // 下一次 room.move.history 的 since 游标
   moveTruncated: false,
-  moveBusy: false,
+  moveBusy: false,   // 落子/认输等写命令在途：只锁棋盘与操作按钮
+  logBusy: false,    // 走子记录拉取在途：只锁日志面板，不锁棋盘
   moveVersion: -1,   // 已经尝试过哪个房间版本（无论成败，每版最多一次自动尝试）
   moveRetryAt: 0,    // 瞬时失败后的退避截止时间（到期用同一游标续拉，不丢行）
   moveDenied: "",    // 本房明确拒绝记录（403/409）的 room id：只影响这一间房
@@ -1917,6 +1919,7 @@ function renderHall() {
   // 断线只是暂时看不到权威帧：保留已挂好的棋盘/房间壳，回来时不再重复 mount。
   if (!data || !data.connected) {
     hall.classList.add("hidden");
+    ONLINE.hallView = "";
     disposeLobbyMedia();
     return;
   }
@@ -1924,6 +1927,7 @@ function renderHall() {
     hall.classList.add("hidden");
     removeRoomShell();
     ONLINE.roomFrame = "";
+    ONLINE.hallView = "";
     disposeLobbyMedia();
     return;
   }
@@ -1955,7 +1959,13 @@ function renderHall() {
     lobbySlot.classList.add("hidden");
     lobbySlot.textContent = "";
     roomSlot.classList.remove("hidden");
-    disposeLobbyMedia();
+    // 缓存里的媒体节点是跨帧复用的：只有真的换了视图才清，否则每轮轮询都会
+    // 掐掉正在播放的房间语音、并让房间图片每 3 秒重建一次。
+    const view = `${spectate ? "watch" : "room"}:${shown.id}`;
+    if (ONLINE.hallView !== view) {
+      ONLINE.hallView = view;
+      disposeLobbyMedia();
+    }
     renderRoom(roomSlot, shown);
     return;
   }
@@ -1963,6 +1973,7 @@ function renderHall() {
   title.textContent = "在线大厅";
   count.textContent = `${lobby.roster.length} 人在线 · ${lobby.rooms.length} 个房间${ONLINE.data.agentRoom ? " · 本机 AI 有桌" : ""}`;
   count.classList.remove("hidden");
+  ONLINE.hallView = "lobby";
   roomSlot.classList.add("hidden");
   roomSlot.textContent = "";
   removeRoomShell();
@@ -2629,8 +2640,8 @@ function syncLogFoot(shell, room, ctx) {
   more.classList.toggle("hidden", !supported || denied);
   if (!supported || denied) return;
   const complete = !ONLINE.moveTruncated && loaded > 0;
-  more.disabled = ONLINE.moveBusy || complete || !(ONLINE.data && ONLINE.data.writable);
-  if (ONLINE.moveBusy) more.textContent = "载入中…";
+  more.disabled = ONLINE.logBusy || complete || !(ONLINE.data && ONLINE.data.writable);
+  if (ONLINE.logBusy) more.textContent = "载入中…";
   else if (complete) more.textContent = `已载入全部 ${loaded} 手`;
   else if (loaded) more.textContent = `继续载入记录（已载入 ${loaded} 手）`;
   else more.textContent = "载入对局记录";
@@ -2924,7 +2935,8 @@ function roomUiKey(room) {
     ONLINE.readyBusy ? "rb" : "", ONLINE.startBusy ? "sb" : "", ONLINE.agentBusy ? "ab" : "",
     ONLINE.agentInvited === room.id ? "inv" : "", ONLINE.delegateBusy ? "db" : "",
     ONLINE.seatTransferBusy ? "st" : "",
-    ONLINE.takeoverBusy ? "tb" : "", ONLINE.historyBusy ? "hb" : "", ONLINE.moveBusy ? "mb" : "",
+    ONLINE.takeoverBusy ? "tb" : "", ONLINE.historyBusy ? "hb" : "",
+    ONLINE.moveBusy ? "mb" : "", ONLINE.logBusy ? "lb" : "",
     ONLINE.resignArmed === room.id ? "armed" : "", capability("resign") ? "res" : "",
     ONLINE.historyRoom === room.id ? "hist" : "",
     ONLINE.moveRoom === room.id ? `mv${ONLINE.moveRows.length}:${ONLINE.moveTruncated ? 1 : 0}` : "mv0",
@@ -3000,6 +3012,7 @@ function resetMoveLog(roomId = "") {
   ONLINE.moveNext = 0;
   ONLINE.moveTruncated = false;
   ONLINE.moveBusy = false;
+  ONLINE.logBusy = false;
   ONLINE.moveVersion = -1;
   ONLINE.moveRetryAt = 0;
   ONLINE.moveDenied = "";
@@ -3019,7 +3032,7 @@ function ensureMoveLog(room, ctx) {
   if (ctx.watch) return; // 观战席服务端不给走子记录（403），不留死入口
   if (!room.view) return; // 还没开局：没有走子可记
   if (!(ONLINE.data && ONLINE.data.writable)) return;
-  if (ONLINE.moveBusy || !capability("moves")) return;
+  if (ONLINE.logBusy || !capability("moves")) return;
   if (ONLINE.moveDenied === room.id) return; // 本房已明确拒绝：不再自动打
   const version = Number(room.version);
   const target = Number.isInteger(version) ? version : ONLINE.moveVersion + 1;
@@ -3031,22 +3044,38 @@ function ensureMoveLog(room, ctx) {
 }
 
 /**
+ * 轮询兜底：房间帧没变时 `renderRoom` 会提早返回，`updateRoomShell` 里的补拉
+ * 就不会发生——一次瞬时失败后，静止的房间要等到下一版才补得回缺的那一行
+ * （最坏是终局后最后一手永远缺）。这里让每次轮询都过一遍 `ensureMoveLog`，
+ * 闸门（logBusy / moveVersion / moveRetryAt）全在它里面，稳定态只是几次比较。
+ */
+function pollMoveLog() {
+  const data = ONLINE.data;
+  if (!data || !data.connected) return;
+  const room = boardRoom();
+  if (!room || !room.id) return;
+  ensureMoveLog(room, roomContext(room));
+}
+
+/**
  * 拉走子记录（`room.move.history {since}`）。分页与聊天回填同一模式：
  * - since 游标只送服务端返回的 next（`publicCommandPayload` 兜住坏值 → 0）；
  * - 进房/每次版本前进自动补拉，最多 MOVE_PAGE_AUTO 页；剩余页交给面板底部按钮；
  * - 按钮每点一次只走一页，用户自己决定翻多少。
  *
  * 失败语义（门禁裁决，两仓同一张表）：
- * - unsupported_command / 404 / 405 / 501 / 畸形信封(502 remote_protocol)
- *   → 会话级 markUnsupported("moves")，日志区说「这间服务器还没有对局记录接口。」；
+ * - unsupported_command / 404 / 405 / 501（含 remote_protocol 的 404/405/501：
+ *   旧服务端没有这个命令，回的是 text/plain）→ 会话级 markUnsupported("moves")，
+ *   日志区说「这间服务器还没有对局记录接口。」；
  * - 403 / 409 → 只记本房 moveDenied（换房/换视角不受影响），文案交给观战/本房说明；
- * - 网络 / 5xx / 503 → 瞬时：每版最多一次自动尝试 + MOVE_RETRY_MS 退避，不丢行。
+ * - 网络 / 5xx / 503（含网关回的 HTML 页 remote_protocol + 502/503）→ 瞬时：
+ *   每版最多一次自动尝试 + MOVE_RETRY_MS 退避，不丢行。
  *
  * 无论成败，finally 都把 moveVersion 推到本次 target：这是防「失败即重试」风暴的
  * 唯一闸门（否则 finally 的 renderOnline 会立刻再触发一次自动尝试）。
  */
 async function loadMoveHistory(room, { auto = false, version = null } = {}) {
-  if (ONLINE.moveBusy || !room || !room.id) return;
+  if (ONLINE.logBusy || !room || !room.id) return;
   const current = boardRoom();
   if (!current || current.id !== room.id) return;
   if (watching(current)) return;
@@ -3055,7 +3084,7 @@ async function loadMoveHistory(room, { auto = false, version = null } = {}) {
   if (ONLINE.moveRoom !== room.id) resetMoveLog(room.id);
   const versionNow = Number(current.version);
   const target = Number.isInteger(version) ? version : Number.isInteger(versionNow) ? versionNow : ONLINE.moveVersion;
-  ONLINE.moveBusy = true;
+  ONLINE.logBusy = true;
   renderOnline();
   let pages = 0;
   let payloadSeen = false;
@@ -3094,8 +3123,10 @@ async function loadMoveHistory(room, { auto = false, version = null } = {}) {
   } catch (err) {
     const status = Number(err && err.status) || 0;
     const code = String((err && err.code) || "");
-    if (code === "unsupported_command" || code === "remote_protocol" || [404, 405, 501].includes(status)) {
-      // 旧服务端没有这个命令，或它回的页连信封都不是：会话级判「无能力」。
+    if (code === "unsupported_command" || [404, 405, 501].includes(status)) {
+      // 旧服务端没有这个命令，或它回的是 text/plain 404：会话级判「无能力」。
+      // remote_protocol 只看状态码：网关的 502/503 HTML 页是瞬时故障，不是没接口，
+      // 否则一次网关抖动就把「对局记录」整个会话封掉（要重新登录才回来）。
       markUnsupported("moves");
       ONLINE.moveRetryAt = 0;
     } else if (status === 403 || status === 409) {
@@ -3113,7 +3144,7 @@ async function loadMoveHistory(room, { auto = false, version = null } = {}) {
     // 到期后由轮询渲染用同一个 since 续上；期间只有面板按钮能主动重试。
     ONLINE.moveVersion = target;
     if (!transient && ONLINE.moveRetryAt) ONLINE.moveRetryAt = 0;
-    ONLINE.moveBusy = false;
+    ONLINE.logBusy = false;
     renderOnline();
   }
 }
@@ -3832,6 +3863,7 @@ function renderOnline() {
   const panel = $("panel-online");
   if (panel && panel.classList.contains("hidden")) {
     // 切到「本地棋桌」时大厅 DOM 只是隐藏：停掉缓存中的语音，避免后台继续出声。
+    ONLINE.hallView = "";
     disposeLobbyMedia();
     syncOnlineTab();
     return;
@@ -3850,6 +3882,8 @@ function renderOnline() {
   const draft = captureOnlineDraft();
   captureLobbyScroll();
   renderHall();
+  // 房间帧不变时 renderRoom 不再重画：退避到期的补拉必须由轮询这一侧发起。
+  pollMoveLog();
   restoreOnlineDraft(draft);
   restoreLobbyScroll();
   updateChatJump();
@@ -3915,6 +3949,7 @@ function resetOnlineSession() {
   ONLINE.takeoverRoom = "";
   ONLINE.unsupported = {}; // 换服/换账号后重新探测能力，不把旧服务端的结论带到新会话
   syncInstallationSeats([]);
+  ONLINE.hallView = "";
   disposeLobbyMedia();
   resetOnlineChatState();
 }

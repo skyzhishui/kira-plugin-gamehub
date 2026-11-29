@@ -137,8 +137,14 @@ node tests/chrome-spectate-takeover.mjs    # 观战只读 + 换席上场
   尝试；一次自动补拉最多 3 页（`MOVE_PAGE_AUTO`），之后转手动。
 - `ONLINE.moveRetryAt` 只给瞬时失败用：网络 / 5xx / 503 → `now + 15s`，窗口内同一版本
   不再自动请求；窗口到期后由下一次轮询渲染用**同一个 `since`** 续拉（失败不推进游标，
-  所以不丢行）。面板底部的「载入对局记录 / 继续载入（已载入 N 手）」是手动入口，
-  **不受退避窗口限制**；拉齐后显示「已载入全部 N 手」并禁用。
+  所以不丢行）。房间帧没变时 `renderRoom` 会提早返回，所以 `renderOnline` 在 `renderHall`
+  之后还会调一次 `pollMoveLog()` 兜底触发补拉；闸门（`logBusy` / `moveVersion` /
+  `moveRetryAt`）都在 `ensureMoveLog` 里，静止帧只是几次比较。面板底部的
+  「载入对局记录 / 继续载入（已载入 N 手）」是手动入口，**不受退避窗口限制**；拉齐后
+  显示「已载入全部 N 手」并禁用。
+- 拉记录不占用棋盘：写命令用 `ONLINE.moveBusy`（锁棋盘 / 认输按钮 / 落子入口），
+  拉取用独立的 `ONLINE.logBusy`（只锁日志面板与「载入中…」文案）。否则每次对手落子
+  触发的补拉都会把棋盘和认输静默禁用几秒。
 - `stashMoveLog(room)` 是 **best-effort**：把累积结果写到当前房间投影上，让任何走
   `roomToMatchView` 的地方也能读到 `log / logNext / logTruncated`。主路径不依赖它——
   `updateRoomShell` / `syncBoard` 始终显式传参；房间对象每帧重建，写回只服务这一帧。
@@ -147,9 +153,9 @@ node tests/chrome-spectate-takeover.mjs    # 观战只读 + 换席上场
 
 | 失败 | 判据 | 处理 |
 |---|---|---|
-| 没有这个接口 | `unsupported_command` / 404 / 405 / 501 / 畸形信封 `502 remote_protocol`（回包连 `moves` 页都不是） | 会话级 `markUnsupported("moves")`；面板「这间服务器还没有对局记录接口。」；之后不再请求（同会话其它房间按同一结论），退避窗口清零 |
+| 没有这个接口 | `unsupported_command` / 404 / 405 / 501 / 畸形信封且状态码是 404/405/501 的 `remote_protocol`（旧 authority 没有 `/moves`，回包是 text/plain 的 404） | 会话级 `markUnsupported("moves")`；面板「这间服务器还没有对局记录接口。」；之后不再请求（同会话其它房间按同一结论），退避窗口清零 |
 | 无权读 | 403 / 409 | 只记本房 `ONLINE.moveDenied = room.id`；观战面板「观战看不到对局记录。」，本房玩家「这间房没有提供对局记录。」；**不**封全局能力，换房 / 换视角照常拉 |
-| 瞬时 | 网络错误 / 5xx / 503 | 每版最多一次自动尝试 + 15s 退避 + 同游标续拉；不误报「没有接口」，不静默丢行 |
+| 瞬时 | 网络错误 / 5xx / 503 / 其它状态码的 `remote_protocol`（网关 502/503 的 HTML 页）/ `remote_error`（插件不认识的错误码） | 每版最多一次自动尝试 + 15s 退避 + 同游标续拉；不误报「没有接口」，不静默丢行 |
 
 - 观战者不发起该命令（服务端对观战者 403 / 409），分页入口直接隐藏，日志区写
   「观战看不到对局记录。」——不能写成「服务器没有这个接口」，那是权限而不是缺能力。
@@ -175,7 +181,7 @@ node tests/chrome-spectate-takeover.mjs    # 观战只读 + 换席上场
 
 ### 版本与门禁
 
-- 在线相关现值：`app.css?v=k28`、`hub.js` / `match.js?v=k47`、
+- 在线相关现值：`app.css?v=k28`、`hub.js` / `match.js?v=k48`、`online-hub.js?v=k48`、
   `shared/online.js?v=k35`、`shared/online-core.js?v=k35`、`lobby-media.js?v=k35`、
   `shared/match-render.js?v=k19`、`chat-panel.js?v=k20`、`online-room.js?v=k2`。
 - `web/tests/module-cache.test.js` 逐边校验 import 图：同一文件在同一页面只能有一种令牌，

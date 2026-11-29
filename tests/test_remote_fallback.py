@@ -548,11 +548,35 @@ async def test_reminder_retry_after_failed_first(tmp_path, monkeypatch, warnings
         await _until(lambda: not agent._tasks)
         assert script.calls == 1 and record.committed
         # attempts cap: a new fence record at the cap is not dispatched again.
-        fresh = _room(view=view, kind="gomoku", version=3, phase="final")
+        fresh = _room(view=view, kind="gomoku", version=3, phase="reminder")
         agent._turns[ROOM] = remote_agent._Turn((7, 2, 3), "active", attempts=MAX_MODEL_CALLS_PER_TURN)
         link._set_room(role, fresh)
         await asyncio.sleep(0.05)
         assert script.calls == 1 and len(wire.writes) == 2
+    finally:
+        await agent.close()
+
+
+@pytest.mark.asyncio
+async def test_final_phase_dispatch_survives_attempt_cap(tmp_path, monkeypatch, warnings):
+    """final 阶段在写次数用尽后仍有且仅有一次规则 bot 兜底（与 Nori 同账本）。"""
+    link, role = _link(tmp_path)
+    wire = _wire(link, monkeypatch)
+    provider = Provider(["A1"])
+    agent = RemoteAgent(link, _decision({"test:game": provider}))
+    agent.start()
+    view, _state, _seat = _project("gomoku", 2, [], 0)
+    try:
+        agent._turns[ROOM] = remote_agent._Turn((7, 2, 3), "active", attempts=MAX_MODEL_CALLS_PER_TURN)
+        link._set_room(role, _room(view=view, kind="gomoku", version=3, phase="final"))
+        await _until(lambda: wire.writes and not agent._tasks)
+        assert provider.calls == 0  # final 只走规则 bot
+        assert len(wire.writes) == 1
+        # 同一 final 阶段再延长 deadline 不会无限刷 bot。
+        link._set_room(role, _room(view=view, kind="gomoku", version=3, phase="final",
+                                   deadline=time.time() + 120))
+        await asyncio.sleep(0.05)
+        assert len(wire.writes) == 1
     finally:
         await agent.close()
 
