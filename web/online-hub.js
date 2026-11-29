@@ -1018,10 +1018,26 @@ function syncLobbyChatSheetSize() {
   col.style.setProperty("--chat-sheet-top", `${Math.round(vv.offsetTop)}px`);
 }
 
-/* 遮罩：放大时才存在的一个 body 侧节点，点它等于「还原」。
- * 放 body 而不是 #online-lobby：轮询重绘清空大厅节点时不会把它带走，
- * 也不去动页面的 title / aria-hidden。z-index 比面板低，压不住输入区。 */
+/* 遮罩：放大时才存在的一个节点，点它等于「还原」。点面板正文不能关面板。
+ * 关键：遮罩必须和面板在同一个层叠上下文里。app.css 给 `body > main` 设了
+ * `position: relative; z-index: 1`，所以 main 是一个层叠上下文；面板
+ * `.lobby-chat.is-expanded` 的 z-index:40 只在 main 内部生效。若把遮罩挂到 body，
+ * 它在根层以 39 直接压过整个 main（1），点面板正文反而点到遮罩、一开就关。
+ * 因此挂到 #online-lobby 所在的大厅壳 #online-hall（它不随轮询重绘被清空，
+ * 也不在 #online-lobby / #lobby-chat 里）。Kira 的 .online-hall 还带
+ * `isolation: isolate`，自己就是层叠上下文根——只挂 main 仍会被根层 39 压过，
+ * 所以优先挂 #online-hall，没有再退回最近的 main，最后才 body。 */
 let lobbyChatBackdrop = null;
+
+function lobbyChatBackdropHost() {
+  const lobby = document.querySelector("#online-lobby");
+  if (!lobby) return document.body;
+  const find = (selector) => (typeof lobby.closest === "function" ? lobby.closest(selector) : null);
+  // 大厅壳是稳定节点：轮询只清 #online-lobby 的子节点，不重建 #online-hall。
+  const hall = find("#online-hall");
+  if (hall) return hall;
+  return find("main") || document.body;
+}
 
 function dropLobbyChatBackdrop() {
   if (!lobbyChatBackdrop) return;
@@ -1030,7 +1046,8 @@ function dropLobbyChatBackdrop() {
 }
 
 function ensureLobbyChatBackdrop() {
-  const host = document.body;
+  // 层叠上下文必须与面板相同：优先大厅壳，其次 main，最后 body。
+  const host = lobbyChatBackdropHost();
   if (!host) return null;
   if (lobbyChatBackdrop && lobbyChatBackdrop.isConnected) return lobbyChatBackdrop;
   const node = el("div", LOBBY_CHAT_BACKDROP_CLASS);
@@ -2223,6 +2240,9 @@ function renderHall() {
   ONLINE.roomFrame = "";
 
   lobbySlot.textContent = "";
+  // 房间/观战分支会给大厅列加 hidden；回大厅必须摘掉，否则只剩一栏抬头、
+  // 三列全被 display:none 吞掉（表现为“退出房间后大厅空白”）。
+  lobbySlot.classList.remove("hidden");
   renderLobbyBlocks(lobbySlot, lobby);
 }
 
@@ -2649,6 +2669,7 @@ function buildRoomShell({ slot, room, watch }) {
     watch,
     room,
     stage,
+    side,
     seatsHost,
     boardShell,
     boardMeta,
@@ -2757,10 +2778,26 @@ function buildRoomShell({ slot, room, watch }) {
   return shell;
 }
 
+/** 开局前（waiting / starting）还没有任何一手可记：把「对局记录」整块收起，
+ *  房间聊天独占右栏并撑到舞台同高；「载入更早的聊天」从栏底挪进聊天面板里。
+ *  playing / settled / archived / abandoned 仍按原来的两列（记录在上、聊天在下），
+ *  几何由 chrome-online-room-geometry 钉住。只切类、只搬同一个分页节点，
+ *  不重建 shell、不碰棋盘宿主，状态机与渲染器保持一份。 */
+function syncPreGameLayout(shell, room) {
+  const preGame = room.status === "waiting" || room.status === "starting";
+  shell.root.classList.toggle("is-pre-game", preGame);
+  shell.side.classList.toggle("is-pre-game", preGame);
+  shell.logPanel.classList.toggle("hidden", preGame);
+  // 记录面板收起后，聊天回填是右栏唯一的分页入口：开局前收进面板自身。
+  const footHost = preGame ? shell.chat.root : shell.chatHost;
+  if (shell.chatFoot.parentNode !== footHost) footHost.appendChild(shell.chatFoot);
+}
+
 /** 房间壳内的一切内容更新（不新建 shell、不搬棋盘宿主）。 */
 function updateRoomShell(shell, room, ctx) {
   shell.room = room;
   shell.watch = ctx.watch;
+  syncPreGameLayout(shell, room);
   const match = roomMatch(room, {
     log: ONLINE.moveRoom === room.id ? ONLINE.moveLog : [],
     logNext: ONLINE.moveNext,

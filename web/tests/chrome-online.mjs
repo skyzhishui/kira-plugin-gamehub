@@ -617,6 +617,37 @@ async function smoke() {
       roleLabels: { chatAgent: "AI", chatHuman: "玩家", profileAgent: "AI", profileHuman: "玩家" },
     }, "lobby chat should show authority avatars, quote, mention and the short role labels");
 
+    /* ---------------- 大厅聊天放大：面板可点，遮罩只关面板 ---------------- */
+    await cdp.eval(`document.querySelector('#lobby-chat-expand').click()`);
+    await waitFor(cdp, "大厅聊天放大成面板", `document.querySelector('#online-lobby .lobby-chat')?.classList.contains('is-expanded')`);
+    await sleep(120);
+    assert.deepEqual(await cdp.eval(`(() => {
+      const col = document.querySelector('#online-lobby .lobby-chat');
+      const bd = document.querySelector('.lobby-chat-backdrop');
+      const r = col.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height * 0.4);
+      return {
+        // 面板中心必须命中面板自己，而不是遮罩：遮罩要和面板同处一个层叠上下文。
+        hitInside: !!hit && col.contains(hit),
+        backdropInContext: !!bd && bd.parentElement === col.closest('#online-hall'),
+        backdropOutsideLobby: !!bd && !document.querySelector('#online-lobby').contains(bd),
+        backdropInMain: !!bd && col.closest('main').contains(bd),
+      };
+    })()`), { hitInside: true, backdropInContext: true, backdropOutsideLobby: true, backdropInMain: true },
+    "expanded lobby chat must own its hit test and share the hall stacking context with the backdrop");
+    // 用户点面板正文（消息区）：不能关。
+    await cdp.eval(`(() => {
+      const col = document.querySelector('#online-lobby .lobby-chat');
+      const r = col.getBoundingClientRect();
+      document.elementFromPoint(r.left + r.width / 2, r.top + r.height * 0.4).click();
+    })()`);
+    assert.equal(await cdp.eval(`document.querySelector('#online-lobby .lobby-chat').classList.contains('is-expanded')`), true,
+      "clicking the expanded panel body must not close the sheet");
+    // 点遮罩：关。
+    await cdp.eval(`document.querySelector('.lobby-chat-backdrop').click()`);
+    await waitFor(cdp, "点遮罩后收起大厅聊天面板", `!document.querySelector('.lobby-chat-backdrop')
+      && !document.querySelector('#online-lobby .lobby-chat').classList.contains('is-expanded')`);
+
     await cdp.eval(`(() => {
       const row = document.querySelectorAll('#lobby-chat .lobby-line')[2];
       const rect = row.getBoundingClientRect();

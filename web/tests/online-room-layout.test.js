@@ -65,6 +65,25 @@ test("可见的弃牌/出牌记录随版本更新，不只在日志里", () => {
   assert.match(dzCss, /\.dz-recent/);
 });
 
+test("等待房：开局前不摆对局记录、聊天占满右栏（CSS 派生）", () => {
+  // 状态判定：waiting / starting 都算「还没有一手可记」。
+  assert.match(hub, /function syncPreGameLayout\(shell, room\)/);
+  assert.match(hub, /room\.status === "waiting" \|\| room\.status === "starting"/);
+  assert.match(hub, /shell\.root\.classList\.toggle\("is-pre-game", preGame\)/);
+  assert.match(hub, /shell\.side\.classList\.toggle\("is-pre-game", preGame\)/);
+  // 记录面板整块收起；聊天回填挪进面板自身（playing 时仍回栏底）。
+  assert.match(hub, /shell\.logPanel\.classList\.toggle\("hidden", preGame\)/);
+  assert.match(hub, /preGame \? shell\.chat\.root : shell\.chatHost/);
+  // CSS：右栏拉伸到舞台同高、记录隐藏、聊天吃满、消息区有下限、输入区在面板底部。
+  assert.match(css, /\.online-room \.room-shell\.is-pre-game\s*\{[^}]*align-items:\s*stretch/);
+  assert.match(css, /\.online-room \.room-side\.is-pre-game \.log-panel\s*\{[^}]*display:\s*none/);
+  assert.match(css, /\.online-room \.room-side\.is-pre-game \.chat-win-list\s*\{[^}]*min-height:\s*240px/);
+  assert.match(css, /\.online-room \.room-side\.is-pre-game \.chat-win > \.chat-foot\s*\{[^}]*border-top:\s*1px solid var\(--line\)/,
+    "「载入更早的聊天」收进面板底栏");
+  // 移动端单列也要一个可用高度（约半屏），不是 140px。
+  assert.match(css, /@media \(max-width: 980px\)[\s\S]{0,600}is-pre-game \.side-chat \.chat-win\s*\{[^}]*min-height:\s*52vh/);
+});
+
 test("房间聊天：复用对局聊天面板（自身滚动 + 发送区在滚动容器外）", () => {
   // 房间聊天不再自己拼一套列表：直接用 chat-panel.js（与本地对局同一实现）。
   assert.match(hub, /createChatPanel\(\{/);

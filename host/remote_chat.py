@@ -108,6 +108,11 @@ class OnlineChat:
         link = getattr(self._plugin, "online_link", None)
         return link is not None and link.room_chat_scope(scope.room) == scope.generation
 
+    def room_playing(self, scope: RoomScope) -> bool:
+        link = getattr(self._plugin, "online_link", None)
+        return (link is not None and link.room_chat_scope(scope.room) == scope.generation
+                and (link.role_view("human") or {}).get("status") == "playing")
+
     async def accepted(self, link, command, room, payload, result, *, generation=None):
         """Mirror authenticated room writes; the lobby has a separate live contract."""
         if (command != "room.chat" or link is not self._plugin.online_link
@@ -133,7 +138,10 @@ class OnlineChat:
         if len(self._seen) > _MAX_SEEN:
             self._seen.popitem(last=False)
 
-        await self._publish(text, RoomScope(room, generation))
+        # During play the host is a game partner. Waiting and starting use
+        # the stock lobby-style wake gate; a missing status keeps the old default.
+        status = (link.role_view("human") or {}).get("status")
+        await self._publish(text, RoomScope(room, generation), mentioned=status is None or status == "playing")
 
     def _enabled(self) -> bool:
         return getattr(self._plugin.settings, "page_chat_enabled", True)
@@ -158,8 +166,9 @@ class OnlineChat:
         at = any(m["identity_id"] == agent_uid for m in mentions)
         quote_only = not at and quote is not None and link.lobby_reference(quote["msg_id"], own=True) == quote["seq"]
         mentioned = at or quote_only
-        if kind != "human" and not mentioned:
-            return
+        # 大厅按普通群聊处理：本机玩家、远端玩家和远端 AI 的每条消息都进管线，
+        # `mentioned` 只表示「被本机 AI @ 或引用它的消息」。回不回交给宿主会话
+        # 自己的唤醒词/未提及设置，这里既不过滤也不强制触发。
 
         from core.chat.message_elements import At, Reply
         from .group_chat import _build_event
@@ -231,7 +240,8 @@ class OnlineChat:
             key = (link.local_chat_identity(), room, rid) if rid is not None else None
             previous = self._terminal.get(key)
             if previous is None:
-                if not await self._publish(text, RoomScope(room, generation)):
+                # Terminal chat is local, but uses the same stock wake gate as the lobby.
+                if not await self._publish(text, RoomScope(room, generation), mentioned=False):
                     raise OnlineError("online_unavailable", 503)
                 if key is not None:
                     self._terminal[key] = text
@@ -241,12 +251,12 @@ class OnlineChat:
                 raise OnlineError("rid_conflict", 409)
         return {"applied": True, "local_only": True}
 
-    async def _publish(self, text: str, scope: RoomScope) -> bool:
+    async def _publish(self, text: str, scope: RoomScope, *, mentioned: bool | None = None) -> bool:
         from core.plugin import logger
         from .group_chat import _build_event
 
         try:
-            event = _build_event(self._plugin, PAGE_USER_ID, "Admin", text, role="player")
+            event = _build_event(self._plugin, PAGE_USER_ID, "Admin", text, role="player", mentioned=mentioned)
             event.extra[_SCOPE_KEY] = scope
             await self._plugin.ctx.event_bus.publish(event)
             return True

@@ -89,6 +89,14 @@ function makeNode(tag = "div", doc = null) {
       node.isConnected = false;
     },
     getClientRects() { return node.visible ? [{ width: 390, height: 640 }] : []; },
+    closest(selector) {
+      let n = node;
+      while (n) {
+        if (matchesSimple(n, selector)) return n;
+        n = n.parentNode || null;
+      }
+      return null;
+    },
     contains(other) {
       if (!other) return false;
       if (other === node) return true;
@@ -135,6 +143,13 @@ function walk(root, visit) {
 const byClass = (root, name) => (root.classList && root.classList.contains(name) ? root
   : walk(root, (n) => !!n.classList && n.classList.contains(name)));
 const byId = (root, id) => (root.id === id ? root : walk(root, (n) => n.id === id));
+/** 只认测试里用到的 closest 写法：标签名 / `.class` / `#id`。 */
+function matchesSimple(node, selector) {
+  if (!node) return false;
+  if (selector.startsWith(".")) return !!(node.classList && node.classList.contains(selector.slice(1)));
+  if (selector.startsWith("#")) return node.id === selector.slice(1);
+  return node.tagName === selector.toUpperCase();
+}
 
 /** 极简选择器匹配：只认放大态 Tab 围栏用到的那几种写法
  *  （标签名 / `tag[attr]` / `[tabindex]:not([tabindex='-1'])`）。 */
@@ -177,6 +192,20 @@ function harness({ narrow = true, vvHeight = 640 } = {}) {
   const docNode = makeNode("html");
   docNode.visible = true;
   const body = makeNode("body");
+  // 真实页面：body > main.hub > #online-lobby。遮罩必须和面板同处 main 这个
+  // 层叠上下文（body > main { z-index:1 }），所以测试也把 main 建出来。
+  const main = makeNode("main");
+  main.className = "hub";
+  // #online-hall 是稳定的层叠上下文壳（Kira 给它 isolation:isolate），
+  // 遮罩和面板都必须在它里面；再往里才是会被轮询重绘的 #online-lobby。
+  const hall = makeNode("section");
+  hall.id = "online-hall";
+  hall.className = "online-hall";
+  const lobby = makeNode("div");
+  lobby.id = "online-lobby";
+  body.appendChild(main);
+  main.appendChild(hall);
+  hall.appendChild(lobby);
   const vvHandlers = new Map();
   const mqHandlers = new Map();
   const visualViewport = {
@@ -245,6 +274,8 @@ function harness({ narrow = true, vvHeight = 640 } = {}) {
     removeEventListener(type, fn) { docHandlers.get(type)?.delete(fn); },
   };
   for (const id of ["tab-local", "tab-online", "panel-local", "panel-online"]) byIdMap.set(id, makeNode("div"));
+  byIdMap.set("online-lobby", lobby);
+  byIdMap.set("online-hall", hall);
 
   const context = runInNewContext(`${hub}\n
     ({ ONLINE, lobbyChatColumn, chatDayInfo, applyLobbyChatSheet, toggleLobbyChatSheet,
@@ -261,6 +292,9 @@ function harness({ narrow = true, vvHeight = 640 } = {}) {
     ...context,
     document,
     body,
+    main,
+    hall,
+    lobby,
     window,
     visualViewport,
     mediaQuery,
@@ -287,7 +321,17 @@ function harness({ narrow = true, vvHeight = 640 } = {}) {
     button(node) { return byId(node, "lobby-chat-expand"); },
     composer(node) { return byClass(node, "compose-input"); },
     backdrop() { return byClass(body, "lobby-chat-backdrop"); },
-    backdrops() { return body.children.filter((n) => n.classList.contains("lobby-chat-backdrop")); },
+    backdrops() {
+      const out = [];
+      const visit = (node) => {
+        for (const child of node.children || []) {
+          if (child.classList && child.classList.contains("lobby-chat-backdrop")) out.push(child);
+          visit(child);
+        }
+      };
+      visit(body);
+      return out;
+    },
     /* 放大态 Tab 围栏的可聚焦清单：选择器与实现同款，过滤也同款
      * （不可用/不可见的不算），测试据此算「第一个/最后一个」。 */
     focusables(node) {
@@ -549,7 +593,7 @@ test("打开后焦点进输入框，Esc 还原并把焦点还回按钮", () => {
   assert.deepEqual(prevented, ["esc"], "Esc 要被吃掉，别让宿主页面也响应");
 });
 
-test("遮罩：放大时挂在 body 上，点它还原，收起后不留节点", () => {
+test("遮罩：放大时和面板同处大厅壳，点它还原，收起后不留节点", () => {
   const h = harness({ narrow: false });
   const column = h.build([line(1, noon(0))]);
   h.applyLobbyChatSheet();
@@ -564,16 +608,16 @@ test("遮罩：放大时挂在 body 上，点它还原，收起后不留节点",
   h.applyLobbyChatSheet();
   h.applyLobbyChatSheet();
   assert.equal(h.backdrops().length, 1, "反复写状态不能叠出多个遮罩");
-  assert.equal(column.parentNode, undefined, "聊天列不是遮罩的子节点");
+  assert.equal(backdrop.contains(column), false, "聊天列不是遮罩的子节点");
 
   backdrop.fire("click");
   assert.equal(h.ONLINE.chatExpanded, false);
   assert.equal(column.classList.contains("is-expanded"), false);
   assert.equal(h.button(column).focused, true, "点遮罩关掉后焦点也回按钮");
   assert.equal(h.backdrop(), null, "收起后遮罩要移除");
-  assert.equal(h.body.children.length, 0);
+  assert.deepEqual(h.backdrops(), [], "收起后 body/main 里都不留遮罩");
 
-  // 换服/登出：状态归零时遮罩一起清掉，不留在 body 上。
+  // 换服/登出：状态归零时遮罩一起清掉，不留在 body/main 上。
   h.button(column).fire("click");
   assert.ok(h.backdrop());
   h.resetOnlineChatState();
@@ -582,6 +626,40 @@ test("遮罩：放大时挂在 body 上，点它还原，收起后不留节点",
   assert.equal(column.classList.contains("is-expanded"), false, "reset 后不能还留着整屏类");
   assert.equal(column.attrs.role, undefined, "reset 也要摘掉对话框语义");
   assert.equal(h.button(column).textContent, "放大", "reset 后按钮文案回到放大");
+});
+
+test("遮罩和面板在同一层叠上下文：挂进 #online-lobby 所在的大厅壳，点面板正文不关闭", () => {
+  const h = harness({ narrow: false });
+  const column = h.build([line(1, noon(0))]);
+  h.applyLobbyChatSheet();
+  h.button(column).fire("click");
+
+  const backdrop = h.backdrop();
+  assert.ok(backdrop, "展开后要有遮罩");
+  // 真实浏览器里 #online-hall 才是面板所在的层叠上下文（Kira 给它
+  // isolation:isolate）；遮罩挂 body 会以根层 39 压过它，点面板正文就落到遮罩上。
+  assert.equal(backdrop.parentNode, h.hall, "遮罩要挂进大厅壳（和面板同一层叠上下文）");
+  assert.notEqual(backdrop.parentNode, h.body, "不能直接挂在 body 上");
+  assert.ok(h.main.contains(backdrop), "遮罩仍在大厅 main 里");
+  assert.equal(backdrop.parentNode, h.document.querySelector("#online-lobby").closest("#online-hall"),
+    "host 取自 #online-lobby 最近的大厅壳");
+  assert.equal(h.lobby.contains(backdrop), false, "遮罩不进 #online-lobby");
+  assert.equal(backdrop.contains(column), false, "遮罩不包住聊天列");
+
+  // 行为兜底：点面板正文 / 消息区不会关面板（只有遮罩点击和 Esc 关）。
+  h.scroller(column).fire("click");
+  column.fire("click");
+  assert.equal(h.ONLINE.chatExpanded, true, "点面板正文不能关掉面板");
+  assert.equal(column.classList.contains("is-expanded"), true);
+
+  // 源码守卫：不再把 host 写死成 document.body；保留 main 回退。
+  assert.doesNotMatch(source, /const host = document\.body;/, "不能直接把遮罩挂 body");
+  assert.match(source, /find\("#online-hall"\)/, "遮罩 host 优先找大厅壳");
+  assert.match(source, /find\("main"\)/, "没有大厅壳时回退到 main");
+
+  // 点遮罩才关。
+  backdrop.fire("click");
+  assert.equal(h.ONLINE.chatExpanded, false);
 });
 
 test("放大态是对话框：role / aria-modal 随开合加上与摘掉", () => {

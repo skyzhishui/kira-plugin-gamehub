@@ -145,10 +145,10 @@ async def route_group_message(plugin, event):
     """Players/notices always flush; spectators never arm a reply task.
 
     Player identity is assigned by the authenticated server transport, not by
-    message text or a guest-supplied role. Every player message is a strong
-    signal: no probability, wake-word, activity or scoring gate is consulted.
-    A trigger flushes only events with the same match scope; unscoped
-    triggers form their own batches.
+    message text or a guest-supplied role. Local player lines and notices are
+    strong signals. Online room lines force a reply only during play. A trigger
+    flushes only events with the same match scope; unscoped triggers form their
+    own batches.
     """
     if str(event.session) != GAME_SID:
         return
@@ -163,9 +163,11 @@ async def route_group_message(plugin, event):
                 or not sender or sender == message.self_id):
             return
         bridge = getattr(plugin, "_online_chat", None)
-        # Terminal or revoked scopes use the stock conversation path, not a
-        # local grant. A queued message cannot become a new room's trigger.
+        # Before and after play, leave replies to the stock lobby-style gate.
+        # Only a playing game partner force-flushes, and only its own scope.
         if bridge is None or not bridge.is_live(scope):
+            return
+        if not bridge.room_playing(scope):
             return
         event.flush(force=True, filter_fn=lambda item: remote_scope(item) == scope)
         return
