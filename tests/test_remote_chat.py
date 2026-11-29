@@ -292,7 +292,7 @@ def test_lobby_live_ingress_only_includes_ready_subscriptions(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("fmt", "text"), [("png", ""), ("gif", ""), ("png", "with caption")])
+@pytest.mark.parametrize(("fmt", "text"), [("png", ""), ("gif", ""), ("png", "with caption"), ("png", "   ")])
 async def test_lobby_direct_sticker_upload_has_one_owner(fmt, text, tmp_path, monkeypatch):
     from core.chat.message_elements import At, Reply, Sticker, Text
     from core.chat.message_utils import MessageChain
@@ -308,7 +308,7 @@ async def test_lobby_direct_sticker_upload_has_one_owner(fmt, text, tmp_path, mo
     msg_id = event.extra["gamehub_lobby_chat"].msg_id
     data = _animated_image("GIF") if fmt == "gif" else _png()
     elements = [Sticker(sticker=base64.b64encode(data).decode(), caption="not the text")]
-    payload = {"text": text}
+    payload = {"text": text.strip()}
     if text:
         agent.lobby_refs[msg_id] = 1
         elements += [Text(text), At(PAGE_USER_ID), Reply(msg_id)]
@@ -595,6 +595,24 @@ async def test_room_media_accepts_each_inline_attachment(case, expected_kind, ex
     assert link.sent == [(_ROOM, "gen", expected_text)]
     media = link.media[0]
     assert (media.kind, media.mime, media.data) == (expected_kind, expected_mime, data)
+
+
+@pytest.mark.asyncio
+async def test_room_media_with_whitespace_text_is_sent_as_media_only(monkeypatch):
+    """空白正文 + 合法附件按纯媒体发送，不再整条丢掉。"""
+    from core.chat.message_elements import Sticker, Text
+    from core.chat.message_utils import MessageChain
+
+    link = _Link()
+    chat = OnlineChat(_Plugin(link))
+    monkeypatch.setattr(chat, "is_live", lambda scope: True)
+    batch = _Batch(RoomScope(_ROOM, "gen"))
+    data = _png()
+    elements = [Text("   "), Sticker(sticker=base64.b64encode(data).decode())]
+    await chat.delivered(batch, MessageChain(elements))
+    assert link.sent == [(_ROOM, "gen", "")]
+    media = link.media[0]
+    assert (media.kind, media.mime, media.data) == ("image", "image/png", data)
 
 
 @pytest.mark.asyncio

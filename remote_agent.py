@@ -386,6 +386,7 @@ class _Turn:
     committed: bool = False
     done: str | None = None  # terminal outcome for this fence
     replay_at: float = 0.0  # 未确认写的重放节流（防止按帧速率重试）
+    retry_at: float = 0.0   # 没发出写的瞬时失败（no_view）的退避重入
 
     def take_call(self) -> bool:
         if self.model_calls >= MAX_MODEL_CALLS_PER_TURN:
@@ -494,6 +495,18 @@ class RemoteAgent:
                 record.replay_at = now + 15.0
                 self._task = self._spawn(self._play(grant), "gamehub-online-agent-turn")
             return
+        if record.retry_at and time.time() >= record.retry_at:
+            # 上一次是「还没发出写」的瞬时失败（no_view）：退避到期后同一
+            # fence 重入一次；写次数上限仍照常生效。
+            if record.attempts >= MAX_MODEL_CALLS_PER_TURN and not (
+                    grant.phase == "final" and not record.final_tried):
+                return
+            record.retry_at = 0.0
+            record.spawned = True
+            record.phase_last = grant.phase
+            record.deadline_last = grant.deadline
+            self._task = self._spawn(self._play(grant), "gamehub-online-agent-turn")
+            return
         if record.attempts >= MAX_MODEL_CALLS_PER_TURN and not (
                 grant.phase == "final" and not record.final_tried):
             # 写次数用尽，但 final 的规则 bot 兜底是最后一次机会：只要还没在
@@ -577,10 +590,8 @@ class RemoteAgent:
         try:
             outcome = await self._attempt(grant, record, read_room, read_view, submit)
         except asyncio.CancelledError:
-            if record.attempts == 0 and not record.committed:
-                # Nothing ever reached the authority: the fence still needs an
-                # answer, so a returning projection may dispatch it again
-                # (a cancelled decision is not a decided turn).
+            if not record.committed and record.rid is None:
+                # 没有未确认的写：取消不是已决定的回合，返回的投影可以重新决策。
                 record.spawned = False
             self._report(grant, record, "stopped")
             raise
@@ -589,6 +600,9 @@ class RemoteAgent:
             logger.warning("GameHub online agent turn failed")
             self._report(grant, record, "transport")
             return
+        if outcome == "no_view":
+            # 决策期间拿不到视图：没有写出去，退避后同一 fence 可以重入。
+            record.retry_at = time.time() + 15.0
         self._report(grant, record, outcome)
 
     async def _attempt(

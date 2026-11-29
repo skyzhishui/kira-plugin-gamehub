@@ -350,6 +350,74 @@ async def test_pending_replay_without_fresh_room_stops_spinning(tmp_path, monkey
 
 
 @pytest.mark.asyncio
+async def test_no_view_retries_after_backoff(tmp_path, monkeypatch, warnings):
+    """决策期间 no_view（没有写出）：退避到期后同一 fence 重入一次。"""
+    link, role = _link(tmp_path)
+    wire = _wire(link, monkeypatch)
+
+    async def step(script, read_view, submit, options):
+        if script.calls == 1:
+            return "no_view"
+        return await submit("H8")
+
+    script = Script(step)
+    agent = RemoteAgent(link, script)
+    agent.start()
+    view, _state, _seat = _project("gomoku", 2, [], 0)
+    room = _room(view=view, kind="gomoku", version=1)
+    try:
+        link._set_room(role, room)
+        await _until(lambda: any("no_view" in line for line in warnings))
+        record = agent._turns[ROOM]
+        assert record.retry_at and record.done is None and not record.committed
+        agent._room_changed(room)
+        await asyncio.sleep(0.05)
+        assert script.calls == 1  # 退避未到期不重入
+        record.retry_at = time.time() - 1
+        agent._room_changed(room)
+        await _until(lambda: record.committed and not agent._tasks)
+        assert script.calls == 2 and len(wire.writes) == 1
+    finally:
+        await agent.close()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_after_cancelled_illegal_retries(tmp_path, monkeypatch, warnings):
+    """取消时没有未确认的写（非法落子后 rid 已清空）：重连同一 fence 仍要重新决策。"""
+    link, role = _link(tmp_path)
+    wire = _wire(link, monkeypatch, [OnlineError("illegal_move", 400), {"applied": True, "room_id": ROOM}])
+    reached = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def step(script, read_view, submit, options):
+        if script.calls == 1:
+            assert await submit("Z99") == "illegal"
+            reached.set()
+            await gate.wait()
+            return "illegal"
+        return await submit("H8")
+
+    script = Script(step)
+    agent = RemoteAgent(link, script)
+    agent.start()
+    view, _state, _seat = _project("gomoku", 2, [], 0)
+    room = _room(view=view, kind="gomoku", version=1)
+    try:
+        link._set_room(role, room)
+        await asyncio.wait_for(reached.wait(), 2)
+        record = agent._turns[ROOM]
+        assert record.attempts == 1 and record.rid is None and not record.committed
+        link._set_room(role, None)  # 断线取消任务
+        await _until(lambda: not agent._tasks)
+        link._set_room(role, room)  # 同一 fence 恢复
+        await _until(lambda: record.committed and not agent._tasks)
+        assert script.calls == 2 and len(wire.writes) == 2
+        assert wire.writes[1]["body"]["action"]["move"] == "H8"
+    finally:
+        await agent.close()
+
+
+@pytest.mark.asyncio
 async def test_rid_reuse_different_move(tmp_path, monkeypatch, warnings):
     """3. rid_reuse_different_move → rid_conflict 归类，无热循环。"""
     link, role = _link(tmp_path)

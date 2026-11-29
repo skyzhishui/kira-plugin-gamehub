@@ -270,7 +270,9 @@ class OnlineChat:
                 return
             raw_text = "".join(e.text for e in elements if isinstance(e, Text))
             text = _text(raw_text)
-            if (raw_text != "" and not text) or (text and not link.safe_chat_text(text)):
+            # 纯空白正文 + 合法附件按纯媒体发送；非空但不可安全转发的正文
+            # （凭据样式/超长）仍然整条丢弃，不能只把附件发出去。
+            if (raw_text.strip() and not text) or (text and not link.safe_chat_text(text)):
                 return
             scope = link.lobby_agent_scope()
             ingress = link.lobby_live_ingress()
@@ -313,10 +315,12 @@ class OnlineChat:
                     return
                 # An element that cannot become a valid attachment must not
                 # degrade into a text-only send (same contract as the lobby).
+                # 空白正文 + 合法附件按纯媒体发送；非空但不可安全转发的正文
+                # （凭据样式/超长）仍然整条丢弃。
+                if raw_text.strip() and not text:
+                    return
                 media = (await asyncio.to_thread(attachment, elements)
                          if any(isinstance(e, (Image, Record, Sticker)) for e in elements) else None)
-                if raw_text != "" and not text:
-                    return
                 if media is None:
                     if text:
                         await link.reply_as_agent(scope.room, scope.generation, text)
@@ -359,7 +363,7 @@ class OnlineChat:
                     self._room_pending.discard(key)
             else:
                 route = self._lobby_reply_route(batch, link)
-                if route is None or (raw_text != "" and not text):
+                if route is None or (raw_text.strip() and not text):
                     return
                 scope, ingress = route
                 event_id = getattr(batch, "event_id", None)
