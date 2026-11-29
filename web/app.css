@@ -5444,6 +5444,13 @@ html.dark {
   .hub-inner.is-online #online-lobby > .chat > .online-compose { flex: 0 0 auto; margin-top: auto; }
 }
 
+/* 1041–1259px：房间还没进入「大屏满屏」布局（那条在 >=1260），别让 1041 的
+ * 大厅满屏规则把 .hub-inner 钉死在视口高；否则 .online-hall 的 overflow:hidden
+ * 会把牌桌/操作区裁掉且无法滚动。此区间房间按内容高，交给 .hub 滚动。 */
+@media (min-width: 1041px) and (max-width: 1259px) {
+  .hub-inner.is-online.is-room-live { height: auto; }
+}
+
 /* 大屏：房间占满在线面板（英雄横幅让位），一屏装下对局：舞台在左、侧栏在右，
  * 棋盘吃掉多余高度。低于这个宽度就把页面交给 .hub 滚动，不硬裁牌桌。 */
 @media (min-width: 1260px) {

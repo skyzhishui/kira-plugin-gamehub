@@ -184,7 +184,7 @@ node tests/chrome-spectate-takeover.mjs    # 观战只读 + 换席上场
 
 ### 版本与门禁
 
-- 在线相关现值：`app.css?v=k34`、`hub.js` / `match.js?v=k60`、`online-hub.js?v=k60`、
+- 在线相关现值：`app.css?v=k35`、`hub.js` / `match.js?v=k60`、`online-hub.js?v=k60`、
   `shared/online.js?v=k39`、`shared/online-core.js?v=k39`、`lobby-media.js?v=k39`、
   `shared/match-render.js?v=k19`、`chat-panel.js?v=k21`、`online-room.js?v=k5`。
 - `web/tests/module-cache.test.js` 逐边校验 import 图：同一文件在同一页面只能有一种令牌，
