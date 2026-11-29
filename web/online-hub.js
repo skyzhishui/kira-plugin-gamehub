@@ -236,7 +236,9 @@ function resetOnlineChatState() {
   ONLINE.lobbySeenSeq = 0;
   ONLINE.lobbyNewCount = 0;
   ONLINE.chatExpanded = false;
-  dropLobbyChatBackdrop();
+  // 只清状态不落 DOM 会留下 .is-expanded / role="dialog" 和「还原」文案：
+  // 换服或登出后点「还原」反而会展开一个没有遮罩的浮层。统一在状态归零后落一遍。
+  applyLobbyChatSheet();
   ONLINE.roomError = "";
   ONLINE.resignArmed = "";
   clearTimeout(ONLINE.resignTimer);

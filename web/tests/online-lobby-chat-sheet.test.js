@@ -554,6 +554,10 @@ test("遮罩：放大时挂在 body 上，点它还原，收起后不留节点",
   assert.ok(h.backdrop());
   h.resetOnlineChatState();
   assert.equal(h.backdrop(), null, "resetOnlineChatState 也要收遮罩");
+  // 只清状态不落 DOM 会留下整屏类和「还原」文案：换服后点一下反而展开无遮罩浮层。
+  assert.equal(column.classList.contains("is-expanded"), false, "reset 后不能还留着整屏类");
+  assert.equal(column.attrs.role, undefined, "reset 也要摘掉对话框语义");
+  assert.equal(h.button(column).textContent, "放大", "reset 后按钮文案回到放大");
 });
 
 test("放大态是对话框：role / aria-modal 随开合加上与摘掉", () => {
