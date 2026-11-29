@@ -14,7 +14,7 @@
  * - 状态与错误文案（中文在页面；失败原因不回声令牌）；
  * - 头像地址白名单（只认同源或同一 server 基址，其余一律走兜底）；
  * - 头像兜底（按 identity_id 稳定配色，同一人每次登录颜色一致）；
- * - 大厅花名册 / 房间卡片 / 聊天行 / 房间视图的防御性归一；
+ * - 大厅花名册 / 房间卡片 / 聊天行 / 房间视图 / 走子日志的防御性归一；
  * - 命令帧 shape（type/room/payload/rid）。
  *
  * 不发请求、不读存储：真正调后端的是各宿主页面（Nori hub.js / Kira online-hub.js）
@@ -459,6 +459,26 @@ export function normalizeChatQuote(raw) {
   };
 }
 
+/** 附件 id：64 位小写十六进制（与服务端/大厅同一判据）。 */
+const CHAT_MEDIA_ID_RE = /^[0-9a-f]{64}$/;
+const CHAT_MEDIA_KINDS = new Set(["image", "voice"]);
+
+/**
+ * 一条消息的可选附件：`{kind:"image"|"voice", media_id:"<64hex>"}`。
+ * 形状严格校验（kind 只认两种、id 必须 64 位小写十六进制），归一后是
+ * `{kind, mediaId}`；形状不对一律当没有附件——地址由渲染侧按 configured
+ * authority 现拼，这里不接受也不编造任何 URL。
+ */
+export function normalizeChatMedia(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const kind = String(raw.kind == null ? "" : raw.kind).trim();
+  if (!CHAT_MEDIA_KINDS.has(kind)) return null;
+  const rawId = raw.media_id == null ? raw.mediaId : raw.media_id;
+  const mediaId = String(rawId == null ? "" : rawId).trim();
+  if (!CHAT_MEDIA_ID_RE.test(mediaId)) return null;
+  return { kind, mediaId };
+}
+
 /**
  * 上行聊天载荷：只有 `text` 时与历史逐字节相同；带 @/引用才追加
  * `mentions`（按 identity_id 去重、上限 8）与 `quote`（只送 seq+msg_id，
@@ -510,9 +530,13 @@ export function sharedDisplayNames(people) {
 /**
  * 聊天/事件行。服务端 wire 的 sender 是对象：
  * `{identity_id, kind, display, avatar_url, client_family}`，事件还带
- * `msg_id / seq / ts / mentions / quote`；也兼容旧的纯字符串 sender / display。
- * `uid` 按服务端身份归属，头像/名字按 UID 归属：同一身份换昵称不会串行。
- * `avatarUrl` 原样留着（是否可信由 `safeAvatarUrl` 在渲染时判定）。
+ * `msg_id / seq / ts / mentions / quote`，以及可选的 `media`
+ * （`{kind:"image"|"voice", media_id:"<64hex>"}`）；也兼容旧的纯字符串
+ * sender / display。`uid` 按服务端身份归属，头像/名字按 UID 归属：同一身份
+ * 换昵称不会串行。`avatarUrl` 原样留着（是否可信由 `safeAvatarUrl` 判定）。
+ *
+ * 只有附件、没有正文的发言是合法消息：`text` 为空但有合法 `media` 时保留一行，
+ * 渲染侧按附件画；非法 `media` 当没有（有正文照常、纯附件则整条丢弃）。
  */
 export function normalizeEvents(raw, limit = 50) {
   if (!Array.isArray(raw)) return [];
@@ -520,7 +544,8 @@ export function normalizeEvents(raw, limit = 50) {
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const text = String(item.text || item.message || "").trim();
-    if (!text) continue;
+    const media = normalizeChatMedia(item.media);
+    if (!text && !media) continue;
     const sender = item.sender && typeof item.sender === "object" ? item.sender : null;
     const display = String(
       (sender && sender.display) || item.display || (typeof item.sender === "string" ? item.sender : "") || "大厅"
@@ -532,7 +557,7 @@ export function normalizeEvents(raw, limit = 50) {
       .map(normalizeChatMention)
       .filter(Boolean)
       .slice(0, MAX_CHAT_MENTIONS);
-    out.push({
+    const line = {
       key: String(item.msg_id || item.id || item.seq || out.length),
       msgId: String(item.msg_id || item.id || "").trim(),
       seq: Number.isInteger(seq) ? seq : null,
@@ -547,8 +572,96 @@ export function normalizeEvents(raw, limit = 50) {
       text,
       mentions,
       quote: normalizeChatQuote(item.quote),
-    });
+    };
+    // 没有附件时不加这个键：纯文本行的形状与旧版逐项相同。
+    if (media) line.media = media;
+    out.push(line);
     if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/* ---------------- 走子日志（room.move.history → GET /v1/rooms/{id}/moves） ----------------
+ *
+ * 服务端一页：`{moves:[{seq, seat, action, move, cards?, t}], truncated, next}`
+ * （见 gamehub-server 走子日志端点契约）。`seq` = match_version（从 2 起连续升序），
+ * `t` 是**整数秒**，`next` 是下一次请求的排他游标。
+ *
+ * 这里逐行严格校验，畸形行整行丢弃：宁可少一行记录，也不把认不出的形状交给
+ * 本地 renderLog（它按 `{seat, move, t 毫秒, cards?}` 渲染）。
+ */
+
+/** 服务端承认的两种日志动作：落子/出牌，以及认输（契约里 move 恒为 null）。 */
+export const MOVE_ACTIONS = Object.freeze(["move", "resign"]);
+
+/**
+ * 走子日志页面归一：`{moves:[{seq, seat, action, move, cards?, t}], truncated, next}`。
+ *
+ * 严格判据（任一不满足就丢这一行）：
+ * - `seq` 正整数、`seat` 非负整数（与服务端座位号同口径）；
+ * - `action` 只认 `move` / `resign`；`move` 是字符串，认输行一律归成 null；
+ * - `cards` 出现时必须是字符串数组（斗地主出牌行），否则整行丢弃；
+ * - `t` 是有限的非负秒数（渲染侧自己 ×1000）。
+ *
+ * 同一 seq 后到者为准，结果按 seq 升序：分页累积时可以放心 concat 后再归一。
+ * 非对象 payload（含裸数组）都退回空结果，不抛错。
+ * `next` 缺失时退到末行 seq；一行都没有就是 null（调用方沿用自己手里的游标）。
+ */
+export function normalizeMoves(payload) {
+  const source = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+  const rows = Array.isArray(payload) ? payload : source.moves;
+  const bySeq = new Map();
+  for (const item of Array.isArray(rows) ? rows : []) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const { seq, seat, t } = item;
+    const action = String(item.action == null ? "" : item.action);
+    if (!Number.isInteger(seq) || seq < 1) continue;
+    if (!Number.isInteger(seat) || seat < 0) continue;
+    if (!MOVE_ACTIONS.includes(action)) continue;
+    if (!Number.isFinite(t) || t < 0) continue;
+    let move = null;
+    if (action === "move") {
+      if (typeof item.move !== "string" || !item.move.trim()) continue;
+      move = item.move;
+    }
+    let cards = null;
+    if (item.cards != null) {
+      if (!Array.isArray(item.cards) || !item.cards.length) continue;
+      if (!item.cards.every((card) => typeof card === "string" && card.trim())) continue;
+      cards = item.cards;
+    }
+    const row = { seq, seat, action, move, t };
+    if (cards) row.cards = cards;
+    bySeq.set(seq, row);
+  }
+  const moves = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+  let next = null;
+  if (Number.isInteger(source.next) && source.next >= 0) next = source.next;
+  else if (moves.length) next = moves[moves.length - 1].seq;
+  return { moves, truncated: source.truncated === true, next };
+}
+
+/**
+ * 日志行 → 本地 `renderLog` 直接可吃的形状：`{seat, move, t(毫秒), cards?}`。
+ *
+ * - `t` 秒 × 1000，四舍五入到毫秒（服务端是整数秒，渲染侧 `fmtClock` 要毫秒）；
+ * - 认输行与两仓本地对局同口径：`move` 就写规范形式 `"resign"`，
+ *   「认输」两个字由 `renderLog` / `games/<kind>/logic.js` 自己翻译（文案只有一份）；
+ * - 没有内容的非认输行（空 move）直接丢掉，免得记录里出现孤零零的 `?`。
+ */
+export function movesToLog(moves) {
+  const out = [];
+  for (const row of Array.isArray(moves) ? moves : []) {
+    if (!row || typeof row !== "object") continue;
+    const t = Number(row.t);
+    if (!Number.isInteger(row.seat) || row.seat < 0 || !Number.isFinite(t) || t < 0) continue;
+    const action = String(row.action == null ? "" : row.action);
+    const move = action === "resign" ? "resign" : String(row.move == null ? "" : row.move).trim();
+    if (!move) continue;
+    const line = { seat: row.seat, move, t: Math.round(t * 1000) };
+    const cards = (Array.isArray(row.cards) ? row.cards : []).filter((card) => typeof card === "string" && card);
+    if (cards.length) line.cards = cards;
+    out.push(line);
   }
   return out;
 }
@@ -983,13 +1096,19 @@ export function waitingReadinessKira(room, { myId = "", admitted = false, specta
 }
 
 /**
- * room.state 投影 → 现有游戏渲染器消费的 MatchView 形状（Nori 版）。
+ * room.state 投影 → 现有游戏渲染器消费的 MatchView 形状（两仓共用）。
  *
  * 只做**结构搬运**，不推导规则、不补私有字段：
  * - `view` 原样透传（服务端已按座位投影，含本人合法手/手牌，不含对手私有信息）；
  * - `me` 用座位号；`seats` 由 chairs 的公开 profile 拼，座位名不猜；
  * - `status.waitingOn` 取服务端 turn.seat，不按昵称/角色推断；
- * - 观战（seat=null）不伪造 `you`。
+ * - 观战（seat=null）不伪造 `you`；
+ * - `chat` 是归一后的聊天事件行（`normalizeEvents`，含 P2 的 `media`），
+ *   `chatSeq` / `chatTruncated` 一并带下去给聊天面板做游标与「更早」提示；
+ * - `log` / `logNext` / `logTruncated` 是走子日志（`movesToLog()` 行、下一次
+ *   `room.move.history` 的 since、截断旗标）：**显式传入或写回房间投影均可**，
+ *   两种存放方式都对。`normalizeRoom` 每帧重建房间对象，靠写回传递的调用方
+ *   需自行处理帧间丢失（页级累积与 best-effort 写回都是合法取舍）；缺席就是空日志。
  *
  * 这样单机 `match.js` 与在线房间共用同一批 games/* 模块，Kira 也能直接复用。
  */
@@ -1019,8 +1138,12 @@ export function roomToMatchView(room) {
     // 代打中：棋盘不接人类点击（AI 正在替这个座位行棋）。
     delegated: room.delegated === true,
     spectator: room.viewerRole !== "player",
-    chat: [],
-    log: [],
+    chat: Array.isArray(room.chat) ? room.chat : [],
+    chatSeq: Number.isInteger(room.chatSeq) ? room.chatSeq : 0,
+    chatTruncated: room.chatTruncated === true,
+    log: Array.isArray(room.log) ? room.log : [],
+    logNext: Number.isInteger(room.logNext) && room.logNext >= 0 ? room.logNext : 0,
+    logTruncated: room.logTruncated === true,
   };
 }
 
@@ -1030,6 +1153,10 @@ export function roomToMatchView(room) {
  * 渲染器只读这几样：`view`（服务端局面）、`me`（座位号，观战为 -1）、
  * `seats`（按座位索引的名字/角色，牌桌用来称呼对手）、`labels`（飞行棋兜底名）。
  * 这里是「服务端投影 → 渲染器」唯一的转换点，不在页面里按棋种分叉。
+ *
+ * @deprecated 与 `roomToMatchView` 重复。两个 hub 迁移到同一渲染层后只留
+ *   `roomToMatchView`（观战用 `me === null`，Kira 侧再按需折成 -1）。
+ *   为免打断调用方，导出与返回值保持原样，等迁移完成由统一收尾删除；新代码别再用。
  */
 export function rendererMatch(room) {
   const seats = seatLayout(room);
@@ -1281,8 +1408,9 @@ export function agentControlBody(op, { room = "", kind = "", visibility = "", pa
 export function publicCommandPayload(type, payload = {}) {
   const source = payload && typeof payload === "object" ? payload : {};
   if (type === "room.delegate") return { delegate: source.delegate === true };
-  if (type === "room.chat.history") {
-    // 只接受真正的整数（后端 type(since) is int）：字符串/小数一律回 0
+  if (type === "room.chat.history" || type === "room.move.history") {
+    // 只接受真正的整数（后端 type(since) is int）：字符串/小数一律回 0。
+    // 聊天回补与走子日志共用同一个排他游标口径。
     const since = source.since;
     return { since: Number.isInteger(since) && since >= 0 ? since : 0 };
   }
@@ -1337,7 +1465,10 @@ export function mergeChatEvents(...lists) {
 }
 
 /**
- * `GET /online` 的能力提示（Nori 版）：后端没说时返回 null（未知，界面按「先试一次」处理）。
+ * `GET /online` 的能力提示（两仓同形）：后端没说时返回 null（未知，界面按「先试一次」处理）。
+ *
+ * `moves` 是走子日志回补（`room.move.history`）的能力位：旧服务端没有这一位，
+ * 于是保持 null；宿主在第一次失败后 `markUnsupported("moves")` 优雅降级。
  */
 export function normalizeCapabilities(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
@@ -1348,6 +1479,7 @@ export function normalizeCapabilities(raw) {
     delegate: flag("delegate"),
     takeover: flag("takeover"),
     chatHistory: flag("chat_history"),
+    moves: flag("moves"),
     notice: flag("notice"),
   };
 }

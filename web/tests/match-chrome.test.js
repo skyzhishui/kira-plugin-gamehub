@@ -22,6 +22,8 @@ import fs from "node:fs";
 const readSrc = (rel) => fs.readFileSync(new URL(rel, import.meta.url), "utf8").replace(/\r\n/g, "\n");
 
 const matchJs = readSrc("../match.js");
+// 座位/状态/记录/棋盘外壳的渲染核心已抽到 shared/match-render.js，两个页面共用。
+const renderJs = readSrc("../shared/match-render.js");
 const matchHtml = readSrc("../match.html");
 const hubJs = readSrc("../hub.js");
 const appCss = readSrc("../app.css");
@@ -43,13 +45,13 @@ test("paused chip: its own neutral style, never the .hidden display:none utility
 /* ---------------- 2) three-seat turn: one source ---------------- */
 
 test("three-seat turn source is shared: match page delegates and the lobby uses turnSeatOf", () => {
-  // The match page still derives from turnSeatOf first; its only fallback is
+  // The shared render core still derives from turnSeatOf first; its only fallback is
   // UNO's `view.current` for frames whose waitingOn is missing.
-  assert.match(matchJs, /function waitingOnSeat\(match\) \{\s*const seat = turnSeatOf\(match\);/, "match page delegates to the helper");
-  assert.match(matchJs, /if \(seat\) return seat;/, "helper result wins before any fallback");
-  assert.match(matchJs, /const cur = v && v\.current != null \? Number\(v\.current\) : NaN;/, "fallback is UNO view.current only");
+  assert.match(renderJs, /export function waitingOnSeat\(match\) \{\s*const seat = turnSeatOf\(match\);/, "the shared renderer delegates to the helper");
+  assert.match(renderJs, /if \(seat\) return seat;/, "helper result wins before any fallback");
+  assert.match(renderJs, /const cur = v && v\.current != null \? Number\(v\.current\) : NaN;/, "fallback is UNO view.current only");
   assert.match(hubJs, /const w = turnSeatOf\(match\) \|\| unoSeatOf\(match\);/, "lobby turn line uses the same helper (UNO fallback only)");
-  assert.doesNotMatch(matchJs, /seats\.length >= 3/, "match page keeps no second three-seat rule");
+  assert.doesNotMatch(renderJs, /seats\.length >= 3/, "the shared renderer keeps no second three-seat rule");
   assert.doesNotMatch(hubJs, /seats\.length >= 3/, "lobby keeps no second three-seat rule");
 });
 

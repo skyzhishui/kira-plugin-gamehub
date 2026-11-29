@@ -288,7 +288,7 @@ try {
         const b = document.getElementById("online-resign");
         if (!b) return null;
         const r = b.getBoundingClientRect();
-        return { label: b.textContent, w: +r.width.toFixed(1), h: +r.height.toFixed(1), ids: [...document.querySelectorAll("#online-room .online-actions [id]")].map((n) => n.id) };
+        return { label: b.textContent, w: +r.width.toFixed(1), h: +r.height.toFixed(1), ids: [...document.querySelectorAll("#online-room .action-row [id]")].map((n) => n.id) };
       })()`);
       console.log(`room ${kind}: ${JSON.stringify(info)}`);
       assert.ok(info, `room ${kind}: #online-resign missing`);

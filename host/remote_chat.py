@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 from collections import OrderedDict
 from typing import NamedTuple
+from weakref import ref
 
+from .lobby_media import LobbyMediaError, attachment
 from .session import GAME_SID, LOBBY_SID, PAGE_USER_ID
 
 if __package__.count("."):
-    from ..online import OnlineError, _LOBBY_MSG_ID, _RID, _SECRET_TEXT, _UID, _matches
+    from ..online import LobbyMediaWrite, OnlineError, _LOBBY_MSG_ID, _RID, _SECRET_TEXT, _UID, _matches, _media_ref
 else:  # Standalone plugin tests.
-    from online import OnlineError, _LOBBY_MSG_ID, _RID, _SECRET_TEXT, _UID, _matches
+    from online import LobbyMediaWrite, OnlineError, _LOBBY_MSG_ID, _RID, _SECRET_TEXT, _UID, _matches, _media_ref
 
 _MAX_TEXT = 500
 _MAX_SEEN = 1024
@@ -69,6 +72,25 @@ def _text(value) -> str:
     return value
 
 
+def _lobby_payload(elements, link, text: str) -> dict:
+    from core.chat.message_elements import At, Reply
+
+    payload = {"text": text}
+    # Resolve the host's local admin alias to the authority UID.
+    targets = (link.local_chat_identity() if e.pid == PAGE_USER_ID else e.pid
+               for e in elements if isinstance(e, At))
+    mentions = dict.fromkeys(uid for uid in targets if _matches(_UID, uid))
+    if mentions:
+        payload["mentions"] = [{"identity_id": uid} for uid in list(mentions)[:8]]
+    # Forward explicit references only; automatic quoting can bounce replies between agents.
+    for element in elements:
+        if (isinstance(element, Reply) and _matches(_LOBBY_MSG_ID, element.message_id)
+                and (seq := link.lobby_reference(element.message_id)) is not None):
+            payload["quote"] = {"seq": seq, "msg_id": element.message_id}
+            break
+    return payload
+
+
 class OnlineChat:
     def __init__(self, plugin) -> None:
         self._plugin = plugin
@@ -76,6 +98,10 @@ class OnlineChat:
         self._terminal: OrderedDict[tuple, str] = OrderedDict()
         self._lobby_sent: OrderedDict[tuple, object] = OrderedDict()
         self._lobby_pending: set[tuple] = set()
+        self._lobby_media_writes: OrderedDict[tuple, tuple[ref, LobbyMediaWrite, dict, tuple[str, bytes]]] = OrderedDict()
+        self._room_sent: OrderedDict[tuple, object] = OrderedDict()
+        self._room_pending: set[tuple] = set()
+        self._room_media_writes: OrderedDict[tuple, tuple[ref, LobbyMediaWrite, str, tuple[str, bytes]]] = OrderedDict()
         self._terminal_lock = asyncio.Lock()
 
     def is_live(self, scope: RoomScope) -> bool:
@@ -87,6 +113,11 @@ class OnlineChat:
         if (command != "room.chat" or link is not self._plugin.online_link
                 or not getattr(self._plugin.settings, "page_chat_enabled", True)
                 or result.get("applied") is not True or not isinstance(payload, dict)):
+            return
+        # Accept the authority's optional attachment reference without
+        # inventing a local download path. Like the lobby, only text wakes the
+        # host; a media-only line stays in the room's own page history.
+        if payload.get("media") is not None and _media_ref(payload["media"]) is None:
             return
         text = _text(payload.get("text"))
         identity = link.local_chat_identity()
@@ -158,6 +189,34 @@ class OnlineChat:
                 or origin.agent is None or link.lobby_agent_scope() != origin.agent):
             event.stop()
 
+    def _lobby_reply_route(self, batch, link):
+        if link is None or self._plugin.online_link is not link or not self._enabled():
+            return None
+        scope = link.lobby_agent_scope()
+        origins = [_lobby_origin(message) for message in (getattr(batch, "messages", None) or [batch])]
+        if scope is None or any(origin is None or origin.agent != scope or not link.lobby_ingress_live(*origin.ingress)
+                                for origin in origins):
+            return None
+        return scope, {origin.ingress for origin in origins}
+
+    async def register_lobby_media_tags(self, batch, tags) -> None:
+        """Only the scoped lobby may generate native media for this adapter."""
+        if str(getattr(batch, "sid", "") or "") != LOBBY_SID:
+            return
+        # Kira's higher-priority stock hook reads event capabilities directly.
+        # Replace its media tags (including selfie, which can read paths) even
+        # when this batch is stale or no compatible provider is configured.
+        # Keep the stock sticker tag: it only loads host-configured stickers.
+        tags.unregister("img", "selfie", "record")
+        link = self._plugin.online_link
+        route = self._lobby_reply_route(batch, link)
+        if route is None:
+            return
+        from .lobby_media_tags import register_lobby_media
+
+        await register_lobby_media(self._plugin.ctx, batch.sid, tags, batch.supported_elements,
+                                   current=lambda: self._lobby_reply_route(batch, link) == route)
+
     async def terminal(self, link, room: str, generation: str, payload, rid) -> dict:
         if (not isinstance(payload, dict) or payload.keys() != {"text"} or not (text := _text(payload["text"]))
                 or not link.safe_chat_text(text)):
@@ -197,60 +256,162 @@ class OnlineChat:
             logger.warning("GameHub online chat could not enter the host pipeline")
             return False
 
+    async def delivered_direct(self, action) -> None:
+        """Forward a sticker send observed by the lobby adapter, with or without a reply batch."""
+        from core.chat.message_elements import Sticker, Text
+        from core.plugin import logger
+
+        try:
+            link = getattr(self._plugin, "online_link", None)
+            if link is None or not self._enabled():
+                return
+            elements = getattr(action, "message_list", ()) or ()
+            if not any(isinstance(element, Sticker) for element in elements):
+                return
+            raw_text = "".join(e.text for e in elements if isinstance(e, Text))
+            text = _text(raw_text)
+            # 纯空白正文 + 合法附件按纯媒体发送；非空但不可安全转发的正文
+            # （凭据样式/超长）仍然整条丢弃，不能只把附件发出去。
+            if (raw_text.strip() and not text) or (text and not link.safe_chat_text(text)):
+                return
+            scope = link.lobby_agent_scope()
+            ingress = link.lobby_live_ingress()
+            if scope is None or not ingress:
+                return
+            media = await asyncio.to_thread(attachment, elements)
+            if not text and media is None:
+                return
+            await link.reply_in_lobby(
+                scope, ingress, _lobby_payload(elements, link, text), media=media,
+                write=LobbyMediaWrite() if media is not None else None,
+                current=lambda: self._plugin.online_link is link and self._enabled(),
+            )
+        except (LobbyMediaError, OnlineError):
+            logger.warning("GameHub online agent sticker was not sent")
+        except Exception:  # A failed mirror must not fail the host adapter send.
+            logger.warning("GameHub online agent sticker was not sent (unexpected error)")
+
     async def delivered(self, batch, action) -> None:
         sid = str(getattr(batch, "sid", "") or "")
         if sid not in (GAME_SID, LOBBY_SID) or not self._enabled():
             return
-        from core.chat.message_elements import At, Reply, Text
+        from core.chat.message_elements import Image, Record, Sticker, Text
         from core.plugin import logger
 
         elements = getattr(action, "message_list", ()) or ()
-        text = _text("".join(e.text for e in elements if isinstance(e, Text)))
+        if sid == LOBBY_SID and any(isinstance(element, Sticker) for element in elements):
+            return  # The adapter sink owns all lobby sticker sends.
+        raw_text = "".join(e.text for e in elements if isinstance(e, Text))
+        text = _text(raw_text)
         # `_stop_online` clears the link as soon as the host stops; a reply that
         # was already in flight must not dereference it here.
         link = getattr(self._plugin, "online_link", None)
-        if not text or link is None or not link.safe_chat_text(text):
+        if link is None or (text and not link.safe_chat_text(text)):
             return
         try:
             if sid == GAME_SID:
                 scope = _reply_scope(batch)
-                if scope is not None and self.is_live(scope):
-                    await link.reply_as_agent(scope.room, scope.generation, text)
-            else:
-                messages = getattr(batch, "messages", None) or [batch]
-                origins = [_lobby_origin(message) for message in messages]
-                scope = link.lobby_agent_scope()
-                if scope is None or any(item is None or item.agent != scope or not link.lobby_ingress_live(*item.ingress)
-                                        for item in origins):
+                if scope is None or not self.is_live(scope):
                     return
+                # An element that cannot become a valid attachment must not
+                # degrade into a text-only send (same contract as the lobby).
+                # 空白正文 + 合法附件按纯媒体发送；非空但不可安全转发的正文
+                # （凭据样式/超长）仍然整条丢弃。
+                if raw_text.strip() and not text:
+                    return
+                media = (await asyncio.to_thread(attachment, elements)
+                         if any(isinstance(e, (Image, Record, Sticker)) for e in elements) else None)
+                if media is None:
+                    if text:
+                        await link.reply_as_agent(scope.room, scope.generation, text)
+                    return
+                key = (scope.room, scope.generation, id(action))
+                previous = self._room_sent.get(key)
+                if (previous() if isinstance(previous, ref) else previous) is action or key in self._room_pending:
+                    return
+                signature = (media.kind, hashlib.sha256(media.data).digest())
+                self._room_pending.add(key)
+                try:
+                    if not self.is_live(scope):
+                        return
+                    prior = self._room_media_writes.get(key)
+                    if prior is not None and prior[0]() is not action:
+                        prior = None
+                    if prior is None:
+                        write = LobbyMediaWrite()
+                        self._room_media_writes[key] = ref(action), write, text, signature
+                        self._room_media_writes.move_to_end(key)
+                        if len(self._room_media_writes) > _MAX_SEEN:
+                            self._room_media_writes.popitem(last=False)
+                    else:
+                        # A retry needs the original media ID and command payload.
+                        _, write, original_text, original_signature = prior
+                        if signature != original_signature or text != original_text:
+                            return
+                        text = original_text
+                    applied = await link.reply_as_agent(
+                        scope.room, scope.generation, text, media=media, write=write,
+                        current=lambda: self._plugin.online_link is link and self._enabled(),
+                    )
+                    if applied:
+                        self._room_media_writes.pop(key, None)
+                        self._room_sent[key] = ref(action)
+                        self._room_sent.move_to_end(key)
+                        if len(self._room_sent) > _MAX_SEEN:
+                            self._room_sent.popitem(last=False)
+                finally:
+                    self._room_pending.discard(key)
+            else:
+                route = self._lobby_reply_route(batch, link)
+                if route is None or (raw_text.strip() and not text):
+                    return
+                scope, ingress = route
                 event_id = getattr(batch, "event_id", None)
                 if not isinstance(event_id, str) or not event_id:
                     return
                 key = (event_id, id(action))
-                if key in self._lobby_sent or key in self._lobby_pending:
+                previous = self._lobby_sent.get(key)
+                if (previous() if isinstance(previous, ref) else previous) is action or key in self._lobby_pending:
                     return
-                # Only explicit references from the model are sent; automatic
-                # quoting could bounce an otherwise plain reply between agents.
-                payload = {"text": text}
-                # Kira sees accepted local player messages under its native
-                # admin sender ID; resolve that alias to the authority UID.
-                targets = (link.local_chat_identity() if e.pid == PAGE_USER_ID else e.pid
-                           for e in elements if isinstance(e, At))
-                mentions = dict.fromkeys(uid for uid in targets if _matches(_UID, uid))
-                if mentions:
-                    payload["mentions"] = [{"identity_id": uid} for uid in list(mentions)[:8]]
-                for element in elements:
-                    if (isinstance(element, Reply) and _matches(_LOBBY_MSG_ID, element.message_id)
-                            and (seq := link.lobby_reference(element.message_id)) is not None):
-                        payload["quote"] = {"seq": seq, "msg_id": element.message_id}
-                        break
+                payload = _lobby_payload(elements, link, text)
                 self._lobby_pending.add(key)
                 try:
-                    if await link.reply_in_lobby(scope, {item.ingress for item in origins}, payload):
-                        self._lobby_sent[key] = action
+                    media = (await asyncio.to_thread(attachment, elements)
+                             if any(isinstance(e, (Image, Record)) for e in elements) else None)
+                    if self._lobby_reply_route(batch, link) != route or (not text and media is None):
+                        return
+                    prior = self._lobby_media_writes.get(key)
+                    if prior is not None and prior[0]() is not action:
+                        prior = None
+                    if media is None:
+                        if prior is not None:
+                            return
+                        applied = await link.reply_in_lobby(scope, ingress, payload)
+                    else:
+                        signature = (media.kind, hashlib.sha256(media.data).digest())
+                        if prior is None:
+                            write = LobbyMediaWrite()
+                            self._lobby_media_writes[key] = ref(action), write, payload, signature
+                            self._lobby_media_writes.move_to_end(key)
+                            if len(self._lobby_media_writes) > _MAX_SEEN:
+                                self._lobby_media_writes.popitem(last=False)
+                        else:
+                            # A retry needs both the original media ID and the original command payload.
+                            _, write, original_payload, original_signature = prior
+                            if signature != original_signature or payload["text"] != original_payload["text"]:
+                                return
+                            payload = original_payload
+                        applied = await link.reply_in_lobby(
+                            scope, ingress, payload, media=media, write=write,
+                            current=lambda: self._plugin.online_link is link and self._enabled(),
+                        )
+                    if applied:
+                        self._lobby_media_writes.pop(key, None)
+                        self._lobby_sent[key] = ref(action) if media is not None else action
+                        self._lobby_sent.move_to_end(key)
                         if len(self._lobby_sent) > _MAX_SEEN:
                             self._lobby_sent.popitem(last=False)
                 finally:
                     self._lobby_pending.discard(key)
-        except OnlineError:
+        except (LobbyMediaError, OnlineError):
             logger.warning("GameHub online agent chat was not sent")

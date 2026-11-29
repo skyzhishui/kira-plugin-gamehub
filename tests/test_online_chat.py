@@ -1,15 +1,18 @@
 """Authority chat and spectator contracts at the real Kira route boundary."""
 
 import asyncio
+import base64
 import importlib
 import re
 from io import BytesIO
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from test_online_kira import _bind, _plugin, authority, kira
 from test_online_link import _wait_for
+from test_remote_chat import _animated_image, _png, _wav
 
 pytestmark = pytest.mark.live
 
@@ -136,7 +139,7 @@ async def test_authority_lobby_routes_native_mentions_quotes_and_agent_replies(k
             await local_chat({"text": "hello main AI", "mentions": [target]}, "local-agent")
             addressed = await _wait_for(lambda: len(events) > 2 and events[2])
             assert addressed.is_mentioned
-            assert set(addressed.supported_elements) == {"text", "at", "reply"}
+            assert set(addressed.supported_elements) == {"text", "at", "reply", "img", "record", "sticker"}
             at = next(ele for ele in addressed.message.chain if isinstance(ele, At))
             assert at.pid == addressed.message.self_id == target["identity_id"]
             await stock.handle_msg(addressed)
@@ -255,6 +258,7 @@ async def test_authority_lobby_routes_native_mentions_quotes_and_agent_replies(k
             assert response.is_success
             room_event = events[-1]
             assert str(room_event.session) == session.GAME_SID and room_event.is_mentioned
+            assert room_event.supported_elements == ["text"]
             await local.route_game_group(room_event)
             assert room_event.process_strategy == "flush"
     finally:
@@ -346,6 +350,120 @@ async def test_lobby_authority_through_host_event_bus(kira, authority, tmp_path,
         runner.cancel()
         await asyncio.gather(runner, return_exceptions=True)
         await plugin._stop_online()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sticker_format", ["PNG", "GIF"])
+async def test_lobby_generated_attachments_reach_peer_and_snapshot(kira, authority, tmp_path, monkeypatch, sticker_format):
+    from aiohttp import ClientSession
+    from core.chat.message_elements import Image, Record, Sticker
+    from core.chat.message_utils import KiraIMSentResult, KiraMessageBatchEvent, MessageChain
+    from core.plugin.builtin_plugins.sticker.main import DefaultStickerPlugin
+    from core.tag import TagSet
+    from core.workflow.src.im.message_delivery import MessageDeliveryService
+    from httpx import ASGITransport, AsyncClient
+
+    local = await _plugin(kira, tmp_path / "local", monkeypatch, None)
+    remote = await _plugin(kira, tmp_path / "remote", monkeypatch, None)
+    session = importlib.import_module(f"{kira.__package__}.host.session")
+    events = []
+
+    async def publish(event):
+        events.append(event)
+
+    png, wav = _png(), _wav()
+    sticker_bytes = _animated_image("GIF") if sticker_format == "GIF" else _png("blue")
+    runtime_type = importlib.import_module(f"{kira.__package__}.host.runtime").GamehubRuntime
+    runtime = runtime_type(local)
+    image = AsyncMock(return_value=Image("data:image/png;base64," + base64.b64encode(png).decode()))
+    voice = AsyncMock(return_value=Record(base64.b64encode(wav).decode()))
+    local.ctx.event_bus = SimpleNamespace(publish=publish)
+    local.ctx.adapter_mgr = SimpleNamespace(get_adapter=lambda _: SimpleNamespace(info=session.adapter_info()))
+    local.ctx.get_session_capabilities = AsyncMock(return_value={})
+    local.ctx.sticker_mgr = SimpleNamespace(sticker_dict={"test": {"desc": "a blue sticker"}})
+    local.ctx.provider_mgr = SimpleNamespace(get_default_image=lambda: SimpleNamespace(text_to_image=image),
+                                              get_default_tts=lambda: SimpleNamespace(text_to_speech=voice))
+    local_app, local_auth, local_url = _bind(kira, local)
+    remote_app, remote_auth, remote_url = _bind(kira, remote)
+    try:
+        await asyncio.gather(*(plugin.online_link.login(*authority) for plugin in (local, remote)))
+        await asyncio.gather(*(plugin.online_link.wait_connected(kind=kind)
+                               for plugin in (local, remote) for kind in ("human", "agent")))
+        uid = local.online_link.lobby_agent_uid()
+        async with (
+            AsyncClient(transport=ASGITransport(app=local_app), cookies={"kira_token": local_auth()}) as web,
+            AsyncClient(transport=ASGITransport(app=remote_app), cookies={"kira_token": remote_auth()}) as peer,
+            ClientSession() as media_client,
+        ):
+            assert (await web.post(f"{local_url}/command", json={"type": "lobby.chat", "payload": {
+                "text": "please generate media", "mentions": [{"identity_id": uid}],
+            }})).is_success
+            trigger = await _wait_for(lambda: events and events[0])
+            batch = KiraMessageBatchEvent(supported_elements=trigger.supported_elements, timestamp=trigger.timestamp,
+                                          session=trigger.session, messages=[trigger.message])
+            tags = TagSet()
+            native = importlib.import_module("core.plugin.builtin_plugins.kira-ai.main").DefaultPlugin(local.ctx, {})
+            await native.inject_builtin_tags(batch, None, tags)
+            stickers = DefaultStickerPlugin(local.ctx, {})
+            await stickers.inject_sticker_tag(batch, None, tags)
+            assert all(name in tags for name in ("text", "at", "reply", "img", "selfie", "record", "sticker"))
+            await local.inject_game_context(batch, None, tags)
+            assert "img" in tags and "record" in tags and "file" not in tags and "selfie" not in tags
+            assert "sticker" in tags
+            unavailable = TagSet()
+            await native.inject_builtin_tags(batch, None, unavailable)
+            await stickers.inject_sticker_tag(batch, None, unavailable)
+            local.ctx.provider_mgr.get_default_image = lambda: None
+            await local.inject_game_context(batch, None, unavailable)
+            assert "sticker" in unavailable
+            assert "img" not in unavailable and "selfie" not in unavailable and "record" in unavailable
+            bad_image = Image("https://example.invalid/no-download.png")
+            image.return_value = bad_image
+            with pytest.raises(ValueError, match="lobby_media_unavailable"):
+                await MessageDeliveryService.parse_xml("<msg><img>draw</img></msg>", tags)
+            image.return_value = Image("data:image/png;base64," + base64.b64encode(png).decode())
+            with pytest.raises(ValueError, match="lobby_media_unavailable"):
+                await MessageDeliveryService.parse_xml('<msg><img path="private.png">draw</img></msg>', tags)
+            image.assert_awaited_once_with("draw")
+            actions = await MessageDeliveryService.parse_xml(
+                "<msg><img>draw a square</img></msg><msg><record>hello lobby</record></msg>", tags,
+            )
+            sticker_action = MessageChain([
+                Sticker("test", sticker=base64.b64encode(sticker_bytes).decode(), caption="a blue sticker"),
+            ])
+            for action in actions:
+                await local.record_window_reply(batch, action, KiraIMSentResult(ok=False))
+                await local.record_window_reply(batch, action, KiraIMSentResult())
+                await local.record_window_reply(batch, action, KiraIMSentResult())
+
+            sticker_send = AsyncMock(wraps=local.online_link.reply_in_lobby)
+            monkeypatch.setattr(local.online_link, "reply_in_lobby", sticker_send)
+            await runtime._on_outbound(session.LOBBY_SID, sticker_action)
+            await local.record_window_reply(batch, sticker_action, KiraIMSentResult())
+            sticker_send.assert_awaited_once()
+
+            def media_events():
+                state = remote.online_link.state()["lobby"]
+                rows = [row for row in state["events"] if row.get("media")] if state else []
+                return rows if len(rows) >= 3 else None
+
+            delivered = await _wait_for(media_events)
+            expected = [("image", "image/png", png), ("voice", "audio/wav", wav),
+                        ("image", f"image/{sticker_format.lower()}", sticker_bytes)]
+            for row, (kind, mime, data) in zip(delivered, expected, strict=True):
+                assert row["text"] == "" and row["sender"]["identity_id"] == uid
+                assert row["media"]["kind"] == kind and re.fullmatch("[0-9a-f]{64}", row["media"]["media_id"])
+                async with media_client.get(f"{authority[0]}/v1/lobby/media/{kind}/{row['media']['media_id']}") as response:
+                    assert response.status == 200 and response.content_type == mime and await response.read() == data
+            assert [row["media"] for row in (await peer.get(remote_url)).json()["data"]["lobby"]["events"]
+                    if row.get("media")] == [row["media"] for row in delivered]
+            human = remote.online_link._roles["human"]
+            generation = human.lobby_generation
+            await human.socket.close()
+            await _wait_for(lambda: human.lobby_generation not in (generation, None) and media_events())
+            assert media_events() == delivered
+    finally:
+        await asyncio.gather(local._stop_online(), remote._stop_online())
 
 
 @pytest.mark.asyncio
@@ -447,3 +565,87 @@ async def test_invalid_persona_avatar_preserves_authority_avatar(kira, authority
             assert profile["avatar_url"] == ref
     finally:
         await plugin._stop_online()
+
+
+@pytest.mark.asyncio
+async def test_room_chat_media_end_to_end_through_real_authority(kira, authority, tmp_path, monkeypatch):
+    from aiohttp import ClientSession
+    from core.chat.message_elements import Record, Sticker
+    from host.lobby_media import attachment
+    from online import LobbyMediaWrite
+
+    plugin = await _plugin(kira, tmp_path, monkeypatch, None)
+    opponent = await _plugin(kira, tmp_path / "opponent", monkeypatch, None)
+    origin, fixed = authority
+    try:
+        agent_link, human_link = plugin.online_link, opponent.online_link
+        await agent_link.login(origin, fixed)
+        await agent_link.wait_connected(kind="agent")
+        await human_link.login(origin, fixed)
+        await human_link.wait_connected()
+
+        room = (await agent_link.control_agent({"op": "create", "payload": {"kind": "uno"}}))["room_id"]
+        await human_link.command("room.join", room=room)
+        await agent_link.control_agent({"op": "ready", "room": room, "payload": {"ready": True}})
+        await human_link.command("room.ready", room=room, payload={"ready": True})
+        await agent_link.control_agent({"op": "start", "room": room})
+        await _wait_for(lambda: (agent_view := agent_link.role_view("agent"))
+                        and agent_view["status"] == "playing" and agent_view)
+        await _wait_for(lambda: (human_view := human_link.role_view("human"))
+                        and human_view["status"] == "playing" and human_view)
+        scope = agent_link.agent_room_chat_scope(room)
+        assert scope is not None
+
+        requests = []
+        original = agent_link._request
+
+        async def capture(role, path, **kwargs):
+            reply = await original(role, path, **kwargs)
+            requests.append((path, kwargs.get("raw_body"), reply))
+            return reply
+
+        monkeypatch.setattr(agent_link, "_request", capture)
+        voice = await asyncio.to_thread(attachment, [Record(base64.b64encode(_wav()).decode())])
+        image = await asyncio.to_thread(attachment, [Sticker(sticker=base64.b64encode(_png()).decode())])
+        assert await agent_link.reply_as_agent(room, scope, "listen", media=voice,
+                                               write=LobbyMediaWrite()) is True
+        assert await agent_link.reply_as_agent(room, scope, "", media=image,
+                                               write=LobbyMediaWrite()) is True
+
+        uploads = [reply for path, _, reply in requests if path.startswith("/v1/lobby/media/")]
+        chats = [reply for path, _, reply in requests if path == f"/v1/rooms/{room}/chat"]
+        assert len(uploads) == 2 and len(chats) == 2
+        assert [raw for path, raw, _ in requests if path.startswith("/v1/lobby/media/")] == [
+            (voice.data, "audio/wav"), (image.data, "image/png"),
+        ]
+        ids = [reply.get("media_id") for reply in uploads]
+        assert all(re.fullmatch(r"[0-9a-f]{64}", media_id) for media_id in ids)
+        assert all(reply.get("applied") is True and type(reply.get("chat_seq")) is int for reply in chats)
+        assert [reply["chat_seq"] for reply in chats] == [1, 2]
+
+        history = await original(agent_link._roles["agent"], f"/v1/rooms/{room}/chat", query={"since": 0})
+        by_seq = {event["seq"]: event for event in history["events"]}
+        assert by_seq[1]["text"] == "listen" and by_seq[1]["media"] == {
+            "kind": "voice", "media_id": ids[0],
+        }
+        assert by_seq[2]["text"] == "" and by_seq[2]["media"] == {
+            "kind": "image", "media_id": ids[1],
+        }
+
+        await _wait_for(lambda: {event.get("media", {}).get("media_id")
+                                 for event in (human_link.role_view("human") or {}).get("chat", {}).get("events", [])
+                                 if event.get("media")} == set(ids))
+
+        async with ClientSession() as client:
+            for media, media_id in ((voice, ids[0]), (image, ids[1])):
+                async with client.get(f"{origin}/v1/lobby/media/{media.kind}/{media_id}") as response:
+                    assert response.status == 200 and response.content_type == media.mime
+                    assert await response.read() == media.data
+
+        with pytest.raises(kira.OnlineError) as denied:
+            await human_link.command("room.chat", room=room, kind="human", payload={
+                "text": "", "media": {"kind": "image", "media_id": ids[1]},
+            })
+        assert (denied.value.code, denied.value.status) == ("forbidden", 403)
+    finally:
+        await asyncio.gather(plugin._stop_online(), opponent._stop_online())

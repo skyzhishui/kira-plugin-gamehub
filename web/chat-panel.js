@@ -1,10 +1,12 @@
 /* chat-panel.js — 对局页「对局聊天窗口」（独立于座位 say 气泡的第二块聊天面板）。
  *
  * 数据链（后端契约，前端只按此接线）：
- * - GET  /chat?limit=100 → { enabled, messages:[{id,ts,role,sender,text}] }（按 ts 正序）
+ * - GET  /chat?limit=100 → { enabled, messages:[{id,ts,role,sender,text,media?}] }（按 ts 正序）
  * - POST /chat {text}    → { message:{id,ts,role:"player",sender,text} }
- * - WS   {type:"agent_message", sid, text[, id, ts]} → 追加一条 role="agent" 的回复
- *        （带库内 id/ts 时按 id 归并，重连补拉不重复）
+ * - WS   {type:"agent_message", sid, text, media?[, id, ts]} → 追加一条 role="agent" 的回复
+ *        （带库内 id/ts 时按 id 归并，重连补拉不重复；无 id 的纯附件帧仅在有 sid/ts 时去重）
+ * - media 是可选附件数组（表情包/图片/语音），形状与渲染见 shared/kira-media.js；
+ *   media-only 行（没有正文的贴纸/语音）是合法消息。
  * - GET  /ui-config 的 chat_enabled 与上面 enabled 联合决定输入区是否可用
  *
  * 设计要点：
@@ -19,6 +21,7 @@
 
 import { api } from "./shared/api.js?v=k18";
 import { errorText } from "./shared/i18n.js";
+import { disposeChatMedia, mountChatMedia, normalizeChatMedia } from "./shared/kira-media.js?v=k1";
 import { spectatorMode } from "./shared/spectator.js?v=k18";
 
 /* ---------------- 常量 ---------------- */
@@ -72,20 +75,29 @@ export function isDuplicateText(list, text, now = Date.now(), { windowMs = CHAT_
   return false;
 }
 
-/** Normalize chat roles, timestamps, and viewer-specific ownership. */
-export function normalizeMessage(raw) {
+/** Normalize chat roles, timestamps, and viewer-specific ownership.
+ * `normalizeMedia` 可替换：本地对局页用 shared/kira-media.js 的归档词表，
+ * 在线房间同时认房间 wire 的 {kind, media_id}（见 online-room.js 的适配器）。
+ * 缺省行为与旧版逐项相同。 */
+export function normalizeMessage(raw, normalizeMedia = normalizeChatMedia) {
   if (!raw || typeof raw !== "object") return null;
   const text = String(raw.text == null ? "" : raw.text).trim();
-  if (!text) return null;
+  const media = (typeof normalizeMedia === "function" ? normalizeMedia : normalizeChatMedia)(raw.media);
+  const mediaList = Array.isArray(media) ? media : [];
+  // A delivered sticker / voice record can be the whole message: keep it even
+  // when there is no text, but a row with neither is still dropped.
+  if (!text && !mediaList.length) return null;
   const role = raw.role === "agent" ? "agent" : raw.role === "spectator" ? "spectator" : "player";
   const ts = toMs(raw.ts);
-  const id = raw.id != null && String(raw.id) !== "" ? String(raw.id) : `x:${role}|${ts}|${text}`;
+  const fallback = text || `media:${mediaList.map((m) => m.ref || m.mediaId || m.kind).join(",")}`;
+  const id = raw.id != null && String(raw.id) !== "" ? String(raw.id) : `x:${role}|${ts}|${fallback}`;
   return {
     id,
     ts,
     role,
     ...(typeof raw.mine === "boolean" ? { mine: raw.mine } : {}),
     ...(typeof raw.speech_source === "string" ? { speech_source: raw.speech_source } : {}),
+    ...(mediaList.length ? { media: mediaList } : {}),
     sender: String(raw.sender == null ? "" : raw.sender).trim(),
     text,
   };
@@ -97,20 +109,22 @@ export function normalizeMessage(raw) {
  * Unclassified legacy agent rows retain the short text fallback for synthetic
  * WS ids. Explicit speech sources are deduplicated only by identity.
  */
-export function mergeMessages(list, incoming) {
+export function mergeMessages(list, incoming, normalizeMedia = normalizeChatMedia) {
   const out = Array.isArray(list) ? list.slice() : [];
   const index = new Map();
   out.forEach((m, i) => index.set(m.id, i));
   const added = [];
   for (const raw of Array.isArray(incoming) ? incoming : [incoming]) {
-    const msg = normalizeMessage(raw);
+    const msg = normalizeMessage(raw, normalizeMedia);
     if (!msg) continue;
     const at = index.get(msg.id);
     if (at != null) {
       out[at] = { ...out[at], ...msg };
       continue;
     }
-    if (msg.role === "agent" && !msg.speech_source && isDuplicateText(out, msg.text, msg.ts)) continue;
+    // Empty text is a media-only line (sticker/voice): the text-duplicate
+    // window only applies to real text, so it can never swallow it.
+    if (msg.text && msg.role === "agent" && !msg.speech_source && isDuplicateText(out, msg.text, msg.ts)) continue;
     index.set(msg.id, out.length);
     out.push(msg);
     added.push(msg);
@@ -239,6 +253,12 @@ function narrowViewport() {
  * - getAgentName  当前宿主主 agent 名（agent 行的 sender）
  * - onError    (err, text) 可选：失败时的上层提示（toast）
  * - storage / now  可注入（测试用）
+ * - transport  可替换的数据通道（在线房间用房间聊天/轮询；缺省走本机 /chat）：
+ *     load() → {enabled?, messages:[]}
+ *     send(text) → {message?}
+ *     refresh() → {messages, serverNowMs}（可选，缺省回落 load）
+ * - media  可替换的附件链路 {normalize, mount, dispose}（缺省 shared/kira-media.js）
+ * - title  面板标题（在线房间是「房间聊天」）
  */
 export function createChatPanel({
   panelHost = null,
@@ -248,7 +268,44 @@ export function createChatPanel({
   storage = defaultStorage(),
   now = () => Date.now(),
   matchId = "",
+  transport = null,
+  media = null,
+  title = CHAT_TEXT.title,
 } = {}) {
+  /* ---- 附件链路（词表 + 节点构建可替换） ---- */
+  const mediaKit = {
+    normalize: normalizeChatMedia,
+    mount: mountChatMedia,
+    dispose: disposeChatMedia,
+    ...(media && typeof media === "object" ? media : {}),
+  };
+
+  /* ---- 数据通道（缺省 = 本机 /chat 契约） ---- */
+  const channel = {
+    async load() {
+      const data = await api(`/chat?limit=${CHAT_PAGE_LIMIT}${matchId ? `&match_id=${encodeURIComponent(matchId)}` : ""}`);
+      return data && typeof data === "object"
+        ? { enabled: data.enabled, messages: Array.isArray(data.messages) ? data.messages : [] }
+        : { messages: [] };
+    },
+    async send(text) {
+      const data = await api(`/chat${matchId ? `?match_id=${encodeURIComponent(matchId)}` : ""}`, {
+        method: "POST",
+        body: { text, ...(matchId ? { match_id: matchId } : {}) },
+      });
+      return { message: data && data.message ? data.message : null };
+    },
+    async refresh() {
+      const data = await api(`/chat?limit=${CHAT_PAGE_LIMIT}${matchId ? `&match_id=${encodeURIComponent(matchId)}` : ""}`);
+      if (!data || typeof data !== "object") return { messages: [] };
+      return {
+        messages: Array.isArray(data.messages) ? data.messages : [],
+        enabled: data.enabled,
+        serverNowMs: data.server_now_ms,
+      };
+    },
+    ...(transport && typeof transport === "object" ? transport : {}),
+  };
   /* ---- 内部状态 ---- */
   let list = [];
   let cfgEnabled; // undefined = 未知
@@ -266,13 +323,13 @@ export function createChatPanel({
 
   /* ---- 结构 ---- */
   const root = el("section", "chat-win");
-  root.setAttribute("aria-label", CHAT_TEXT.title);
+  root.setAttribute("aria-label", title);
 
   const head = el("div", "chat-win-head");
   const dot = el("i", "chat-win-dot", "");
   dot.setAttribute("aria-hidden", "true");
   head.appendChild(dot);
-  head.appendChild(el("span", "chat-win-title", CHAT_TEXT.title));
+  head.appendChild(el("span", "chat-win-title", title));
   const badge = el("span", "chat-win-unread hidden");
   badge.setAttribute("aria-live", "polite");
   head.appendChild(badge);
@@ -374,7 +431,11 @@ export function createChatPanel({
     const t = chatClock(m.ts);
     if (t) meta.appendChild(el("span", "chat-win-time", t));
     main.appendChild(meta);
-    main.appendChild(el("div", "chat-win-bubble", m.text));
+    if (m.text) main.appendChild(el("div", "chat-win-bubble", m.text));
+    if (m.media && m.media.length) {
+      const mediaNode = mediaKit.mount(m.media, { key: m.id });
+      if (mediaNode) main.appendChild(mediaNode);
+    }
     row.appendChild(main);
     return row;
   }
@@ -443,7 +504,7 @@ export function createChatPanel({
 
   /** 追加一批消息（GET 回填 / POST 回包 / WS 帧共用）。backfill 不累计未读。 */
   function ingest(incoming, { backfill = false } = {}) {
-    const merged = mergeMessages(list, incoming);
+    const merged = mergeMessages(list, incoming, mediaKit.normalize);
     const added = merged.added.length;
     list = merged.list;
     // 回填按「列表顺序」而不是服务端到达顺序渲染（契约是 ts 正序，但这里不信任）
@@ -479,7 +540,7 @@ export function createChatPanel({
   async function load() {
     if (destroyed) return;
     try {
-      const data = await api(`/chat?limit=${CHAT_PAGE_LIMIT}${matchId ? `&match_id=${encodeURIComponent(matchId)}` : ""}`);
+      const data = await channel.load();
       if (destroyed) return;
       if (data && typeof data === "object") {
         apiEnabled = data.enabled === false ? false : data.enabled === true ? true : apiEnabled;
@@ -519,7 +580,7 @@ export function createChatPanel({
     hintError = "";
     renderInput();
     try {
-      const data = await api(`/chat${matchId ? `?match_id=${encodeURIComponent(matchId)}` : ""}`, { method: "POST", body: { text, ...(matchId ? { match_id: matchId } : {}) } });
+      const data = await channel.send(text);
       if (destroyed) return;
       const msg = data && data.message ? data.message : null;
       // 只清掉已提交的文本（提交期间用户可能又打了字）
@@ -627,23 +688,38 @@ export function createChatPanel({
     if (destroyed || !frame || typeof frame !== "object") return false;
     if (frame.type === "chat_message") return ingest([frame]) > 0;
     const text = String(frame.text == null ? "" : frame.text).trim();
-    if (!text) return false;
+    const mediaList = (typeof mediaKit.normalize === "function" ? mediaKit.normalize : normalizeChatMedia)(frame.media);
+    const media = Array.isArray(mediaList) ? mediaList : [];
+    if (!text && !media.length) return false;
     const sender = String(getAgentName() || CHAT_TEXT.agent);
     const frameId = frame.id == null ? "" : String(frame.id);
-    if (frameId || frame.speech_source) {
+    const sid = String(frame.sid == null ? "" : frame.sid);
+    if (frameId || frame.speech_source || !text) {
+      const frameTs = toMs(frame.ts);
+      // Unstored server frames lack ts. Arrival time cannot identify a replay,
+      // and separate attachments can share a timestamp even within one session.
+      const mediaId = !frameId && !text && sid && frameTs
+        ? `ws:media:${JSON.stringify([sid, frameTs, frame.speech_source || "", media])}` : "";
       return ingest([{
-        id: frameId || `ws:speech:${++anonymousSpeech}`,
-        ts: toMs(frame.ts) || now(),
+        id: frameId || mediaId || `ws:speech:${++anonymousSpeech}`,
+        ts: frameTs || now(),
         role: "agent",
         sender,
         text,
         speech_source: frame.speech_source,
+        ...(media.length ? { media } : {}),
       }]) > 0;
     }
     const ts = now();
     if (isDuplicateText(list, text, ts)) return false;
-    const sid = String(frame.sid == null ? "" : frame.sid);
-    return ingest([{ id: sid ? `ws:${sid}:${ts}` : "", ts, role: "agent", sender, text }]) > 0;
+    return ingest([{
+      id: sid ? `ws:${sid}:${ts}` : "",
+      ts,
+      role: "agent",
+      sender,
+      text,
+      ...(media.length ? { media } : {}),
+    }]) > 0;
   }
 
   /** WS 重连后补拉（onLive 钩子）：只在新行真正到达时重绘，不打断滚动/未读。
@@ -654,7 +730,7 @@ export function createChatPanel({
   async function refresh() {
     if (destroyed) return;
     try {
-      const data = await api(`/chat?limit=${CHAT_PAGE_LIMIT}${matchId ? `&match_id=${encodeURIComponent(matchId)}` : ""}`);
+      const data = await channel.refresh();
       if (destroyed || !data || typeof data !== "object") return;
       apiEnabled = data.enabled === false ? false : data.enabled === true ? true : apiEnabled;
       renderInput();
@@ -664,16 +740,31 @@ export function createChatPanel({
       // or WS frame may already have ingested the row before this refresh.
       return {
         rows: rows.filter((row) => row?.id != null && String(row.id).trim())
-          .map(normalizeMessage).filter(Boolean).sort((a, b) => a.ts - b.ts),
-        serverNowMs: data.server_now_ms,
+          .map((row) => normalizeMessage(row, mediaKit.normalize)).filter(Boolean).sort((a, b) => a.ts - b.ts),
+        serverNowMs: data.serverNowMs,
       };
     } catch {
       /* 补拉失败不打扰用户：漏掉的帧在下一次建连/刷新时回填 */
     }
   }
 
+  /** 页面把权威帧里的消息喂进来（在线房间轮询用）：只追加新行，
+   * 不重绘整表、不动阅读位置与未读。返回真正新增的条数。 */
+  function sync(rows) {
+    if (destroyed) return 0;
+    return ingest(Array.isArray(rows) ? rows : [], { backfill: false });
+  }
+
+  /** 外部决定输入区可用性（房间状态/只读部署）；undefined = 未知不误伤。 */
+  function setEnabled(on) {
+    if (destroyed) return;
+    apiEnabled = on === false ? false : on === true ? true : undefined;
+    renderInput();
+  }
+
   function destroy() {
     destroyed = true;
+    if (typeof mediaKit.dispose === "function") mediaKit.dispose();
     if (root.parentElement) root.remove();
     if (chip && chip.parentElement) chip.remove();
     list = [];
@@ -684,6 +775,8 @@ export function createChatPanel({
     mount,
     load,
     refresh,
+    sync,
+    setEnabled,
     applyUiConfig,
     onAgentMessage,
     setCollapsed,

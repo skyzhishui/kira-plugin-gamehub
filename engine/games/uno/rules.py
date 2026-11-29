@@ -102,6 +102,8 @@ def counts(state: UnoState) -> list[int]:
 def legal_moves(state: UnoState, seat: Seat) -> list[str]:
     if not _seat_ok(seat, state["players"]) or seat not in waiting_on(state):
         return []
+    if "_view_seat" in state and seat != state["_view_seat"]:
+        return []
     if state["phase"] == "challenge":
         return ["challenge", "pass"]
     drawn = state["drawn"]
@@ -231,11 +233,17 @@ def apply(state: UnoState, seat: Seat, move: str) -> MoveResult:
         return MoveResultErr("对局已经结束")
     if not _seat_ok(seat, state["players"]) or seat != state["current"]:
         return MoveResultErr("不是你的回合")
+    if "_view_seat" in state and seat != state["_view_seat"]:
+        return MoveResultErr("没有该座位的私有视图")
     canonical, error = _parse(move)
     if error:
         return MoveResultErr(error)
     if canonical not in legal_moves(state, seat):
         return MoveResultErr(_move_error(state, seat, canonical))
+    if "_view_seat" in state:
+        # A projected game can validate this action, but cannot resolve the
+        # hidden draw pile or a +4 challenge. Do not invent a successor.
+        return MoveResultOk(state)
 
     nxt = deepcopy(state)
     if nxt["phase"] == "challenge":

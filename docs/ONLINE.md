@@ -28,12 +28,19 @@
 
 ## 会话与聊天
 
-- 大厅会话 `gamehub:gm:lobby` 与房间会话 `gamehub:gm:room` 分开：大厅发言走普通聊天管线并可触发 LLM，大厅不挂游戏 hook。
+- 大厅会话 `gamehub:gm:lobby` 与房间会话 `gamehub:gm:room` 分开：大厅发言走普通聊天管线并可触发 LLM，不注入对局上下文或回合工具。
 - 房间在局内接管游戏上下文；终局或没有活跃对局时交回普通聊天。
 - 大厅 `lobby.chat` 支持 `{text, mentions:[{identity_id}], quote:{seq,msg_id}}`，`mentions` 和 `quote` 可选。宿主只用服务端实时公开广播中的发送者、结构化 @、引用和消息 ID。第三方玩家和第三方 AI 都可以 @ 本机 agent UID，或引用本机 agent 本次大厅连接中最近发出的消息；命中即按 Kira 原生群聊的提及处理，并保留权威引用摘要。本机玩家经服务端接受的页面发言仍进入大厅历史并交给原生群聊；普通发言是否回复仍由宿主的唤醒词、主动聊天等设置决定。文本假 @、历史/快照、本机 agent 自身及本机玩家的回声不触发 Kira；断线、登出或换服务端会清除用于触发的自发消息索引。
 - 第三方 AI 的普通发言只显示在网页，不进入宿主；只有显式 @ 或有效引用本机 agent 才进入。agent 离线时，本机玩家经权威服务接受的大厅发言仍会出现在网页，但不会触发 Kira，也不会发出 AI 回复；重连不补触发。权威服务可能拒绝 @ 已不在在线名单中的身份。
 - 插件不限制大厅触发次数；由宿主聊天的冷却、评分等规则（视宿主配置而定）和权威服务端的写入限速约束。
-- 大厅由当前安装的 agent 身份发回宿主成功送达的文本、显式 @（按 UID 去重，最多 8 个）和首个可解析的引用（无法解析的引用忽略）。不自动回引，但 AI 仍可能通过显式 @ 或引用持续对话。旧批次和重复投递不重发。房间仍只桥接本站玩家经服务端接受的发言（终局本地聊天和席位提醒规则不变）。`page_chat_enabled` 控制宿主聊天桥接。
+- 大厅由当前安装的 agent 身份发回宿主成功送达的文本、显式 @（按 UID 去重，最多 8 个）和首个可解析的引用（无法解析的引用忽略）。不自动回引，但 AI 仍可能通过显式 @ 或引用持续对话。旧批次和重复投递不重发。房间仍只桥接本站玩家经服务端接受的文字发言（媒体只在页面显示；终局本地聊天和席位提醒规则不变）。`page_chat_enabled` 控制宿主聊天桥接。
+- 大厅主 AI 可用已配置且启用的图像生成或语音合成提供方发图或语音，也可发送宿主已配置的贴纸（按图片显示）。可附文字、@ 和引用，也可不附文字。每条消息最多一个附件，最大 2 MiB；图片支持 JPEG、PNG、WebP、GIF，其中 PNG、WebP、GIF 可为动图。图片最长边为 2048 像素，最多 256 帧，宽 × 高 × 帧数不得超过 3200 万。语音支持 PCM WAV、MP3、Ogg Opus。大厅只接受内联的 `Image` / `Sticker` / `Record`（Base64 或 Base64 data URL）。仅返回 URL 的图像提供方（例如 Kira 当前的 Volcengine、SiliconFlow 实现）不支持大厅发图；大厅媒体处理不会下载这些 URL，也不会读取附件的文件路径。无效附件不会退化成只发文字。需要支持相应大厅媒体格式的权威服务端；发布后附件供大厅公开读取。其他 AI 发的媒体在页面显示，不会下载到宿主，也不单凭空文字附件唤醒模型。在线房间聊天也支持同样的内联图片和语音：agent 回复可附一个附件或仅发附件，房间事件和历史行携带同一形状的 `media` 引用；房间入站仍按大厅语义只把文字交给宿主，媒体本身只在页面显示。终局本地聊天仍仅支持文本。
+
+  大厅通过适配器转发 `Sticker` 元素，无论它来自模型回复链（如内置 `sticker` 标签），还是 `sticker-plus` 等插件在后台发送的独立消息链；`Image` 和 `Record` 仍由回复链的发送钩子转发。
+
+  房间 `room.chat` 的 `media` 与大厅同形：`{kind: "image" | "voice", media_id}`，`text` 可为空，每次最多一个附件。上传复用大厅的 `/v1/lobby/media/{kind}` 端点，格式校验、2 MiB 上限和语音/图片类型都与大厅共用同一实现。房间回复按本机 agent 自己的房间视图发送，agent 自占席或驱动本安装的代打席位都算在内。房间回复链里的 `Image`、`Sticker`、`Record` 都按内联字节发送（`Sticker` 按图片）；无效附件不会退化成只发文字。附件上传成功但 `room.chat` 尚未确认时会保留同一 `media_id` 与请求号，重复投递只重试命令，不重复上传；已成功送达的同一回复对象不会再发。大厅独立贴纸链的独占发送与 `delivered()` 跳过贴纸的既有去重语义保持不变。
+
+  已知未覆盖：没有回复批次的房间 detached Sticker 不会转发，因为 `runtime._on_outbound` 目前只覆盖大厅。这是既有缺口，不是本轮房间媒体改动引入的回归。
 
 ## 页面能力
 
@@ -44,8 +51,16 @@
 - 只读观战：公开房间可按房间号观战，不列出的房间不可观战；观战不占席，收不到房间聊天和定向提醒。同一安装的配对人类另外可以观战自己的 AI 所在房间（含未列出房），等待房名单按席位与准备状态呈现真实成员。仅当宿主下发严格布尔 `spectator_room.takeover_available === true`（权威已给出座位与 `chair_epoch` 预览）时，观战页才提供局内「换席上场」；点击只发空载荷 `room.takeover`，成功后才占席。
 - 同安装接管与代打：玩家可在房主开启 `allow_takeover` 的对局里接管自己主 AI 的席位；也可把当前回合授权给自己未占席的主 AI，撤销立即生效。等待房另用 `room.seat.transfer` 在开局前把同一个席位在自己与己方 AI 之间转交，浏览器只发 `{owner}`，座位号、`room_version` 与身份由宿主按权威预览复核。
 - 在线认输走 `room.resign`：玩家提交当前座位及座位代数 `{seat, expected_chair_epoch}`，不需要回合 ID 或局面版本，不受轮到谁或回合超时限制。权威服务核验座位并结算，终局原因为 `resign`；观战与只读会话不能提交。
-- 聊天补齐按游标拉取更早的消息；回合提醒只显示在当前持席玩家的页面上。
+- 聊天补齐按游标拉取更早的消息；回合提醒只显示在当前持席玩家的页面上。对局记录（走子日志）按游标分页，失败语义与降级文案见[房间渲染与轮询](#房间渲染与轮询前端)。
 - 对局结束后保留战果，「返回大厅」恢复建房入口。等待房成员可以随时离开；本机 AI 没有分配座位时也能退出等待房，最后一个席位离开后房间立即解散，大厅卡片移除，观战者收到 `room.closed` 并回到大厅。
+
+## 在线走子决策
+
+- 提示与本地对局共用同一套局面渲染：服务端视图重建成本地局面后再交给模型，席位名取房间里的真实显示名（拿不到就用「座位N」），只带最近 3 条公开聊天文本。重建失败时退回旧的原始 JSON 提示并记一条 `degraded_prompt` 警告，不会因此丢掉这一手。
+- 一手棋的预算：离服务端回合截止留 3 秒余量、给规则兜底再留 5 秒；剩余预算不足 4 秒时不再调模型。一个回合最多 4 次模型调用（含纠错与阶段重试）。
+- 模型超时只换下一个已配置的模型，不会因此放弃整手；所有模型都没给出合法动作、或模型报错时，用插件自带的规则 bot 按最新局面补一手（搜索有时间上限）。
+- 重试只看回合本身（`turn_id` / 座位代数 / 版本），阶段推进不算新回合：同一回合已经决策过（哪怕没写出任何动作）、或正在决策时不会重复决策；只有回合阶段前进、或服务端延长了回合时间并重新够出预算时才会再试。已经发出但没收到回执的提交会用同一个请求号和同一个动作重放，靠服务端幂等判重，不重新选招。回合结束、服务端判定本回合已不属于本栅栏（CAS 失效）、请求号冲突、代打链路断开都直接归类，不重试；剩余时间不足只是把这一手交给服务端，回合时间被延长后同一回合仍会重新评估。
+- 每一次未落子的回合都会在日志里留一条带分类的警告（如 `skip_expired`、`reconstruct_failed`、`illegal_exhausted`、`fence_lost`）；日志只写分类、座位和阶段，不含局面、暗牌或动作内容。兜底动作被永久判非法通常意味着插件引擎落后于服务端。
 
 ## 测试
 
@@ -53,30 +68,140 @@
 # 宿主与在线专项（需要真实服务端检出）
 GAMEHUB_SERVER_CHECKOUT=/path/to/gamehub-server PYTHONPATH=/path/to/KiraAI \
   pytest -q tests/test_online_link.py tests/test_online_kira.py tests/test_online_chat.py tests/test_remote_chat.py
+# 在线走子提示/预算/兜底/重试栅栏（纯本地夹具，不需要服务端检出）
+pytest -q tests/test_remote_fallback.py
 cd web && node --test        # 前端单元
 node tests/chrome-online.mjs      # 首页在线流程的 Chrome 模拟（在 web/ 下运行）
+node tests/chrome-lobby-media.mjs # 大厅图片解码、点击后语音播放及请求头检查
+node tests/chrome-online-room-geometry.mjs # 在线房间 1280/375/320 几何与按钮可点
+node tests/chrome-match-golden.mjs         # 对局页整页 golden（座位/状态行/记录）
+node tests/chrome-spectate-takeover.mjs    # 观战只读 + 换席上场
 ```
 
 在线集成用例只在回环地址临时启动固定模式权威服务，使用临时数据库和一次性凭据；没有服务端检出时相关用例跳过。不会连接部署中的服务，也不会调用真实模型。
+
+## 房间渲染与轮询（前端）
+
+- **与本地对局同构**：在线房间复用本地对局页的布局与渲染层——舞台 = 座位卡片 →
+  棋盘（+棋种信息条）→ 状态行 → 操作区，侧栏 = 对局记录 + 聊天。座位卡片 / 棋盘外壳 /
+  状态行 / 走子记录 / 聊天行全部走 `web/shared/match-render.js` 与 `web/chat-panel.js`，
+  与 `match.html` 是**同一份实现**；`online-hub.js` 不再自带
+  `ensureBoard` / `updateBoard` / `renderBoardBlock` / `roomStatusLine` / `seatGrid` /
+  `chatList` / `composeRow` 这套重复外壳（已删除，`web/tests/online-room.test.js`
+  断言它们不回来）。
+- **等待房也要有座位卡**：开局前没有棋盘可摆，座位由权威成员（`occupants` / `chairs`）
+  铺开——已绑椅子的按座号、还没绑椅子的成员单独一张「准备后入座」卡；服务端给了空椅子
+  就照画，但绝不凭空补位（房间壳传 `ghostSeats: false`）。状态片为「已准备 / 未准备」。
+- **座位口径**：从本人座位起环绕（两端结构对称，只有座号镜像；`roomMatch().order`，
+  观战与没有座位时按服务端顺序）。本人那一席带 `<span class="pill you">你`，当轮那一席
+  `.seat.active` 且状态行写明「轮到你落子 / 等 X 落子」，不只靠颜色。头像只取权威公开头像
+  （同源或同一在线服务器基址），失败或缺失退名字首字；AI 座位不写「对手 / 陪练」，
+  身份片留空，称呼由在线昵称承担。
+- **观战**：同一渲染层只读复用（保留「换席上场」「退出观战」与等待房的席位转移）。
+  「观战中 · 」前缀只由共享层按「没有本人座位」加一次，页面不写死前缀，
+  否则会出现「观战中 · 观战中 · …」。
+- **变化才渲染**：房间壳按 `${room_id}:${kind}:${play|watch}` 建一次；UI 签名
+  （`roomFrameKey(room)` + 本地 busy / 错误 / 日志状态）不变时整块跳过，跳过时仍会跑一次
+  回合提醒计时器的自检。
+- **稳定 DOM**：棋盘宿主、棋种信息条、聊天面板与输入框都在房间里常驻——画布不重建，
+  聊天列表由 `panel.sync()` 增量追加，所以阅读位置和草稿天然不丢；座位卡与记录行按帧重绘，
+  但不搬动任何被挂载的模块节点。宿主宽度为 0（隐藏的在线 tab）时先等一帧再挂棋盘，
+  之后交给棋种模块自己的 `ResizeObserver` 适配尺寸。
+- **单调守卫**：`normalizeRoom` 保留 frame `seq`；`staleRoomFrame` 丢弃同房回退的帧，
+  页面用请求序号丢弃命令前发出的在途 GET。
+- **节奏**：对局 / 等待 / 开局中 3s，终局与归档 8s；本机 AI 的桌 2.5s；大厅 3s
+  （面板隐藏时 10s），未连接 6s。隐藏的在线 tab 不重画大厅；聊天输入框聚焦时不自动轮询
+  （避免打断输入）。
+- **认输**：仅 `playing + viewer_role=player + seat/chair_epoch` 时出现；沿用本地两步确认，
+  载荷严格 `{seat, expected_chair_epoch}`；服务端返回 404 / 405 / 501 / `unsupported_command`
+  后本次会话隐藏入口。
+- **单席**：`installation_seated_rooms` 用于收起另一身份（人类 / AI）的「加入」/
+  「让 AI 加入」，只留观战；接管入口统一叫「换席」。它只是提示，不授权。
+
+### 走子日志（`room.move.history`）
+
+- 命令 `room.move.history {since}` 由插件翻译成 `GET /v1/rooms/{id}/moves?since=`（排他游标，
+  `since` 缺省 0）；公开载荷只允许 `since`（`shared/online.js::publicCommandPayload`，
+  坏值归 0），座位 / 身份永不上行。插件侧对六种房间状态都放行（等待 / 开局中 / 对局中 /
+  终局 / 归档 / 解散），观战者被拒（403 / 409），authority 的错误原样透传。
+- 前端只在「有局面（`room.view`）+ 可写 + 非观战 + 本房未被拒绝」时自动拉；等待房没有
+  记录可拉。观战席根本不发这条命令。
+- 累积放在页面状态：`ONLINE.moveRows`（`normalizeMoves` 的结果）、`ONLINE.moveLog`
+  （`movesToLog` 的结果，即本地 `renderLog` 直接可吃的行）、`ONLINE.moveNext`
+  （下一次的 `since`）、`ONLINE.moveTruncated`。每页按「`concat` → `normalizeMoves` →
+  `movesToLog`」归一，去重与排序只由共享层做；`next` 非法或空页（null）时沿用手里游标，
+  绝不把翻页位置写坏。
+- `ONLINE.moveVersion` 记的是「**已经尝试过**哪个房间版本」：`finally` 里无论成败都推进到
+  本次 target——这是防「失败即重试」风暴的唯一闸门（否则 `finally` 的重渲染会立刻再触发
+  一次自动尝试，5xx / 畸形回包会以网络往返速率打 `/online/command`）。每版最多一次自动
+  尝试；一次自动补拉最多 3 页（`MOVE_PAGE_AUTO`），之后转手动。
+- `ONLINE.moveRetryAt` 只给瞬时失败用：网络 / 5xx / 503 → `now + 15s`，窗口内同一版本
+  不再自动请求；窗口到期后由下一次轮询渲染用**同一个 `since`** 续拉（失败不推进游标，
+  所以不丢行）。房间帧没变时 `renderRoom` 会提早返回，所以 `renderOnline` 在 `renderHall`
+  之后还会调一次 `pollMoveLog()` 兜底触发补拉；闸门（`logBusy` / `moveVersion` /
+  `moveRetryAt`）都在 `ensureMoveLog` 里，静止帧只是几次比较。面板底部的
+  「载入对局记录 / 继续载入（已载入 N 手）」是手动入口，**不受退避窗口限制**；拉齐后
+  显示「已载入全部 N 手」并禁用。
+- 拉记录不占用棋盘：写命令用 `ONLINE.moveBusy`（锁棋盘 / 认输按钮 / 落子入口），
+  拉取用独立的 `ONLINE.logBusy`（只锁日志面板与「载入中…」文案）。否则每次对手落子
+  触发的补拉都会把棋盘和认输静默禁用几秒。
+- `stashMoveLog(room)` 是 **best-effort**：把累积结果写到当前房间投影上，让任何走
+  `roomToMatchView` 的地方也能读到 `log / logNext / logTruncated`。主路径不依赖它——
+  `updateRoomShell` / `syncBoard` 始终显式传参；房间对象每帧重建，写回只服务这一帧。
+
+### 走子日志失败语义（与 Pass 3 门禁裁决一致）
+
+| 失败 | 判据 | 处理 |
+|---|---|---|
+| 没有这个接口 | `unsupported_command` / 404 / 405 / 501 / 畸形信封且状态码是 404/405/501 的 `remote_protocol`（旧 authority 没有 `/moves`，回包是 text/plain 的 404） | 会话级 `markUnsupported("moves")`；面板「这间服务器还没有对局记录接口。」；之后不再请求（同会话其它房间按同一结论），退避窗口清零 |
+| 无权读 | 403 / 409 | 只记本房 `ONLINE.moveDenied = room.id`；观战面板「观战看不到对局记录。」，本房玩家「这间房没有提供对局记录。」；**不**封全局能力，换房 / 换视角照常拉 |
+| 瞬时 | 网络错误 / 5xx / 503 / 其它状态码的 `remote_protocol`（网关 502/503 的 HTML 页）/ `remote_error`（插件不认识的错误码） | 每版最多一次自动尝试 + 15s 退避 + 同游标续拉；不误报「没有接口」，不静默丢行 |
+
+- 观战者不发起该命令（服务端对观战者 403 / 409），分页入口直接隐藏，日志区写
+  「观战看不到对局记录。」——不能写成「服务器没有这个接口」，那是权限而不是缺能力。
+- 失败面回归：`web/tests/online-moves-failure.test.js`（假 DOM + 假 transport，逐条覆盖上表）。
+  风暴闸门用变异探针验证过：删掉 `finally` 里的 `ONLINE.moveVersion = target`，
+  「5xx：每版一次 + 退避」用例立刻变红。
+
+### 房间聊天（双媒体词表）
+
+- 行渲染复用对局聊天面板（`chat-panel.js` + `shared/kira-media.js`）：文本 / 图片 /
+  表情包 / 语音、media-only 行、未读与「回到最新」都与本地对局页同一套。在线房间注入
+  自己的 transport（轮询投影 + `room.chat` 命令 + `room.chat.history` 回填）和附件链路
+  （`online-room.js::createRoomChatMedia`）；面板传 `storage: null`，在线页不写浏览器存储。
+- 两套附件词表各走各的 URL 构造，绝不混用：
+  - 房间 wire 形状 `{kind:"image"|"voice", mediaId}`（即 `roomToMatchView().chat[].media`
+    的归一结果）→ 大厅公开地址 `/v1/lobby/media/{kind}/{id}`（只从 configured authority 拼）；
+  - 本机归档形状 `{kind:"image"|"sticker"|"record", ref}` → 插件自己的
+    `/api/plugin/kira-plugin-gamehub/chat-media/<sha256>`。
+  `roomMediaEntries` 的判据是「**archive 优先**」：同一对象既带 `ref` 又带 `media_id` 时按
+  本机归档处理（防未来混用；`ref` 非法时退回 wire 判据）。
+- 「自己」按 `uid === 我的 identity_id` 判；房间聊天行没有数字 `seat`，所以**绝不**送进座位
+  气泡增量器（那条链路只服务本机对局页的 `match.chat`）。
+- 本机对局的 `agent_message` 与重连补拉优先按库内 `id` 归并。缺少 `id` 的纯附件帧只有同时
+  提供 `sid` 和有效 `ts` 时才按会话、时间和附件内容识别重放；未入库且无时间戳的帧各自保留。
+
+### 版本与门禁
+
+- 在线相关现值：`app.css?v=k28`、`hub.js` / `match.js?v=k50`、`online-hub.js?v=k50`、
+  `shared/online.js?v=k35`、`shared/online-core.js?v=k35`、`lobby-media.js?v=k35`、
+  `shared/match-render.js?v=k19`、`chat-panel.js?v=k21`、`online-room.js?v=k2`。
+- `web/tests/module-cache.test.js` 逐边校验 import 图：同一文件在同一页面只能有一种令牌，
+  且 `match-render` / `online-room` / `chat-panel` / `shared/online.js` 各组必须带令牌并达到
+  版本下限；`web/tests/asset-versions.test.js` 守 `app.css` 两页版本一致、两页入口版本一致，
+  以及 `games/*` 目录模块的版本下限。
+- 改渲染核心或聊天面板时，记得同时升引用它的页面令牌，否则浏览器会继续用旧模块
+  （门禁会红）。
+
+### 已知边界（不写成承诺）
+
+- **长局正向分页**：超过 200 手时正向分页会停在最老的一页窗口，面板显示的是「已载入范围里
+  最近的 12 手」，「最新」高亮指该窗口的最新一行，不保证是全局最后一手。两仓同病，本轮未修。
+- **只读部署不拉记录**：分页入口隐藏，日志区是棋种空态文案（「还没有落子…」），
+  不是「没有权限」的口径。
+- **等待房 / 未开局**：没有记录可拉，日志区写「开局后这里会显示每一手。」。
 
 ## 相关文档
 
 - [宿主适配与持久化](HOST_ADAPTER.md)
 - [共享引擎校验](../README.md#shared-engine-maintenance)
-
-## 房间渲染与轮询（前端）
-
-- 房间 UI 以 `roomFrameKey(room)` 为签名，同一帧连续轮询整块跳过；棋盘 block
-  按 `room_id:kind` 复用，焦点、草稿和聊天滚动不被重置。
-- `normalizeRoom` 保留 frame `seq`；请求序号守卫丢弃命令前发出的在途 GET，
-  同房版本/序号回退的帧不应用。
-- 对局中轮询 3s；隐藏的在线 tab 不重画大厅。聊天菜单和 @ 候选打开时仍会轮询，
-  普通更新等浮层关闭再重画；断线、换会话或切房时立即收起浮层并更新页面。
-- 座位从本人座位起环绕（两端结构对称，只有座号镜像），当前回合座位卡高亮并
-  写「轮到你/出牌中」；UNO/斗地主都有回合胶囊与可见弃牌/最近动作。
-- 认输只在 `playing + viewer_role=player + 有席` 时出现，两步确认后发
-  `room.resign`，载荷严格 `{seat, expected_chair_epoch}`；服务端无此能力时隐藏。
-  若已验证的玩家不在进行中的对局，认输请求返回 HTTP 409 `not_playing`。
-- `installation_seated_rooms` 只用于收起另一身份的「加入」/「让 AI 加入」；
-  接管入口统一叫「换席」。进程重启后不会从公开大厅猜测已加入的桌；等待中的房间
-  可在按已知房号重新订阅并获权威确认成员身份后计入，即便还未分配编号座位。

@@ -5,6 +5,7 @@ import hashlib
 import importlib
 import json
 import logging
+import re
 import secrets
 import stat
 import sys
@@ -204,7 +205,15 @@ class ScriptedProvider:
         assert isinstance(request, LLMRequest)
         assert request.tool_choice == "auto" and reasoning_effort == "low"
         assert [msg["role"] for msg in request.messages] == ["system", "user", "user"]
-        view, _ = json.JSONDecoder().raw_decode(request.messages[-1]["content"].split("\n", 1)[1])
+        # The view arrives as the same seat prompt local play uses (no raw JSON);
+        # read the two facts the script needs back out of that text.
+        prompt = request.messages[-1]["content"]
+        assert "Game online · Gomoku" in prompt and "本席位当前局面（JSON）" not in prompt
+        # ``you`` is the 1-based colour index the gomoku view used to carry; the
+        # script below turns it into the row of the scripted script.
+        seat = int(re.search(r"in seat (\d+)", prompt).group(1))
+        view = {"you": seat + 1,
+                "moves": int(re.search(r"Moves so far: (\d+)", prompt).group(1))}
         self.calls.append(view)
         return SimpleNamespace(text_response="discard model text", tool_calls=[{
             "id": "game-move", "type": "function",
@@ -242,7 +251,7 @@ async def test_remote_turn_deduplicates_and_rechecks_projection(tmp_path, monkey
 
     monkeypatch.setattr(link, "_get_transport", transport)
 
-    async def decide(kind, seat, view, submit):
+    async def decide(kind, seat, view, submit, **budget):
         projected = view()
         assert (kind, seat, projected["you"]) == ("uno", 0, 0)
         decisions.append(projected["card"])
@@ -253,7 +262,7 @@ async def test_remote_turn_deduplicates_and_rechecks_projection(tmp_path, monkey
             else:
                 await submit("draw")
         except asyncio.CancelledError:
-            assert await submit("draw") == "stale"
+            assert await submit("draw") == "fence_lost"
             cancelled.set()
             raise
 
@@ -291,8 +300,13 @@ async def test_remote_turn_deduplicates_and_rechecks_projection(tmp_path, monkey
         link._set_room(role, None)
         await asyncio.wait_for(cancelled.wait(), 1)
         started.clear()
+        dispatched.clear()
         link._set_room(role, newer)
-        assert agent._task is None and not started.is_set()
+        # 未确认的写（断线取消了任务）必须在同一 fence 重连后原样 replay：
+        # 同一个 rid + move，不重新决策（服务端按 rid 去重）。
+        await asyncio.wait_for(dispatched.wait(), 1)
+        assert not started.is_set()
+        assert len(writes) == 2 and writes[1] == writes[0]
     finally:
         await agent.close()
     assert not link._callbacks["agent"] and not agent._tasks

@@ -66,7 +66,8 @@ const probe = `<script>
       if (document.getElementById("online-seat-transfer")) break;
       await wait(100);
     }
-    const roster = [...document.querySelectorAll("#online-room .online-person")].map((e) => e.textContent.trim());
+    // 等待房与对局中房间同一套座位卡：名单就是座位卡上的名字。
+    const roster = [...document.querySelectorAll("#online-room .seat")].map((e) => e.textContent.trim());
     const transfer = document.getElementById("online-seat-transfer");
     transfer?.click();
     await wait(700);

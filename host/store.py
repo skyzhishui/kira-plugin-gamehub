@@ -36,6 +36,8 @@ try:  # production: plugin package (``plugins.<plugin>.host.store``)
 except ImportError:  # standalone tests import ``host.store`` as top-level
     from engine.match import Match, MatchStatus, status_of
 
+from .media import normalize_media_entries
+
 DB_FILENAME = "gamehub.sqlite3"
 
 # The chat window keeps a bounded read model; older lines are pruned on write.
@@ -159,6 +161,13 @@ class GamehubChatLine(Base):
         String(64), nullable=False, default="", comment="Display name"
     )
     text: Mapped[str] = mapped_column(Text, nullable=False, comment="Message text")
+    media_json: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="[]",
+        server_default="[]",
+        comment="Chat media entries JSON (kind/ref/mime/caption, see host.media)",
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, comment="Created (UTC)"
     )
@@ -169,7 +178,7 @@ class GamehubChatLine(Base):
 
 
 def _chat_line_dict(line: GamehubChatLine) -> dict[str, Any]:
-    return {
+    public = {
         "id": str(line.id),
         "ts": datetime_to_epoch(line.created_at),
         "role": line.role,
@@ -179,6 +188,13 @@ def _chat_line_dict(line: GamehubChatLine) -> dict[str, Any]:
         "text": line.text,
         **({"speech_source": line.speech_source} if line.speech_source else {}),
     }
+    raw_media = getattr(line, "media_json", "")
+    if raw_media:
+        parsed = _loads(raw_media, field="media_json", match_id=line.match_id)
+        media = normalize_media_entries(parsed) if parsed is not _CORRUPT else []
+        if media:
+            public["media"] = media
+    return public
 
 
 def _ensure_columns(sync_conn: Any) -> None:
@@ -193,9 +209,16 @@ def _ensure_columns(sync_conn: Any) -> None:
         if column.name not in existing:
             sync_conn.execute(text(column.ddl))
     chat_columns = {c["name"] for c in inspector.get_columns(GamehubChatLine.__tablename__)}
-    for name in ("match_id", "uid", "speech_source"):
+    for name, ddl in (
+        ("match_id", "TEXT NOT NULL DEFAULT ''"),
+        ("uid", "TEXT NOT NULL DEFAULT ''"),
+        ("speech_source", "TEXT NOT NULL DEFAULT ''"),
+        ("media_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ):
         if name not in chat_columns:
-            sync_conn.execute(text(f"ALTER TABLE gamehub_chat_lines ADD COLUMN {name} TEXT NOT NULL DEFAULT ''"))
+            sync_conn.execute(
+                text(f"ALTER TABLE gamehub_chat_lines ADD COLUMN {name} {ddl}")
+            )
 
 
 class _ColumnMigration:
@@ -511,13 +534,22 @@ class MatchStore:
     async def chat_append(
         self, role: str, sender: str, text: str, *, ts_ms: int | None = None,
         match_id: str = "", uid: str = "", speech_source: str = "",
+        media: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Append one chat line; returns the public line dict."""
+        """Append one chat line; returns the public line dict.
+
+        ``media`` carries already-archived entries (``host.media`` shape); the
+        player path passes nothing today, but the read model and the page
+        renderer are shared with the agent path so a future upload needs no
+        schema change.
+        """
+        media_entries = normalize_media_entries(media)
         line = GamehubChatLine(
             match_id=match_id, uid=uid, speech_source=speech_source,
             role=str(role or "player")[:16],
             sender=str(sender or "")[:64],
             text=str(text or ""),
+            media_json=_dumps(media_entries),
             created_at=(
                 epoch_to_datetime(ts_ms)
                 if ts_ms

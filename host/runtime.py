@@ -15,7 +15,8 @@ from ..notice_judge import NoticeJudge
 from ..room import RoomManager
 from ..talk import TableTalk
 from .bridge import set_outbound_sink, ws_hub
-from .session import GAME_SID
+from .media import archive_chain_media, normalize_media_entries
+from .session import GAME_SID, LOBBY_SID
 from .store import MatchStore
 
 # Fixed identity of the plugin-owned game_agent inside the shared game group.
@@ -338,23 +339,28 @@ class GamehubRuntime:
     # ------------------------------------------------------------------
 
     async def _on_outbound(self, sid: str, chain: Any) -> None:
-        """Adapter sink for the internal session: no window write here.
-
-        The adapter cannot tell which match a reply belongs to, so the window
-        write is attributed by the ``ON_MESSAGE_SENT`` hook (see
-        ``main.record_window_reply``), which knows the trigger batch. The sink
-        stays installed as the adapter bridge and only logs at debug level.
-        """
+        """Forward lobby stickers even when the host has no reply batch for the send."""
         logger.debug("gamehub: outbound reply on %s is attributed by its hook", sid)
+        if sid != LOBBY_SID or (chat := getattr(self.plugin, "_online_chat", None)) is None:
+            return
+        from core.chat.message_elements import Sticker
+
+        if any(isinstance(element, Sticker) for element in (getattr(chain, "message_list", ()) or ())):
+            await chat.delivered_direct(chain)
 
     async def record_agent_line(
         self, sid: str, text: str, *, match_id: str = "", speech_source: str = "",
+        media: Any = None,
     ) -> None:
         """Write one agent line to a match's window read model + WS.
 
         ``match_id`` is required: a line with no origin match is never written,
         so an unscoped reply cannot reach another room's window. Lines from any
         session other than ``GAME_SID`` are never mirrored into this page.
+
+        ``media`` carries entries archived by ``host.media`` (sticker / image /
+        voice record). A media-only reply (a sticker or voice message with no
+        text) is a valid line, so emptiness only skips a line with neither.
 
         The frame carries the stored line's id/ts when available: the page keys
         WS rows and reconnect backfills by the same id, so a refresh after a
@@ -363,8 +369,9 @@ class GamehubRuntime:
         is included in the frame even if persistence fails.
         """
         text = str(text or "").strip()
+        entries = normalize_media_entries(media)
         target = str(match_id or "").strip()
-        if not text or sid != GAME_SID:
+        if (not text and not entries) or sid != GAME_SID:
             return
         if not target:
             logger.debug("gamehub: agent line has no origin match (sid=%s); not mirrored", sid)
@@ -374,7 +381,7 @@ class GamehubRuntime:
             try:
                 scoped = await self.store.chat_append(
                     "agent", self.plugin.host_agent_name or "AI", text,
-                    match_id=target, speech_source=speech_source,
+                    match_id=target, speech_source=speech_source, media=entries,
                 )
             except Exception:
                 logger.debug("gamehub: chat record failed", exc_info=True)
@@ -382,14 +389,17 @@ class GamehubRuntime:
             "type": "agent_message",
             "sid": sid,
             "text": text,
+            **({"media": entries} if entries else {}),
             **({"speech_source": speech_source} if speech_source else {}),
             **({"id": scoped["id"], "ts": scoped["ts"]} if scoped else {}),
         })
 
     async def record_window_reply(self, chain: Any, *, match_id: str) -> None:
-        """Mirror the text of an attributed delivery from the game session."""
+        """Mirror the text and media of an attributed delivery from the game session."""
+        media = await archive_chain_media(self.plugin, chain)
         await self.record_agent_line(
-            GAME_SID, self._chain_text(chain), match_id=match_id, speech_source="coach_reply",
+            GAME_SID, self._chain_text(chain), match_id=match_id,
+            speech_source="coach_reply", media=media,
         )
 
     @staticmethod

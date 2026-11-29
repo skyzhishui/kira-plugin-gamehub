@@ -14,7 +14,7 @@
  */
 
 import { api } from "./api.js?v=k18";
-import { isCoachMatch } from "./mode.js?v=k18";
+import { isCoachMatch } from "./mode.js?v=k19";
 
 /* ---------------- 身份（插件 REST） ---------------- */
 

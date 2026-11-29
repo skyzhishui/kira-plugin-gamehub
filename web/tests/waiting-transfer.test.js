@@ -13,6 +13,7 @@ import {
 const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
 const controllerFile = existsSync(new URL("../online-hub.js", import.meta.url)) ? "online-hub.js" : "hub.js";
 const controller = read(controllerFile);
+const roomView = read("online-room.js");
 const css = read("app.css");
 
 const waitingRaw = {
@@ -96,8 +97,10 @@ test("controller sends only owner and renders authoritative occupants", () => {
   assert.match(controller, /roomSeatTransfer:\s*"room\.seat\.transfer"/);
   assert.match(controller, /payload:\s*\{\s*owner:\s*transfer\.owner\s*\}/);
   assert.doesNotMatch(controller, /payload:\s*\{[^}]*expectedVersion/);
-  assert.match(controller, /waitingRoster\(/);
-  assert.match(controller, /occupantRow\(/);
+  // 等待房不再另画一份名册：座位卡由在线房间适配层按权威成员铺开，
+  // 与本地对局页共用同一套座位渲染（名单不会因为还没绑椅子就消失）。
+  assert.match(roomView, /room\.occupants/);
+  assert.match(roomView, /准备后入座|pending/);
   assert.match(controller, /waitingPeople\(/);
 });
 
@@ -110,7 +113,8 @@ test("own-agent starts default takeover on; human start stays opt-in", () => {
 test("fixed action geometry reserves button bands", () => {
   assert.match(css, /#actions\s*\{[^}]*height:\s*var\(--room-action-h\)/s);
   assert.match(css, /#actions\s*\{[^}]*grid-auto-rows:\s*var\(--room-action-btn-h\)/s);
-  assert.match(css, /\.online-room-body \.online-actions[\s\S]{0,200}min-height/);
+  // 房间操作区（与本地对局页同一行）预留底带：按钮增减不顶动棋盘。
+  assert.match(css, /\.online-room \.room-stage > \.action-row \{[\s\S]{0,200}min-height/);
   assert.match(read("games/doudizhu/table.css"), /\.dz-actions\s*\{\s*min-height:\s*38px/);
   assert.match(read("games/uno/table.css"), /\.uno-actions\s*\{\s*min-height:\s*54px/);
 });

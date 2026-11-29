@@ -162,17 +162,22 @@ def apply(s, seat, move):
         return MoveResultErr("没有这个座位")
     if seat != s["turn"]:
         return MoveResultErr("还没轮到你")
+    projected = "_view_seat" in s
+    if projected and seat != s["_view_seat"]:
+        return MoveResultErr("没有该座位的私有视图")
     if not isinstance(move, str) or not move.strip():
         return MoveResultErr("没有写动作")
     text = move.strip()
     passed = text.lower() in PASS_WORDS
-    out = copy.deepcopy(s)
+    out = s if projected else copy.deepcopy(s)
     if s["phase"] == "bid":
         bid = 0 if passed else parse_bid(text)
         if bid is None:
             return MoveResultErr("还在叫分：叫 1、2、3 分或不叫")
         if bid and bid <= s["bid"]:
             return MoveResultErr(f"要叫得比 {s['bid']} 分高")
+        if projected:
+            return MoveResultOk(s)
         out["bids"].append({"seat": seat, "bid": bid})
         if bid:
             out.update(bid=bid, bidder=seat)
@@ -195,6 +200,8 @@ def apply(s, seat, move):
     if passed:
         if not s["trick"]:
             return MoveResultErr("该你先出，不能不要")
+        if projected:
+            return MoveResultOk(s)
         act = {
             "seat": seat,
             "cards": None,
@@ -217,6 +224,10 @@ def apply(s, seat, move):
     reading = read_against(cards, s["trick"]["combo"] if s["trick"] else None)
     if reading is None:
         return MoveResultErr("这不是有效的牌型，或压不过当前出牌")
+    if projected:
+        # The missing bottom cards, shuffle state and play history cannot
+        # be used to settle a bid/redeal or score a finished hand.
+        return MoveResultOk(s)
     name = combo_name(reading)
     act = {
         "seat": seat,
@@ -390,6 +401,8 @@ class Doudizhu(GameModule):
 
     def view(self, state, viewer):
         """显式白名单！不得 spread 原始 state（含 RNG 和三家手牌）。"""
+        if "_view_seat" in state and viewer != state["_view_seat"]:
+            viewer = None
         mine = type(viewer) is int and viewer in range(3)
         active = state["phase"] != "over"
         my_turn = mine and active and viewer == state["turn"]
@@ -552,6 +565,8 @@ class Doudizhu(GameModule):
     def bot(self, state, seat):
         from .bot import bot_move
 
+        if "_view_seat" in state and seat != state["_view_seat"]:
+            return None
         return bot_move(state, seat)
 
     def plan_prompt(self, state, seat):

@@ -268,6 +268,9 @@ class Aeroplane(GameModule):
         if m["k"] == "roll":
             if state["phase"] != "roll":
                 return MoveResultErr(f"已经掷出 {state['roll']}，先选一架飞机")
+            if state["rng"] is None:
+                # A rolled value cannot be reconstructed from public history.
+                return MoveResultOk(state)
             nxt, log = do_roll(state)
             return MoveResultOk(nxt, log)
         if state["phase"] != "choose" or state["roll"] is None:

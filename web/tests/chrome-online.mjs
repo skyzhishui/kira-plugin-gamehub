@@ -55,6 +55,7 @@ async function createMock() {
   const roster = [];
   const moves = [];
   const historyRequests = [];
+  const moveRequests = [];
   const avatarPublishes = [];
   // 发布成功后权威给主 AI 一个版本化 PNG 地址（与真实实现同形状）。
   let agentAvatarUrl = AGENT.avatar_url;
@@ -235,6 +236,24 @@ async function createMock() {
               case "room.chat.history":
                 if (room.status !== "playing") return json(409, null, "not in room");
                 return ok({ events: [{ seq: 1, sender: HUMAN, text: "较早的聊天记录" }] });
+              case "room.move.history": {
+                // 走子日志（J3 契约）：seq = match_version，t 是整数秒；终局/归档也允许拉。
+                const since = Number.isInteger(payload?.since) && payload.since >= 0 ? payload.since : 0;
+                moveRequests.push({ since, status: room.status });
+                const rows = moves.map((move, i) => ({
+                  seq: i + 2, seat: 0, action: "move", move, t: 1764000200 + i,
+                }));
+                // 每页一行，且第一页故意说「还有」：逼客户端用 next 游标翻下一页，
+                // 这样 since 是否真的透传到服务端才算被测到。
+                const page = rows.filter((row) => row.seq > since).slice(0, 1);
+                const firstPage = moveRequests.filter((row) => row.status === "playing").length <= 1;
+                return ok({
+                  moves: page,
+                  // 空页给 null（契约：沿用手里游标），有行就给末行 seq。
+                  next: page.length ? page[page.length - 1].seq : null,
+                  truncated: page.length > 0 && firstPage,
+                });
+              }
               case "room.leave":
                 room = null;
                 break;
@@ -261,7 +280,7 @@ async function createMock() {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   origin = `http://127.0.0.1:${server.address().port}`;
-  return { origin, roster, moves, historyRequests, avatarPublishes,
+  return { origin, roster, moves, historyRequests, moveRequests, avatarPublishes,
     setPersonaAvailable: (value) => { personaAvailable = value; },
     close: () => new Promise((resolve) => server.close(resolve)) };
 }
@@ -370,6 +389,76 @@ async function smoke() {
     const click = (id) => cdp.eval(`document.getElementById(${JSON.stringify(id)}).click()`);
     const visible = (id) => `document.getElementById(${JSON.stringify(id)})?.offsetParent != null`;
     await waitFor(cdp, "在线登录入口出现", `${visible("online")} && document.getElementById("online")?.dataset.bound === "1"`);
+
+    /* ---------------- 页头单行：状态 / 玩家身份 / 在线大厅 / 视图切换 ---------------- */
+    const heroRow = await cdp.eval(`(() => {
+      const bar = document.querySelector('.hero-bar');
+      const nav = document.querySelector('nav.hub-tabs');
+      const r = (n) => n.getBoundingClientRect();
+      const chips = ['#hub-conn', '#identity', '#online'].map((s) => document.querySelector(s));
+      const tabs = [...document.querySelectorAll('.hub-tab')];
+      const centres = [...chips, ...tabs].map((n) => Math.round(r(n).top + r(n).height / 2));
+      return {
+        navInBar: !!bar && bar.contains(nav),
+        tablist: nav?.getAttribute('role') === 'tablist',
+        navIsLastChild: bar?.lastElementChild === nav,
+        chipsInBar: chips.every((n) => !!n && bar.contains(n)),
+        chipsBeforeNav: chips.every((n) => (n?.compareDocumentPosition(nav) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0),
+        oneRow: new Set(centres).size === 1,
+        navRight: Math.round(r(bar).right - r(nav).right) <= 3,
+        summaryFits: chips.every((n) => (n.querySelector('summary') || n).scrollWidth
+          <= (n.querySelector('summary') || n).clientWidth + 1),
+        noOverflow: document.documentElement.scrollWidth <= innerWidth,
+      };
+    })()`);
+    assert.ok(heroRow.navInBar, "view switch must live inside .hero-bar");
+    assert.equal(heroRow.tablist, true, "hero-bar keeps the tablist semantics");
+    assert.equal(heroRow.navIsLastChild, true, "view switch is the last item of the hero bar row");
+    assert.equal(heroRow.chipsInBar, true, "status / identity / online stay in the same row container");
+    assert.equal(heroRow.chipsBeforeNav, true, "status / identity / online come before the view switch");
+    assert.equal(heroRow.oneRow, true, `desktop hero bar must be a single row: ${JSON.stringify(heroRow)}`);
+    assert.ok(heroRow.navRight, "view switch sits at the right end of the row");
+    assert.ok(heroRow.summaryFits, "compact chips must not clip their labels");
+    assert.ok(heroRow.noOverflow, "desktop hero bar must not overflow horizontally");
+
+    // 375px：状态 + 身份 + 在线大厅 仍在第一行，视图切换整行落到第二行，无横向溢出。
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 375, height: 812, deviceScaleFactor: 1, mobile: true });
+    await sleep(250);
+    const heroNarrow = await cdp.eval(`(() => {
+      const bar = document.querySelector('.hero-bar');
+      const nav = document.querySelector('nav.hub-tabs');
+      const r = (n) => n.getBoundingClientRect();
+      const chips = ['#hub-conn', '#identity', '#online'].map((s) => document.querySelector(s));
+      const tabs = [...document.querySelectorAll('.hub-tab')];
+      const centres = chips.map((n) => Math.round(r(n).top + r(n).height / 2));
+      return {
+        iw: innerWidth,
+        noOverflow: document.documentElement.scrollWidth <= innerWidth,
+        chipsOneRow: new Set(centres).size === 1,
+        tabsBelow: r(nav).top >= Math.max(...chips.map((n) => r(n).bottom)) - 1,
+        tabsFullWidth: Math.abs(r(nav).width - (r(bar).width - 4)) <= 2,
+        tabsInside: tabs.every((t) => r(t).left >= -0.5 && r(t).right <= innerWidth + 0.5),
+        noClip: [...chips, ...tabs].every((n) => n.scrollWidth <= n.clientWidth + 1
+          && r(n).right <= innerWidth + 0.5),
+        barHeight: Math.round(r(bar).height),
+      };
+    })()`);
+    assert.equal(heroNarrow.iw, 375);
+    assert.ok(heroNarrow.noOverflow, "375px must not scroll horizontally");
+    assert.ok(heroNarrow.chipsOneRow, `375px: status + identity + online share the first row: ${JSON.stringify(heroNarrow)}`);
+    assert.ok(heroNarrow.tabsBelow, "375px: view switch wraps to its own aligned line");
+    assert.ok(heroNarrow.tabsFullWidth, "375px: wrapped view switch spans the row");
+    assert.ok(heroNarrow.tabsInside, "375px: tab buttons stay inside the viewport");
+    assert.ok(heroNarrow.noClip, "375px: no label is clipped");
+    // 换行后的视图切换仍可点，切换后状态与面板一致。
+    await click("tab-online");
+    await waitFor(cdp, "换行后的视图切换可进入在线面板", `document.querySelector('#tab-online')?.getAttribute('aria-selected') === 'true'
+      && document.querySelector('#panel-online')?.classList.contains('hidden') === false`);
+    await click("tab-local");
+    await waitFor(cdp, "换行后的视图切换可切回本地棋桌", `document.querySelector('#tab-local')?.getAttribute('aria-selected') === 'true'
+      && document.querySelector('#panel-local')?.classList.contains('hidden') === false`);
+    await cdp.send("Emulation.clearDeviceMetricsOverride");
+
     // 未连接时切到在线视图：落地卡可见、大厅尚未出现，本地入口可返回。
     await click("tab-online");
     await waitFor(cdp, "未连接时显示连接落地卡", `document.getElementById("panel-online")?.classList.contains("hidden") === false
@@ -721,17 +810,14 @@ async function smoke() {
     await waitFor(cdp, "准备后按钮变为「取消准备」", `document.getElementById("online-ready")?.textContent === "取消准备"`);
     await click("online-room-agent-join");
     await waitFor(cdp, "邀请 AI 入席后可开局", `document.getElementById("online-start")?.disabled === false`);
-    // 等待房按 Nori 的名单式布局列出成员，所以在 roster/person/seat 三种承载上都认权威头像。
+    // 等待房与对局中房间共用同一套座位卡片（本地对局口径）：AI 座位显示权威头像。
     await waitFor(cdp, "在线对局座位显示权威 AI 头像", `(() => {
-      const img = document.querySelector('#online-room .seat-card.is-agent[data-uid="${AGENT.identity_id}"] .online-avatar img')
-        || document.querySelector('#online-room .seat-card.is-agent .online-avatar img')
-        || document.querySelector('#online-room .online-person[data-uid="${AGENT.identity_id}"] .online-avatar img')
-        || document.querySelector('#online-room .roster-row[data-uid="${AGENT.identity_id}"] .online-avatar img');
-      return !!img && img.complete && img.naturalWidth > 0
-        && img.getAttribute('src') === ${JSON.stringify(mock.origin + AGENT.avatar_url)};
+      const imgs = [...document.querySelectorAll('#online-room .seat img.seat-avatar')];
+      return imgs.some((img) => img.complete && img.naturalWidth > 0
+        && img.getAttribute('src') === ${JSON.stringify(mock.origin + AGENT.avatar_url)});
     })()`);
     await click("online-start");
-    await waitFor(cdp, "开局后棋盘可落子", `(document.querySelector("#online-room .online-board canvas")?.clientWidth || 0) > 0`);
+    await waitFor(cdp, "开局后棋盘可落子", `(document.querySelector("#online-room .board-shell canvas")?.clientWidth || 0) > 0`);
     // 认输按钮：进行中 + 我是玩家 + 有席时出现，且在「离开房间」之前。
     assert.equal(await cdp.eval(`document.querySelector('#online-resign')?.textContent`), "认输");
     assert.ok(await cdp.eval(`(() => {
@@ -739,13 +825,13 @@ async function smoke() {
       const leave = document.querySelector('#online-room-leave');
       return !!resign && !!leave && (resign.compareDocumentPosition(leave) & Node.DOCUMENT_POSITION_FOLLOWING);
     })()`), "认输 must sit before 离开房间");
-    // 房间聊天不扩展交互：没有消息菜单、「⋯」、@ 候选或引用条。
+    // 房间聊天走对局聊天面板：没有消息菜单、「⋯」、@ 候选或引用条。
     assert.deepEqual(await cdp.eval(`(() => {
       const room = document.querySelector('#online-room');
-      const line = room.querySelector('.online-line');
-      const target = line || room.querySelector('.online-chat') || room.querySelector('.hall-col.chat');
+      const line = room.querySelector('.chat-win-msg');
+      const target = line || room.querySelector('.chat-win-list');
       target.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
-      const input = room.querySelector('.online-compose input');
+      const input = room.querySelector('.chat-win-text');
       input.value = '@';
       input.dispatchEvent(new Event('input', { bubbles: true }));
       return {
@@ -759,16 +845,16 @@ async function smoke() {
     })()`), { menu: false, picker: false, more: false, reply: false, lobbyLine: false, plainLine: true },
     "room chat must stay plain: no menu, @ picker, reply strip or per-row controls");
     assert.ok(await cdp.eval(`document.getElementById("online-chat-history")?.disabled === false &&
-      document.querySelector("#online-room .online-compose input")?.disabled === false`), "live room chat controls stay enabled");
+      document.querySelector("#online-room .chat-win-text")?.disabled === false`), "live room chat controls stay enabled");
     await click("online-chat-history");
-    await waitFor(cdp, "进行中可手动载入聊天", `document.querySelector("#online-room .chat")?.textContent.includes("较早的聊天记录")`);
+    await waitFor(cdp, "进行中可手动载入聊天", `document.querySelector("#online-room .side-chat")?.textContent.includes("较早的聊天记录")`);
     // 点击取当前 canvas 的实时矩形；若恰逢布局变动导致落子没生效，
     // 重试一次（只发一手）。
     // 同一个 version 连续轮询：棋盘宿主、焦点、草稿与滚动都不该被重置。
     await cdp.eval(`(() => {
       const room = document.querySelector('#online-room');
-      const input = room.querySelector('#room-chat-input');
-      const chat = room.querySelector('.online-chat');
+      const input = room.querySelector('.chat-win-text');
+      const chat = room.querySelector('.chat-win-list');
       if (input) {
         input.focus();
         input.value = '轮询草稿';
@@ -776,7 +862,7 @@ async function smoke() {
       }
       if (chat) chat.scrollTop = 0;
       window.__stable = {
-        board: room.querySelector('.online-board'),
+        board: room.querySelector('.board-shell'),
         turn: document.getElementById('online-turn')?.textContent,
         top: chat ? chat.scrollTop : 0,
       };
@@ -784,22 +870,22 @@ async function smoke() {
     await sleep(3400);
     assert.ok(await cdp.eval(`(() => {
       const room = document.querySelector('#online-room');
-      const input = room.querySelector('#room-chat-input');
-      const chat = room.querySelector('.online-chat');
-      return room.querySelector('.online-board') === window.__stable.board
-        && document.querySelectorAll('.online-board').length === 1
+      const input = room.querySelector('.chat-win-text');
+      const chat = room.querySelector('.chat-win-list');
+      return room.querySelector('.board-shell') === window.__stable.board
+        && document.querySelectorAll('.board-shell').length === 1
         && !!input && input.value === '轮询草稿'
         && document.activeElement === input
         && document.getElementById('online-turn')?.textContent === window.__stable.turn
         && (chat ? chat.scrollTop : 0) === window.__stable.top;
     })()`), "same-version polling must not remount the board or reset focus/draft/scroll");
     await cdp.eval(`(() => {
-      const input = document.querySelector('#room-chat-input');
+      const input = document.querySelector('#online-room .chat-win-text');
       if (input) { input.value = ''; input.dispatchEvent(new Event('input', { bubbles: true })); input.blur(); }
     })()`);
 
     const clickCenter = () => cdp.eval(`(() => {
-      const canvas = document.querySelector("#online-room .online-board canvas");
+      const canvas = document.querySelector("#online-room .board-shell canvas");
       const rect = canvas.getBoundingClientRect();
       canvas.dispatchEvent(new MouseEvent("click", {
         clientX: rect.left + canvas.clientLeft + canvas.clientWidth / 2,
@@ -817,12 +903,27 @@ async function smoke() {
         !!document.querySelector("#online-room .online-result img.result-sticker")`);
     }
     assert.deepEqual(mock.moves, ["H8"]);
+    // 对局记录：进房自动拉、每落一手按版本补拉；终局那一手必须出现在面板里。
+    await waitFor(cdp, "对局记录跟到终局那一手", `(() => {
+      const rows = [...document.querySelectorAll("#online-room .log-row")];
+      const pager = document.querySelector("#online-room .log-more");
+      return rows.length >= 1 && rows[0].classList.contains("latest")
+        && rows[0].textContent.includes("H8")
+        && /已载入全部 1 手/.test(pager?.textContent || "");
+    })()`);
+    assert.ok(mock.moveRequests.length >= 2, `日志应按版本补拉：${JSON.stringify(mock.moveRequests)}`);
+    assert.ok(mock.moveRequests.every((row) => Number.isInteger(row.since) && row.since >= 0), "分页只送整数 since 游标");
+    assert.ok(mock.moveRequests.some((row) => row.since === 2),
+      `第二页必须用服务端返回的 next 当 since：${JSON.stringify(mock.moveRequests)}`);
+    // 终局：记录留在原地，聊天面板复用对局页的「已关闭」形态（入口收起、输入禁用）。
     assert.ok(await cdp.eval(`(() => {
-      const transcript = document.querySelector("#online-room .chat")?.textContent || "";
-      return transcript.includes("终局聊天记录") && transcript.includes("较早的聊天记录");
-    })() &&
-      !document.querySelector("#online-room #online-chat-history, #online-room .online-compose")`),
-      "terminal room keeps the transcript but hides chat controls");
+      const transcript = document.querySelector("#online-room .side-chat")?.textContent || "";
+      const hist = document.querySelector("#online-room #online-chat-history");
+      const input = document.querySelector("#online-room .chat-win-text");
+      return transcript.includes("终局聊天记录") && transcript.includes("较早的聊天记录")
+        && (!hist || hist.offsetParent == null)
+        && input && input.disabled === true;
+    })()`), "terminal room keeps the transcript but hides chat controls");
     await click("online-room-leave");
     await waitFor(cdp, "返回大厅", `${visible("online-hall")} && !(${visible("online-room")})`);
     assert.deepEqual(mock.historyRequests, ["playing"], "truncated terminal transcript must not trigger history backfill");

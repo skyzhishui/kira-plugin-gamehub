@@ -217,7 +217,7 @@ async function measure(width, height, boardKind) {
       const b = e.getBoundingClientRect();
       return { x: +b.x.toFixed(1), y: +b.y.toFixed(1), w: +b.width.toFixed(1), h: +b.height.toFixed(1) };
     };
-    const buttons = [...document.querySelectorAll("#online-room .online-actions .btn")]
+    const buttons = [...document.querySelectorAll("#online-room .action-row .btn")]
       .filter((b) => b.getClientRects().length)
       .map((b) => {
         const r = rect(b);
@@ -234,15 +234,14 @@ async function measure(width, height, boardKind) {
       },
       hub: hub ? { ch: hub.clientHeight, sh: hub.scrollHeight } : null,
       board: rect(${boardSel}),
-      boardHost: rect("#online-room .online-board"),
-      block: rect("#online-room .online-board-block"),
+      boardHost: rect("#online-room .board-shell"),
       room: rect("#online-room"),
-      roomGrid: rect("#online-room .hall-grid.room-grid"),
-      columns: [...document.querySelectorAll("#online-room .hall-grid.room-grid > .hall-col")].map((e) => rect(e)),
-      body: rect("#online-room .online-room-body"),
-      actions: rect("#online-room .online-actions"),
+      roomGrid: rect("#online-room .room-shell"),
+      // 舞台上（座位/棋盘/状态/操作）与右侧栏（记录/聊天）两列。
+      columns: [...document.querySelectorAll("#online-room .room-shell > .room-stage, #online-room .room-shell > .room-side")].map((e) => rect(e)),
+      actions: rect("#online-room .action-row"),
       buttons,
-      note: (q("#online-room .online-actions .online-note")?.textContent || "").trim(),
+      note: (q("#online-room .action-row .online-note")?.textContent || "").trim(),
       overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
     };
   })()`;
@@ -277,12 +276,12 @@ async function measure(width, height, boardKind) {
     const aiSeat = await applied("aiseat=1", `!!document.getElementById("online-takeover")`);
     const readonly = await applied("writable=0", `document.getElementById("online-room-leave")?.disabled === true`);
 
-    await cdp.eval(`document.querySelector("#online-room .online-actions").scrollIntoView({ block: "end" }); true`);
+    await cdp.eval(`document.querySelector("#online-room .action-row").scrollIntoView({ block: "end" }); true`);
     await sleep(140);
     const actionsShot = await cdp.send("Page.captureScreenshot", { format: "png" });
     await writeFile(join(OUT, `room-actions-${HOST_TAG}-${boardKind}-${width}.png`), Buffer.from(actionsShot.data, "base64"));
     await applied("delegate=0&writable=1", `document.getElementById("online-room-leave")?.disabled === false`);
-    await cdp.eval(`document.querySelector("#online-room .online-board-block").scrollIntoView({ block: "start" }); true`);
+    await cdp.eval(`document.querySelector("#online-room .room-stage").scrollIntoView({ block: "start" }); true`);
     await sleep(140);
     const boardShot = await cdp.send("Page.captureScreenshot", { format: "png" });
     await writeFile(join(OUT, `room-${HOST_TAG}-${boardKind}-${width}.png`), Buffer.from(boardShot.data, "base64"));
@@ -321,15 +320,17 @@ try {
       const label = `${boardKind} ${width}px`;
       assert.ok(result.baseline.board && result.baseline.board.w > 0, `${label}: board/table not rendered`);
       assert.equal(result.baseline.overflow, false, `${label}: baseline horizontal overflow`);
-      // Live desktop rooms are a viewport-height two-column layout: board on the
-      // left, seats stacked above chat in the right rail. Narrow widths keep the
-      // stacked scrolling column (unchanged).
-      assert.equal(result.baseline.columns.length, 2, `${label}: room grid needs exactly seats + chat`);
+      // 与本地对局同构：舞台在左（座位 → 棋盘 → 状态 → 操作），侧栏在右（记录 → 聊天）。
+      // 窄屏两区上下堆叠，页面滚动由 .hub 承担。
+      assert.equal(result.baseline.columns.length, 2, `${label}: room needs exactly the stage + side rail`);
       if (width >= 1041) {
-        assert.ok(result.baseline.columns[0].y < result.baseline.columns[1].y,
-          `${label}: seats stack above chat in the desktop rail`);
-        assert.ok(result.baseline.columns.every((c) => Math.abs(c.x - result.baseline.roomGrid.x) <= 0.6),
-          `${label}: rail columns share the right-rail origin`);
+        assert.ok(result.baseline.columns[0].x < result.baseline.columns[1].x,
+          `${label}: stage sits left of the side rail`);
+        assert.ok(Math.abs(result.baseline.columns[0].y - result.baseline.columns[1].y) <= 1,
+          `${label}: stage and side rail share a top edge`);
+        assert.ok(result.baseline.columns.every((c) => c.x >= result.baseline.roomGrid.x - 0.6
+          && c.x + c.w <= result.baseline.roomGrid.x + result.baseline.roomGrid.w + 0.6),
+          `${label}: both columns stay inside the room shell`);
         const viewport = result.baseline.viewport;
         const roomBottom = result.baseline.room.y + result.baseline.room.h;
         const actionsBottom = result.baseline.actions.y + result.baseline.actions.h;
@@ -347,9 +348,9 @@ try {
         }
       } else {
         assert.ok(result.baseline.columns[0].y < result.baseline.columns[1].y,
-          `${label}: narrow room columns stack seats then chat`);
+          `${label}: narrow rooms stack the stage above the side rail`);
         assert.ok(result.baseline.columns.every((c) => c.w <= result.baseline.roomGrid.w + 1),
-          `${label}: narrow room columns stay inside the grid`);
+          `${label}: narrow room columns stay inside the shell`);
       }
 
       // Baseline room controls: delegate + resign + leave.
@@ -363,7 +364,8 @@ try {
 
       // Own-AI seat makes the takeover entry appear in the same action band.
       assert.ok(ids(result.aiSeat).includes("online-takeover"), `${label}: takeover entry appears for the own AI seat`);
-      assert.match(result.aiSeat.note, /换席|代下|走子|出牌/, `${label}: takeover note stays human readable`);
+      // 措辞与本地对局页统一：棋类「走棋/落子」、牌类「出牌」、代下「代下」。
+      assert.match(result.aiSeat.note, /换席|代下|走棋|走子|落子|出牌/, `${label}: takeover note stays human readable`);
 
       // Read-only disables the controls without hiding them.
       assert.equal(button(result.readonly, "online-delegate").disabled, true, `${label}: delegate disabled in read-only`);

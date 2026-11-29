@@ -224,7 +224,7 @@ async function measure() {
       hasTransfer: !!document.getElementById("online-seat-transfer"),
       transferText: (document.getElementById("online-seat-transfer")?.textContent || "").trim(),
       note: (document.querySelector("#online-room .online-note")?.textContent || "").trim(),
-      actionIds: [...document.querySelectorAll("#online-room .online-actions .btn")].map((b) => b.id),
+      actionIds: [...document.querySelectorAll("#online-room .action-row .btn")].map((b) => b.id),
     })`);
 
     const apply = async (name, ready) => {

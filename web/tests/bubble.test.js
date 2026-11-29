@@ -425,7 +425,7 @@ test("match.js：没有宿主聊天输入/SSE（旁白走插件 notice 通道，
 });
 
 test("match.js wires mounted seat bubbles, WS frames, and the existing onLive refresh into the feed", () => {
-  assert.match(matchSrc, /renderMateZone\(match\);\s+speechFeed\.applyMatch\(match\)/);
+  assert.match(matchSrc, /render\.mate\(match\);\s+speechFeed\.applyMatch\(match\)/);
   assert.match(matchSrc, /enqueue: showSeatSays, reset: hideAllSeatBubbles/);
   assert.match(matchSrc, /onAgentMessage: \(frame\) => \{[\s\S]*?speechFeed\.applyFrame\(frame\)/);
   assert.match(matchSrc, /const pageStartedAt = performance\.now\(\);/);

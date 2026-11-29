@@ -37,8 +37,10 @@ from yarl import URL
 
 if __package__:
     from .engine import games
+    from .host.lobby_media import Attachment, MAX_BYTES as _MAX_MEDIA_UPLOAD, MEDIA_ID, MEDIA_KINDS
 else:  # Standalone plugin tests.
     from engine import games
+    from host.lobby_media import Attachment, MAX_BYTES as _MAX_MEDIA_UPLOAD, MEDIA_ID, MEDIA_KINDS
 
 try:
     from core.plugin import logger as _LOG
@@ -68,8 +70,11 @@ _CHAT_BYTES = 128 * 1024
 _ROOM_DENIED = {"not_in_room", "room_not_found", "forbidden"}
 _LIVE = {"waiting", "starting", "playing"}
 _TERMINAL = {"settled", "archived", "abandoned"}
-_PUBLIC_COMMANDS = {"spectate.subscribe", "spectate.unsubscribe", "room.chat.history", "room.delegate", "room.takeover",
-                    "room.seat.transfer"}
+_PUBLIC_COMMANDS = {"spectate.subscribe", "spectate.unsubscribe", "room.chat.history", "room.move.history",
+                    "room.delegate", "room.takeover", "room.seat.transfer"}
+# Every status this link can still hold counts as readable history: settled/archived
+# replays are the point, and the authority rules on access itself.
+_REPLAY = _LIVE | _TERMINAL
 _PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
 _BLOCK = tuple(map(ipaddress.ip_network, (
     "192.0.0.0/24", "192.88.99.0/24", "168.63.129.16/32", "2001::/23", "2002::/16", "3fff::/20",
@@ -105,6 +110,17 @@ class OnlineError(Exception):
         self.code, self.status, self.room_id = code, status, room_id
 
 
+@dataclass
+class LobbyMediaWrite:
+    """Keep the staged ref and RID stable if an explicit retry follows an ambiguous ACK.
+
+    The room chat upload path reuses this guard so a retry never re-uploads.
+    """
+
+    rid: str = field(default_factory=lambda: uuid4().hex)
+    media_id: str | None = None
+
+
 def _resign_payload(payload: object) -> dict:
     if (not isinstance(payload, dict) or payload.keys() != {"seat", "expected_chair_epoch"}
             or any(type(value) is not int or not 0 <= value < (1 << 63) for value in payload.values())):
@@ -114,6 +130,14 @@ def _resign_payload(payload: object) -> dict:
 
 def _matches(pattern: re.Pattern, value: object) -> bool:
     return isinstance(value, str) and bool(pattern.fullmatch(value))
+
+
+def _media_ref(value: object) -> dict | None:
+    """Validate one optional ``{kind, media_id}`` reference without trusting extras."""
+    if (not isinstance(value, dict) or value.keys() != {"kind", "media_id"}
+            or value.get("kind") not in MEDIA_KINDS or not _matches(MEDIA_ID, value.get("media_id"))):
+        return None
+    return {"kind": value["kind"], "media_id": value["media_id"]}
 
 
 def _agent_control_request(body: dict) -> tuple[str, str | None, dict, str | None]:
@@ -259,14 +283,16 @@ def _finite_json(raw: str) -> float:
     return value
 
 
-def _decode(raw: bytes | str) -> dict:
+def _decode(raw: bytes | str, status: int = 502) -> dict:
     try:
         value = json.loads(raw, parse_constant=_bad_json, parse_float=_finite_json)
         if not isinstance(value, dict):
             raise ValueError
         return value
     except (ValueError, RecursionError):
-        raise OnlineError("remote_protocol", 502) from None
+        # Keep the real HTTP status: a gateway 502/503 HTML page must not look
+        # like an old authority that has no endpoint (404/405/501).
+        raise OnlineError("remote_protocol", status) from None
 
 
 def _server_error(code: object, room: object = None) -> OnlineError:
@@ -303,16 +329,17 @@ class _Transport:
         await self.session.close()
 
     async def json(self, path: str, token: str, *, body: dict | None = None, rid: str | None = None,
-                   query: dict | None = None, avatar_png: bytes | None = None) -> dict:
+                   query: dict | None = None, raw_body: tuple[bytes, str] | None = None) -> dict:
         headers = {"Authorization": f"Bearer {token}"}
-        if avatar_png is not None:
-            headers["Content-Type"] = "image/png"
+        raw = None
+        if raw_body is not None:
+            raw, headers["Content-Type"] = raw_body
         if rid is not None:
             headers["Idempotency-Key"] = rid
         try:
             async with self.session.request(
-                "GET" if body is None and avatar_png is None else "POST", self.origin.with_path(path).with_query(query),
-                json=body, data=avatar_png, headers=headers, allow_redirects=False,
+                "GET" if body is None and raw_body is None else "POST", self.origin.with_path(path).with_query(query),
+                json=body, data=raw, headers=headers, allow_redirects=False,
             ) as response:
                 if 300 <= response.status < 400:
                     raise OnlineError("remote_redirect", 502)
@@ -325,7 +352,7 @@ class _Transport:
                     raw.extend(chunk)
                     if len(raw) > _MAX_REPLY:
                         raise OnlineError("remote_protocol", 502)
-                data = _decode(raw)
+                data = _decode(raw, response.status)
                 if response.status != 200:
                     raise _server_error(data.get("error"), data.get("room_id"))
                 return data
@@ -692,7 +719,7 @@ class OnlineLink:
 
     async def _request(self, role: _Role, path: str, *, body: dict | None = None, rid: str | None = None,
                        query: dict | None = None, before_send: Callable[[], None] | None = None,
-                       avatar_png: bytes | None = None) -> dict:
+                       raw_body: tuple[bytes, str] | None = None) -> dict:
         install = self._install
         transport = await self._get_transport()
         for attempt in range(2):
@@ -707,8 +734,8 @@ class OnlineLink:
             if before_send is not None:
                 before_send()
             try:
-                if avatar_png is not None:
-                    return await transport.json(path, token, avatar_png=avatar_png)
+                if raw_body is not None:
+                    return await transport.json(path, token, raw_body=raw_body)
                 return await transport.json(path, token, body=body, rid=rid, query=query)
             except OnlineError as exc:
                 if exc.code != "unauthorized" or attempt:
@@ -899,6 +926,14 @@ class OnlineLink:
             return role.room_chat_scope
         return None
 
+    def agent_room_chat_scope(self, room: str) -> str | None:
+        """The agent's own room scope, including a seat it is delegated to drive."""
+        role = self._roles.get("agent")
+        current = self._current_room(role)
+        if current is not None and current["room_id"] == room and current.get("status") in _LIVE:
+            return role.room_chat_scope
+        return None
+
     def terminal_chat_scope(self, room: str) -> str | None:
         role = self._roles.get("human")
         current = self._current_room(role)
@@ -925,6 +960,13 @@ class OnlineLink:
         role = self._roles.get(kind)
         return (role is not None and role.ready.is_set() and role.socket is not None and not role.socket.closed
                 and role.lobby_generation == generation and role.spectator_id is None)
+
+    def lobby_live_ingress(self) -> set[tuple[str, str]]:
+        """Snapshot the live lobby subscriptions for an unbatched outbound send."""
+        return {(kind, generation) for kind in ("human", "agent")
+                if (role := self._roles.get(kind)) is not None
+                and (generation := role.lobby_generation) is not None
+                and self.lobby_ingress_live(kind, generation)}
 
     def lobby_reference(self, msg_id: str, *, own: bool = False) -> int | None:
         scope = self.lobby_agent_scope()
@@ -957,26 +999,80 @@ class OnlineLink:
         if len(index) > _LOBBY_REFERENCES:
             index.popitem(last=False)
 
-    async def reply_in_lobby(self, scope: tuple[str, str], ingress: set[tuple[str, str]], payload: dict) -> bool:
+    async def _stage_attachment(self, role: _Role, media: Attachment, write: LobbyMediaWrite | None,
+                                before_send: Callable[[], None]) -> str:
+        """Upload once per stable write guard; the room and lobby share this endpoint."""
+        if write is None or media.kind not in MEDIA_KINDS or not 0 < len(media.data) <= _MAX_MEDIA_UPLOAD:
+            raise OnlineError("invalid_request")
+        if write.media_id is None:
+            uploaded = await self._request(role, f"/v1/lobby/media/{media.kind}",
+                                           raw_body=(media.data, media.mime), before_send=before_send)
+            if uploaded.keys() != {"media_id"} or not _matches(MEDIA_ID, uploaded["media_id"]):
+                raise OnlineError("remote_protocol", 502)
+            write.media_id = uploaded["media_id"]
+        return write.media_id
+
+    async def reply_in_lobby(self, scope: tuple[str, str], ingress: set[tuple[str, str]], payload: dict, *,
+                             media: Attachment | None = None, write: LobbyMediaWrite | None = None,
+                             current: Callable[[], bool] | None = None) -> bool:
         def live() -> bool:
-            return self.lobby_agent_scope() == scope and all(self.lobby_ingress_live(*source) for source in ingress)
+            return (self.lobby_agent_scope() == scope and all(self.lobby_ingress_live(*source) for source in ingress)
+                    and (current is None or current()))
+
+        def before_upload() -> None:
+            if not live():
+                raise OnlineError("not_connected", 503)
 
         async with self._gate:
             if not live():
                 return False
-            result = await self._socket_command(self._roles["agent"], "lobby.chat", payload, None, uuid4().hex, may_send=live)
+            role = self._roles["agent"]
+            rid = uuid4().hex
+            if media is not None:
+                media_id = await self._stage_attachment(role, media, write, before_upload)
+                if not live():
+                    return False
+                payload = {**payload, "media": {"kind": media.kind, "media_id": media_id}}
+                rid = write.rid
+            result = await self._socket_command(role, "lobby.chat", payload, None, rid, may_send=live)
+            if media is not None and result.get("applied") is True and not (
+                    type(result.get("version")) is int and 0 < result["version"] < (1 << 63)):
+                raise OnlineError("remote_protocol", 502)
             return result.get("applied") is True
 
-    async def reply_as_agent(self, room: str, scope: str, text: str) -> None:
+    async def reply_as_agent(self, room: str, scope: str, text: str, *, media: Attachment | None = None,
+                             write: LobbyMediaWrite | None = None,
+                             current: Callable[[], bool] | None = None) -> bool:
+        def live() -> bool:
+            scopes = {value for value in (self.room_chat_scope(room), self.agent_room_chat_scope(room))
+                      if value is not None}
+            return scope in scopes and (current is None or current())
+
+        def before_upload() -> None:
+            if not live():
+                raise OnlineError("not_connected", 503)
+
         async with self._gate:
-            if self.room_chat_scope(room) != scope:
-                return
+            if not live():
+                return False
             agent = self._roles.get("agent")
-            current = self._current_room(agent)
-            if (current is None or current["room_id"] != room or current.get("status") not in ("waiting", "starting", "playing")
-                    or not self.owns_agent_seat(current)):
-                return
-            await self._command_locked(agent, "room.chat", room, {"text": text}, uuid4().hex)
+            current_room = self._current_room(agent)
+            if (current_room is None or current_room["room_id"] != room
+                    or current_room.get("status") not in ("waiting", "starting", "playing")
+                    or self.agent_move_mode(current_room) not in ("own", "delegate")):
+                return False
+            payload, rid = {"text": text}, uuid4().hex
+            if media is not None:
+                media_id = await self._stage_attachment(agent, media, write, before_upload)
+                if not live():
+                    return False
+                payload = {**payload, "media": {"kind": media.kind, "media_id": media_id}}
+                rid = write.rid
+            result = await self._command_locked(agent, "room.chat", room, payload, rid)
+            if media is not None and result.get("applied") is True and not (
+                    type(result.get("chat_seq")) is int and 0 < result["chat_seq"] < (1 << 63)):
+                raise OnlineError("remote_protocol", 502)
+            return result.get("applied") is True
 
     async def _run(self, role: _Role) -> None:
         delay = 1
@@ -1087,11 +1183,39 @@ class OnlineLink:
             if (isinstance(event, dict) and type(event.get("seq")) is int and 0 < event["seq"] <= raw["seq"]
                     and event.get("scope") == {"type": "room", "id": room}
                     and event.get("visibility") in ("public", "room") and isinstance(event.get("text"), str)):
+                # History media renders from the public endpoint but never enters
+                # the host pipeline. Rebuild one well-formed image/voice
+                # reference and drop anything else; a malformed media-only row
+                # would otherwise survive as an empty text line.
+                event = {**event}
+                if "media" in event:
+                    ref = _media_ref(event["media"])
+                    if ref is None:
+                        event.pop("media", None)
+                    else:
+                        event["media"] = ref
+                if event["text"] == "" and "media" not in event:
+                    continue
                 events[event["seq"]] = event
         merged = [events[seq] for seq in sorted(events)]
         kept = self._history(merged)
         return {"seq": raw["seq"], "events": kept,
                 "truncated": raw.get("truncated") is True or old.get("truncated") is True or len(kept) < len(merged)}
+
+    @staticmethod
+    def _moves_page(raw: object) -> dict:
+        """一页走子日志：只认信封（moves 列表 / next 游标 / truncated 旗标）。
+
+        逐行的严格校验（seq/seat/action/move/cards/t）由共享前端
+        ``web/shared/online.js::normalizeMoves`` 完成，这里只保证不把畸形信封当成功
+        回给浏览器；``next`` 允许为 null（since=0 且无行为时的服务端口径）。
+        """
+        if not isinstance(raw, dict) or not isinstance(raw.get("moves"), list):
+            raise OnlineError("remote_protocol", 502)
+        next_seq = raw.get("next")
+        if next_seq is not None and (type(next_seq) is not int or not 0 <= next_seq < (1 << 63)):
+            raise OnlineError("remote_protocol", 502)
+        return {"moves": raw["moves"], "truncated": raw.get("truncated") is True, "next": next_seq}
 
     def _waiting_fields(self, role: _Role, payload: dict, *, watching: bool = False) -> None:
         # These three fields are waiting-room shapes, not general room state: the
@@ -1236,6 +1360,8 @@ class OnlineLink:
                     or typ == "ack" and expected_room is None and command != "lobby.subscribe"
                     or typ == "room.state" and room == expected_room
                     and command not in {"lobby.subscribe", "spectate.unsubscribe"}):
+                if typ == "ack" and command in {"lobby.chat", "lobby.local_chat"} and room is not None:
+                    raise OnlineError("remote_protocol", 502)
                 if typ == "ack" and command == "spectate.unsubscribe":
                     if room is not None or type(payload.get("applied")) is not bool:
                         raise OnlineError("remote_protocol", 502)
@@ -1470,7 +1596,7 @@ class OnlineLink:
         async with self._gate:
             if self._roles.get("agent") is not role:
                 raise OnlineError("not_configured", 409)
-            data = await self._request(role, "/v1/profile/avatar", avatar_png=png)
+            data = await self._request(role, "/v1/profile/avatar", raw_body=(png, "image/png"))
             role.profile = _profile(data.get("profile"), role.kind, role.uid)
             return deepcopy(role.profile)
 
@@ -1642,6 +1768,16 @@ class OnlineLink:
                 raise OnlineError("not_in_room", 409)
             page = await self._request(role, f"/v1/rooms/{room}/chat", query={"since": since})
             return self._chat_page(room, _clean_wire(page))
+        if typ == "room.move.history":
+            since = payload.get("since", 0)
+            if payload.keys() - {"since"} or type(since) is not int or not 0 <= since < (1 << 63):
+                raise OnlineError("invalid_request")
+            # Reads stay open after the game ends: `_REPLAY` covers every status this
+            # link can still hold, and the authority's own 409/404 passes through.
+            if current is None or current["room_id"] != room or current.get("status") not in _REPLAY:
+                raise OnlineError("not_in_room", 409)
+            page = await self._request(role, f"/v1/rooms/{room}/moves", query={"since": since})
+            return self._moves_page(_clean_wire(page))
         if typ == "room.takeover":
             if payload:
                 raise OnlineError("invalid_request")
@@ -1796,6 +1932,10 @@ class OnlineLink:
 
     async def _agent_action(self, role: _Role, room: str, payload: dict, rid: str,
                             on_dispatch: Callable[[], None] | None) -> dict:
+        # A local recheck is not the authority's answer: it reports ``fence_lost``
+        # so the caller can tell "we never wrote" (soft: no attempt consumed)
+        # from the server's own stale_turn, which is terminal (§9 D3,
+        # remote_agent.py _SEND_OUTCOMES).
         def fresh_mode() -> str:
             current = self._current_room(role)
             turn = current.get("turn") if current is not None else None
@@ -1809,7 +1949,7 @@ class OnlineLink:
                     or current.get("chair_epoch") != payload.get("expected_chair_epoch")
                     or current.get("version") != payload.get("expected_version")
                     or turn.get("turn_id") != payload.get("turn_id")):
-                raise OnlineError("stale_turn", 409)
+                raise OnlineError("fence_lost", 409)
             return mode
 
         mode = fresh_mode()
@@ -1817,7 +1957,7 @@ class OnlineLink:
         def before_send() -> None:
             # Auth refresh may suspend after admission; revalidate the CAS at handoff.
             if fresh_mode() != mode:
-                raise OnlineError("stale_turn", 409)
+                raise OnlineError("fence_lost", 409)
             if on_dispatch is not None:
                 on_dispatch()
 

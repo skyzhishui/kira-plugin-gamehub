@@ -50,7 +50,7 @@ import {
   trickInfo,
   youOf,
 } from "./logic.js";
-import { getHostAgentName } from "../../shared/mode.js?v=k18";
+import { getHostAgentName } from "../../shared/mode.js?v=k19";
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);

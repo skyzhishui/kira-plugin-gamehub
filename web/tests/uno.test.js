@@ -310,14 +310,15 @@ test("GAME_NAMES：唯一一份在 shared/matches.js，两个页面都从它导�
   }
 });
 
-test("match.js：牌类分支用 CARD_KINDS 且 UNO 走独立日志口径", () => {
-  const src = read("match.js");
+test("对局渲染核心：牌类分支用 CARD_KINDS 且 UNO 走独立日志口径", () => {
+  // 座位/状态/记录渲染核心在 shared/match-render.js（本地对局与在线房间共用）。
+  const src = read("shared/match-render.js");
   assert.match(src, /CARD_KINDS\s*=\s*new Set\(\["doudizhu",\s*"uno"\]\)/);
   assert.match(src, /function isCardGame\(match\) \{\s*return CARD_KINDS\.has\(/);
   assert.match(src, /function isDoudizhu\(match\) \{/);
   assert.match(src, /logTextOf as unoLogText/);
   // UNO 的日志行必须在 doudizhu 牌面解析之前分流
-  const logBlock = src.slice(src.indexOf("function renderLog(match)"));
+  const logBlock = src.slice(src.indexOf("export function logModels("));
   const unoAt = logBlock.indexOf("if (isUno(match))");
   const dzParseAt = logBlock.indexOf("tokens.map(");
   assert.ok(unoAt > 0 && unoAt < dzParseAt, "UNO 日志必须先于斗地主解析分支");
@@ -335,8 +336,8 @@ test("hub.js：大厅牌类文案同一口径（UNO 的 view.current 兜底）",
 });
 
 test("对局页：UNO 日志只按规范 move 翻，不读 text/cards", () => {
-  const src = read("match.js");
-  const logBlock = src.slice(src.indexOf("function renderLog(match)"));
+  const src = read("shared/match-render.js");
+  const logBlock = src.slice(src.indexOf("export function logModels("));
   const unoAt = logBlock.indexOf("if (isUno(match))");
   const dzParseAt = logBlock.indexOf("tokens.map(");
   assert.ok(unoAt > 0 && unoAt < dzParseAt, "UNO 日志必须先于斗地主解析分支");

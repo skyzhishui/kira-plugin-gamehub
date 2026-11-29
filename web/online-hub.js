@@ -20,8 +20,25 @@
 import { hostApi } from "./shared/api.js?v=k18";
 import { toast } from "./shared/toast.js";
 import { GAME_NAMES } from "./shared/matches.js?v=k18";
-import { ensureGameSheets, loadGameModule } from "./games/registry.js?v=k18";
 import { confettiBurst } from "./shared/confetti.js";
+// 在线房间与本地对局页共用同一套渲染核心与聊天面板。
+import { createMatchRender, turnVerb } from "./shared/match-render.js?v=k19";
+import { createChatPanel } from "./chat-panel.js?v=k21";
+import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
+import {
+  chatMessages,
+  createRoomChatMedia,
+  mergeMoveRows,
+  movePageOf,
+  movesLog,
+  normalizeMoves,
+  roomChatRows,
+  roomEmptyLog,
+  roomMatch,
+  roomSeatChips,
+  roomStatusOverride,
+  settledText,
+} from "./online-room.js?v=k2";
 import {
   BOARD_KINDS,
   SPECTATE_NOTE,
@@ -31,9 +48,12 @@ import {
   canStart,
   chatPayload,
   commandFrame,
+  disposeLobbyMedia,
   errorCopy,
   humanTurn,
+  lobbyMediaKindLabel,
   looksLikeRoomId,
+  mountLobbyMedia,
   mergeChatEvents,
   mySeat,
   myTurn,
@@ -44,21 +64,18 @@ import {
   noticeText,
   profileLabel,
   profilesShareName,
+  publicCommandPayload,
   resolveState,
   roomActionPayload,
-  rendererMatch,
   roomFrameKey,
   safeAvatarUrl,
-  seatsFromViewer,
   staleRoomFrame,
   seatBounds,
-  seatLabel,
-  seatLayout,
   sharedDisplayNames,
   shortUid,
   stateLabel,
   waitingReadiness,
-} from "./shared/online-core.js?v=k32";
+} from "./shared/online-core.js?v=k35";
 
 const $ = (id) => document.getElementById(id);
 
@@ -82,6 +99,8 @@ const ONLINE_COMMAND = {
   lobbyChat: "lobby.chat",
   roomChat: "room.chat",
   roomChatHistory: "room.chat.history",
+  // 走子日志分页（J3 落地）：客户端只送 since 游标，鉴权/截断由服务端裁决。
+  roomMoveHistory: "room.move.history",
   roomCreate: "room.create",
   roomJoin: "room.join",
   roomLeave: "room.leave",
@@ -96,23 +115,6 @@ const ONLINE_COMMAND = {
   spectate: "spectate.subscribe",
   unspectate: "spectate.unsubscribe",
 };
-
-/** 牌桌类棋种：宿主是宽牌桌，不是正方形棋盘（CSS 也按这个分档）。 */
-const CARD_KINDS = new Set(["uno", "doudizhu"]);
-
-/** 每个棋种「出手」的说法：一句人话，不把棋类术语套到牌桌上。 */
-const TURN_VERB = {
-  gomoku: "落子", reversi: "落子", chess: "走子",
-  uno: "出牌", doudizhu: "出牌", aeroplane: "掷骰",
-};
-
-/** 按服务端局面细分动作词（斗地主叫分 ≠ 出牌，UNO 挑战 ≠ 出牌）。 */
-function turnVerb(room) {
-  const phase = room && room.view && typeof room.view.phase === "string" ? room.view.phase : "";
-  if (room && room.kind === "doudizhu") return phase === "bid" ? "叫分" : "出牌";
-  if (room && room.kind === "uno") return phase === "challenge" ? "决定是否挑战" : "出牌";
-  return TURN_VERB[room && room.kind] || "行动";
-}
 
 // 只有服务端没给 code 时才用状态码兜底（正常路径总是带 code）。
 const ONLINE_BY_STATUS = {
@@ -154,22 +156,27 @@ const ONLINE = {
   noticeTimer: 0,    // 回合提醒倒计时
   createdRooms: new Set(), // 本会话亲手建过的房（房主判断的兜底，不靠昵称）
   admittedRooms: new Set(), // 本会话 create/join 已被服务端受理的房（等待房准备前的成员凭证）
-  board: null,       // { key, host, meta, ctl }：棋盘只挂一次，重渲染复用同一个宿主节点
+  roomShell: null,   // { key, slot, root, renderer, chat }：房间舞台+侧栏只建一次，轮询只更新内容
+  roomFrame: "",     // 上次渲染的房间 UI 签名
+  hallView: "",      // 当前渲染的视图种类："lobby" / "room:<id>" / "watch:<id>"（只在切换时清缓存）
+  moveRoom: "",      // 走子记录属于哪间房
+  moveRows: [],      // normalizeMoves 累积（分页按 seq 去重升序）
+  moveLog: [],       // movesToLog 结果（本地 renderLog 直接吃）
+  moveNext: 0,       // 下一次 room.move.history 的 since 游标
+  moveTruncated: false,
+  moveBusy: false,   // 落子/认输等写命令在途：只锁棋盘与操作按钮
+  logBusy: false,    // 走子记录拉取在途：只锁日志面板，不锁棋盘
+  moveVersion: -1,   // 已经尝试过哪个房间版本（无论成败，每版最多一次自动尝试）
+  moveRetryAt: 0,    // 瞬时失败后的退避截止时间（到期用同一游标续拉，不丢行）
+  moveDenied: "",    // 本房明确拒绝记录（403/409）的 room id：只影响这一间房
   lastCommandError: "",
   lastCommandErrorCode: "", // 最近一次命令失败的服务端错误码（判「后端还没这个能力」）
   lastCommandErrorStatus: 0, // 最近一次失败的 HTTP 状态（404/405/501 同样视为没这个能力）
   unsupported: {},   // 本次会话确认不支持的能力（404/405/501）：轮询不会把它重置
-  roomShell: null,   // { key, slot, board, body }：房间棋盘块跨重渲染复用
-  roomFrame: "",     // 上次渲染的房间 UI 签名
-  spectateFrame: "", // 上次渲染的观战 UI 签名
   lastApplied: null, // { roomId, version, seq } 已应用的权威房间帧
-  roomScroll: new Map(), // room id → 房间聊天阅读位置
-  roomDraft: "",     // 房间输入框草稿（轮询重建后接回）
-  roomFocus: false,  // 重建前焦点是否在房间输入框
   resignArmed: "",   // 已点一次「认输」的 room id（二次确认）
   resignTimer: 0,
   installationSeated: new Set(), // 本安装已占席的房间 ID（只用于收起另一身份的入口）
-  moveBusy: false,
   pendingKind: "",
   createKind: BOARD_KINDS[0],
   agentCreateKind: BOARD_KINDS[0],
@@ -225,9 +232,6 @@ function resetOnlineChatState() {
   ONLINE.lobbyDraft = "";
   ONLINE.lobbySeenSeq = 0;
   ONLINE.lobbyNewCount = 0;
-  ONLINE.roomDraft = "";
-  ONLINE.roomFocus = false;
-  ONLINE.roomScroll.clear();
   ONLINE.roomError = "";
   ONLINE.resignArmed = "";
   clearTimeout(ONLINE.resignTimer);
@@ -237,6 +241,7 @@ function resetOnlineChatState() {
   ONLINE.historyRoom = "";
   ONLINE.historyEvents = [];
   ONLINE.historyTried.clear();
+  resetMoveLog("");
   ONLINE.selectedUid = "";
   ONLINE.selectedRoom = "";
   closeChatMenu();
@@ -270,7 +275,7 @@ function resetOnlineRetry() {
 }
 
 function onlineDraftBlocksPoll() {
-  return document.querySelector(".online-name-input, .online-compose .is-composing");
+  return document.querySelector(".online-name-input, .online-compose .is-composing, .chat-win-text:focus");
 }
 
 function onlinePageAvailable() {
@@ -547,38 +552,6 @@ function roomPeopleCount(room) {
   return room && room.status === "waiting" ? waitingPeople(room).length : (room && room.participants ? room.participants.length : 0);
 }
 
-function occupantRow(occupant) {
-  const person = occupant && occupant.profile;
-  const identityId = String((occupant && occupant.identity_id) || "");
-  const display = person ? person.display : `${shortUid(identityId) || "玩家"}`;
-  const kind = person ? person.kind : (isLocalAgent({ identity_id: identityId }) ? "agent" : isLocalHuman({ identity_id: identityId }) ? "human" : "");
-  const neutral = person || { identity_id: identityId, display, kind, avatar_url: "" };
-  const row = el("div", `online-person${kind === "agent" ? " is-agent" : kind === "human" ? " is-human" : " is-unregistered"}`);
-  row.dataset.kind = kind;
-  row.dataset.uid = identityId;
-  row.appendChild(avatarNode(neutral, { you: isLocalHuman(neutral) }));
-  const who = el("div", "who");
-  who.appendChild(personNameRow(neutral, { you: isLocalHuman(neutral) }));
-  const bits = [];
-  if (occupant && Number.isInteger(occupant.seat) && occupant.seat >= 0) bits.push(`第 ${occupant.seat + 1} 席`);
-  else bits.push("准备后入座");
-  bits.push(occupant && occupant.ready ? "已准备" : "未准备");
-  if (person && person.client_family) bits.push(person.client_family);
-  who.appendChild(el("span", null, bits.join(" · ")));
-  row.appendChild(who);
-  if (person) row.appendChild(el("span", "online-role", profileLabel(person.kind)));
-  else row.appendChild(el("span", "online-role", "未登记"));
-  return row;
-}
-
-function waitingRoster(room) {
-  const people = waitingPeople(room);
-  if (!people.length) return el("p", "online-empty", "房间里还没有人");
-  const list = el("div", "online-list");
-  for (const person of people) list.appendChild(occupantRow(person));
-  return list;
-}
-
 function startProfileEdit(row, person) {
   const who = row.querySelector(".who");
   if (!who || !ONLINE.data || !ONLINE.data.writable) return;
@@ -653,59 +626,6 @@ function startProfileEdit(row, person) {
 }
 
 /* ---------------- 渲染：大厅 / 房间 ---------------- */
-
-function chatList(lines, emptyText, { withAvatar = false } = {}) {
-  const box = el("div", "online-chat");
-  if (!lines.length) {
-    box.appendChild(el("p", "online-empty", emptyText));
-    return box;
-  }
-  for (const line of lines) {
-    const row = el("div", `online-line${line.kind === "agent" ? " is-agent" : ""}`);
-    // 头像按 UID 归属，取权威下发的 avatar_url（同一身份换昵称不会串行）
-    if (withAvatar && line.uid) {
-      const av = avatarNode({
-        identity_id: line.uid,
-        display: line.display,
-        kind: line.kind || "human",
-        avatar_url: line.avatarUrl || "",
-      });
-      av.classList.add("is-inline");
-      row.appendChild(av);
-      row.dataset.uid = line.uid;
-    }
-    row.appendChild(el("b", null, `${line.display}：`));
-    row.appendChild(document.createTextNode(line.text));
-    box.appendChild(row);
-  }
-  return box;
-}
-
-function composeRow(placeholder, onSend) {
-  const wrap = el("div", "online-compose");
-  const input = document.createElement("input");
-  input.type = "text";
-  input.id = "room-chat-input";
-  input.maxLength = 280;
-  input.placeholder = placeholder;
-  input.autocomplete = "off";
-  input.setAttribute("aria-label", placeholder);
-  const send = el("button", "btn ghost sm", "发送");
-  send.type = "button";
-  const disabled = !ONLINE.data || !ONLINE.data.writable;
-  input.disabled = disabled;
-  send.disabled = disabled;
-  input.value = ONLINE.roomDraft || "";
-  input.addEventListener("input", () => { ONLINE.roomDraft = input.value; });
-  const fire = () => onSend(input);
-  send.addEventListener("click", fire);
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") { e.preventDefault(); fire(); }
-  });
-  wrap.appendChild(input);
-  wrap.appendChild(send);
-  return wrap;
-}
 
 /* ---------------- 大厅聊天（社区式；房间聊天不走这里） ----------------
  *
@@ -799,6 +719,37 @@ function renderLineBody(node, text, mentions) {
   }
 }
 
+/** 一条消息的附件节点：地址只从 configured authority 拼；失败给可读占位。 */
+function lobbyMediaNode(line) {
+  if (!line || !line.media) return null;
+  return mountLobbyMedia(line.media, {
+    baseUrl: (ONLINE.data && ONLINE.data.base_url) || "",
+    title: line.text || "",
+    key: line.key || line.msgId || (line.seq == null ? "" : String(line.seq)),
+  });
+}
+
+/** 附件类别（图片/语音）用于引用摘录与读屏文案；不是媒体返回空串。 */
+function lobbyMediaLabel(line) {
+  return line && line.media ? lobbyMediaKindLabel(line.media) : "";
+}
+
+/** 无正文的媒体行也要有可读文案，不能给行留一个空冒号。 */
+function lobbyLineText(line) {
+  const text = String((line && line.text) || "").trim();
+  const media = lobbyMediaLabel(line);
+  if (media && text) return `${media}，${text}`;
+  return media || text || "消息";
+}
+
+/** 引用块正文：权威摘录优先；目标在当前窗口且是媒体行时给出「图片/语音」。 */
+function quoteExcerptText(quote, quoted) {
+  const excerpt = String((quote && quote.excerpt) || "").trim();
+  if (excerpt) return excerpt;
+  if (!quoted) return "原消息已不在当前窗口";
+  return String(quoted.text || "").trim() || lobbyMediaLabel(quoted) || "消息";
+}
+
 /** 一条大厅消息行。`interactive` 才挂右键/长按/键盘菜单（房间聊天不开）。 */
 function lobbyLine(line, { people, bySeq, interactive, isNew }) {
   const collisions = sharedDisplayNames(people);
@@ -838,7 +789,7 @@ function lobbyLine(line, { people, bySeq, interactive, isNew }) {
       block.dataset.uid = quoted.uid;
     }
     if (quotedName) block.appendChild(el("span", "line-quote-name", quotedName));
-    block.appendChild(el("span", "line-quote-text", line.quote.excerpt || (quoted ? quoted.text : "原消息已不在当前窗口")));
+    block.appendChild(el("span", "line-quote-text", quoteExcerptText(line.quote, quoted)));
     if (quoted) {
       block.title = "跳到原消息";
       block.tabIndex = 0;
@@ -865,14 +816,26 @@ function lobbyLine(line, { people, bySeq, interactive, isNew }) {
   }
 
   const body = el("div", "line-body");
-  renderLineBody(body, line.text, line.mentions);
+  const media = lobbyMediaNode(line);
+  if (media) {
+    // 附件在前、正文（caption）在后；正文单独包一层，保持 @ 胶囊的行内排版。
+    body.classList.add("has-media");
+    body.appendChild(media);
+    if (line.text) {
+      const caption = el("span", "line-text");
+      renderLineBody(caption, line.text, line.mentions);
+      body.appendChild(caption);
+    }
+  } else {
+    renderLineBody(body, line.text, line.mentions);
+  }
   main.appendChild(body);
   row.appendChild(main);
 
   if (interactive) {
     row.tabIndex = 0;
     row.setAttribute("role", "article");
-    row.setAttribute("aria-label", `${line.display}${clock ? `，${clock}` : ""}：${line.text}`);
+    row.setAttribute("aria-label", `${line.display}${clock ? `，${clock}` : ""}：${lobbyLineText(line)}`);
     const more = el("button", "line-more", "⋯");
     more.type = "button";
     more.setAttribute("aria-haspopup", "menu");
@@ -1258,7 +1221,7 @@ function openChatMenu(row, line, x, y) {
         ONLINE.lobbyReply = {
           msgId: line.msgId,
           seq: line.seq,
-          excerpt: line.quote ? "" : line.text,
+          excerpt: line.quote ? "" : (line.text || lobbyMediaLabel(line)),
           display: line.display,
         };
         renderOnline();
@@ -1280,11 +1243,14 @@ function openChatMenu(row, line, x, y) {
         openMentionPop(input, "");
       },
     },
-    {
+  ];
+  // 纯附件行没有可复制的正文：不摆一个点了没反应的菜单项。
+  if (line.text) {
+    items.push({
       label: "复制文本",
       onPick: () => copyText(line.text),
-    },
-  ];
+    });
+  }
   const menu = el("div", "chat-menu");
   menu.id = "chat-menu";
   menu.setAttribute("role", "menu");
@@ -1494,19 +1460,6 @@ async function publishAgentAvatar() {
   }
 }
 
-function hallColumn(title, node, extra = "") {
-  const col = el("div", `hall-col${extra ? ` ${extra}` : ""}`);
-  col.appendChild(el("h3", null, title));
-  col.appendChild(node);
-  return col;
-}
-
-function hallList(items, emptyText, mapRow) {
-  if (!items.length) return el("p", "online-empty", emptyText);
-  const list = el("div", "online-list");
-  for (const item of items) list.appendChild(mapRow(item));
-  return list;
-}
 
 /** 一行动作按钮（加入 / 观战 / AI 加入），窄屏会换行，不挤在一起。 */function rowActions(actions) {
   const box = el("div", "online-row-actions");
@@ -1966,14 +1919,16 @@ function renderHall() {
   // 断线只是暂时看不到权威帧：保留已挂好的棋盘/房间壳，回来时不再重复 mount。
   if (!data || !data.connected) {
     hall.classList.add("hidden");
+    ONLINE.hallView = "";
+    disposeLobbyMedia();
     return;
   }
   if (!lobby && !shown) {
     hall.classList.add("hidden");
-    disposeBoard();
     removeRoomShell();
     ONLINE.roomFrame = "";
-    ONLINE.spectateFrame = "";
+    ONLINE.hallView = "";
+    disposeLobbyMedia();
     return;
   }
   hall.classList.remove("hidden");
@@ -2004,20 +1959,25 @@ function renderHall() {
     lobbySlot.classList.add("hidden");
     lobbySlot.textContent = "";
     roomSlot.classList.remove("hidden");
-    if (spectate) renderSpectator(roomSlot, shown);
-    else renderRoom(roomSlot, shown);
+    // 缓存里的媒体节点是跨帧复用的：只有真的换了视图才清，否则每轮轮询都会
+    // 掐掉正在播放的房间语音、并让房间图片每 3 秒重建一次。
+    const view = `${spectate ? "watch" : "room"}:${shown.id}`;
+    if (ONLINE.hallView !== view) {
+      ONLINE.hallView = view;
+      disposeLobbyMedia();
+    }
+    renderRoom(roomSlot, shown);
     return;
   }
 
   title.textContent = "在线大厅";
   count.textContent = `${lobby.roster.length} 人在线 · ${lobby.rooms.length} 个房间${ONLINE.data.agentRoom ? " · 本机 AI 有桌" : ""}`;
   count.classList.remove("hidden");
+  ONLINE.hallView = "lobby";
   roomSlot.classList.add("hidden");
   roomSlot.textContent = "";
-  disposeBoard();
   removeRoomShell();
   ONLINE.roomFrame = "";
-  ONLINE.spectateFrame = "";
 
   lobbySlot.textContent = "";
   renderLobbyBlocks(lobbySlot, lobby);
@@ -2313,7 +2273,35 @@ function hostState(room) {
   return { known: false, mine: false, source: "" };
 }
 
-/* ---------------- 棋盘（只挂一次，重渲染复用） ---------------- */
+/* ---------------- 房间：本地同构舞台 + 侧栏 ----------------
+ *
+ * 在线房间与本地对局页共用 shared/match-render.js：座位卡片 → 棋盘（+ 信息条）→
+ * 状态行 → 操作区，侧栏是对局记录 + 聊天。这里只做接线和差异点：
+ * - avatars / kindLabelOf：座位头像只认权威头像，不写「对手/陪练」；
+ * - delegateName：代下文案用在线 AI 的昵称；
+ * - statusOf：房间生命周期（暂停/归档/解散/本局结束）的文案；
+ * - 保留 Kira 特有的终局贴纸/彩纸与 AI 面板。
+ * 房间壳按 (房间, 棋种, 视角) 只建一次，轮询只更新内容：棋盘宿主、聊天面板、
+ * 输入框、滚动位置与键盘焦点都不会被整块重绘冲掉。
+ */
+
+/** 日志面板显示的最近手数（与本地对局页同一档）。 */
+const ROOM_LOG_LIMIT = 12;
+/** 首次进入时自动补拉的走子页数上限；其余交给「继续载入」。 */
+const MOVE_PAGE_AUTO = 3;
+/** 走子日志瞬时失败（网络/5xx）后的退避窗口：窗口内不再自动重试，避免风暴。 */
+const MOVE_RETRY_MS = 15000;
+
+/** best-effort：把累积的走子记录写到当前房间投影上，让任何走 roomToMatchView
+ * 的地方也能读到 log/logNext/logTruncated。
+ * 主路径不依赖它——`updateRoomShell`/`syncBoard` 始终显式传参；这里只是回退链，
+ * 房间对象每次轮询都会换新的，写入只服务「这一帧」。 */
+function stashMoveLog(room) {
+  if (!room || room.id !== ONLINE.moveRoom) return;
+  room.log = ONLINE.moveLog;
+  room.logNext = ONLINE.moveNext;
+  room.logTruncated = ONLINE.moveTruncated;
+}
 
 /** 当前要画的房间：自己的房间优先；观战时画独立的 spectator_room。 */
 function boardRoom() {
@@ -2328,114 +2316,559 @@ function watching(room) {
   return !!(data && room && data.spectatorRoom && data.spectatorRoom.id === room.id && !data.room);
 }
 
-function ensureBoard(room) {
-  const key = `${room.id}:${room.kind}`;
-  if (ONLINE.board && ONLINE.board.key === key) return ONLINE.board;
-  disposeBoard();
-  const table = CARD_KINDS.has(room.kind);
-  const host = el("div", `online-board${table ? " is-table" : ""}`);
-  host.dataset.kind = room.kind;
-  // 棋种专属信息条槽位：黑白棋/国际象棋/飞行棋会往里画，牌桌会清空并保持隐藏。
-  const meta = el("div", "board-meta online-board-meta hidden");
-  const entry = { key, host, meta, ctl: null, failed: false };
-  ONLINE.board = entry;
-  ensureGameSheets(room.kind);
-  loadGameModule(room.kind)
-    .then((mod) => {
-      if (ONLINE.board !== entry) return; // 房间/棋种已经变了
-      if (!mod || !mod.default || typeof mod.default.mount !== "function") {
-        entry.failed = true;
-        host.appendChild(el("p", "board-missing", "这个棋种还没有网页棋盘，先在大厅聊天或观战。"));
-        return;
-      }
-      const mountNow = () => {
-        if (ONLINE.board !== entry) return true;
-        // 隐藏的 tab 里宿主尺寸是 0：等它真正可见再挂，画布才不会按 0 尺寸初始化。
-        if (!host.clientWidth) return false;
-        entry.ctl = mod.default.mount(host, {
-          onPlace: (place) => submitRendererMove(place && place.move),
-          meta,
-        });
-        updateBoard();
-        return true;
-      };
-      if (mountNow()) return;
-      entry.ro = new ResizeObserver(() => {
-        if (ONLINE.board !== entry) { entry.ro?.disconnect(); return; }
-        if (mountNow()) entry.ro?.disconnect();
-      });
-      entry.ro.observe(host);
-    })
-    .catch(() => {
-      if (ONLINE.board !== entry) return;
-      entry.failed = true;
-      host.appendChild(el("p", "board-missing", "棋盘加载失败，刷新页面再试。"));
-    });
-  return entry;
+/** 我的在线身份（"你"的归属只认 UID）。 */
+function myIdentityId() {
+  return (ONLINE.data && ONLINE.data.profiles && ONLINE.data.profiles.human
+    && ONLINE.data.profiles.human.identity_id) || "";
 }
 
-function updateBoard() {
-  const entry = ONLINE.board;
-  const room = boardRoom();
-  if (!entry || !entry.ctl || !room || !room.view) return;
-  const watch = watching(room);
-  entry.ctl.update(rendererMatch(room), {
-    // 代下中（房间把这一席交给 AI）棋盘只读，状态行说明由 AI 接手。
-    canAct: !watch && humanTurn(room),
-    busy: ONLINE.moveBusy,
-    over: room.status !== "playing",
-    delegated: !watch && room.delegate === true,
-    hostName: agentName(),
+function roomShellKey(room, watch) {
+  return `${room.id}:${room.kind}:${watch ? "watch" : "play"}`;
+}
+
+/** 座位头像：只认同源/同一在线服务器基址的权威地址；失败/缺失走首字占位。
+ * 绝不借用插件自己的 agent-avatar（那是本机对局页的口径）。 */
+function roomSeatAvatar({ seat }) {
+  const person = seat && seat.person;
+  if (!person) return null;
+  const src = safeAvatarUrl(person.avatar_url, {
+    origin: typeof location === "undefined" ? "" : location.origin,
+    baseUrl: (ONLINE.data && ONLINE.data.base_url) || "",
   });
+  const agent = person.kind === "agent";
+  // seatAvatarEl 内部已做同一套 TTL 失败缓存；这里不要再调 match-render 的
+  // 私有 avatarKnownFailed（未导入会 ReferenceError）。
+  if (!src) return { fallback: true, agent };
+  return { src, agent };
 }
 
-function disposeBoard() {
-  const entry = ONLINE.board;
-  ONLINE.board = null;
-  ONLINE.resultKey = "";
-  if (!entry) return;
-  try {
-    if (entry.ro) entry.ro.disconnect();
-    if (entry.ctl && typeof entry.ctl.destroy === "function") entry.ctl.destroy();
-  } catch {
-    /* 销毁失败不影响重挂 */
-  }
-  if (entry.host && entry.host.parentNode) entry.host.parentNode.removeChild(entry.host);
+/** 房间壳：舞台（座位/棋盘/信息条/状态/操作/聊天入口）+ 侧栏（记录/聊天）。 */
+function buildRoomShell({ slot, room, watch }) {
+  const rootEl = el("div", "room-shell");
+
+  const stage = el("div", "stage room-stage");
+  const seatsHost = el("div", "seats reveal");
+  seatsHost.setAttribute("aria-label", "座位");
+  const boardShell = el("div", "board-shell reveal");
+  const skel = el("div", "board-skel skel");
+  skel.setAttribute("aria-hidden", "true");
+  boardShell.appendChild(skel);
+  const boardMeta = el("div", "board-meta hidden");
+  boardMeta.setAttribute("aria-label", "棋局信息");
+  const boardPlaceholder = el("div", "board-placeholder hidden");
+  const statusLine = el("p", "status-line k-wait");
+  // 稳定钩子：状态行就是房间的回合行（与本地对局页同一份渲染核心）。
+  statusLine.id = "online-turn";
+  statusLine.setAttribute("aria-live", "polite");
+  statusLine.textContent = "正在进入房间…";
+  const actionRow = el("div", "action-row");
+  actionRow.setAttribute("tabindex", "-1");
+  const dock = el("div", "chat-dock");
+  stage.appendChild(seatsHost);
+  stage.appendChild(boardShell);
+  stage.appendChild(boardMeta);
+  stage.appendChild(boardPlaceholder);
+  stage.appendChild(statusLine);
+  stage.appendChild(actionRow);
+  stage.appendChild(dock);
+
+  const side = el("aside", "side-col room-side");
+  side.setAttribute("aria-label", "对局侧栏");
+  const logPanel = el("section", "log-panel");
+  logPanel.setAttribute("aria-label", "对局记录");
+  logPanel.appendChild(el("div", "log-head", "对局记录"));
+  const logList = el("ol", "log-list");
+  logList.setAttribute("aria-label", "对局记录");
+  logPanel.appendChild(logList);
+  const logFoot = el("div", "log-foot");
+  const logMore = el("button", "btn ghost sm log-more", "载入更多记录");
+  logMore.type = "button";
+  logFoot.appendChild(logMore);
+  logPanel.appendChild(logFoot);
+  side.appendChild(logPanel);
+  const chatHost = el("div", "side-chat");
+  side.appendChild(chatHost);
+  // 聊天回填入口（服务端实时投影只带最近一段）：与记录面板的分页同一节奏。
+  const chatFoot = el("div", "chat-foot");
+  const chatMore = el("button", "btn ghost sm chat-more", "载入更早的聊天");
+  chatMore.type = "button";
+  chatMore.id = "online-chat-history";
+  chatFoot.appendChild(chatMore);
+
+  rootEl.appendChild(stage);
+  rootEl.appendChild(side);
+
+  const shell = {
+    key: roomShellKey(room, watch),
+    slot,
+    root: rootEl,
+    roomId: room.id,
+    watch,
+    room,
+    stage,
+    seatsHost,
+    boardShell,
+    boardMeta,
+    boardPlaceholder,
+    statusLine,
+    actionRow,
+    dock,
+    logPanel,
+    logList,
+    logMore,
+    logFoot,
+    chatHost,
+    chatFoot,
+    chatMore,
+    chat: null,
+    renderer: null,
+    boardTries: 0,
+  };
+
+  shell.renderer = createMatchRender({
+    seatsHost,
+    boardShell,
+    boardMeta,
+    boardSkeleton: skel,
+    logList,
+    statusLine,
+    onPlace: (place) => submitRendererMove(place && place.move),
+    delegateName: () => agentName(),
+    avatars: roomSeatAvatar,
+    // 在线房间不写「对手/陪练」：座位身份由头像与在线昵称承担。
+    kindLabelOf: () => "",
+    // 在线房间的 AI 座位是在线 agent（头像/边框口径同「对手位」），不是宿主人设。
+    identityOf: ({ seat }) => (seat && seat.person
+      ? (seat.person.kind === "agent" ? "agent" : "human")
+      : (seat && seat.kind === "ai" ? "agent" : "human")),
+    extraChipsOf: (ctx) => roomSeatChips(shell.room)(ctx),
+    statusOf: () => roomStatusOverride(shell.room),
+    logLimit: ROOM_LOG_LIMIT,
+    ghostSeats: false,
+    emptyLogTextOf: (match) => roomEmptyLog(shell.room, {
+      // 观战 / 本房拒绝 / 服务器没接口 是三件不同的事，文案分开（门禁裁决）。
+      watching: shell.watch,
+      denied: ONLINE.moveDenied === shell.room.id,
+      supported: capability("moves"),
+      match,
+    }),
+    boardOpts: () => {
+      const current = shell.room;
+      return {
+        canAct: !shell.watch && humanTurn(current),
+        busy: ONLINE.moveBusy,
+        over: !current || current.status !== "playing",
+        delegated: !shell.watch && current && current.delegate === true,
+        hostName: agentName(),
+      };
+    },
+  });
+
+  logMore.addEventListener("click", () => {
+    const current = boardRoom();
+    if (current) loadMoveHistory(current);
+  });
+  chatMore.addEventListener("click", () => {
+    const current = boardRoom();
+    if (current) loadChatHistory(current);
+  });
+
+  shell.chat = createChatPanel({
+    panelHost: chatHost,
+    chipHost: dock,
+    title: "房间聊天",
+    // 在线模块不写浏览器存储：折叠状态只在本页内存里（chat-panel 传 null 即不落盘）。
+    storage: null,
+    getAgentName: () => agentName(),
+    // 失败时面板自己给内联提示；命令层已经 toast 过，不再重复。
+    onError: null,
+    transport: {
+      async load() {
+        return { enabled: roomChatEnabled(shell.room), messages: roomChatMessages(shell.room) };
+      },
+      async send(text) {
+        const current = shell.room;
+        const result = await onlineCommand(ONLINE_COMMAND.roomChat, {
+          room: current.id,
+          payload: { text },
+        });
+        if (!result.ok) throw new Error(ONLINE.lastCommandError || "消息没发出去，请重试");
+        // 命令响应已经应用了新帧：把这条回显按权威字段交回面板（按 id 去重）。
+        const rows = roomChatRows(shell.room, {
+          history: ONLINE.historyRoom === shell.room.id ? ONLINE.historyEvents : [],
+        });
+        const last = rows[rows.length - 1] || null;
+        const mine = last && String(last.text || "").trim() === text
+          ? chatMessages([last], { myId: myIdentityId() })[0] || null
+          : null;
+        return { message: mine };
+      },
+    },
+    media: createRoomChatMedia({
+      baseUrl: () => (ONLINE.data && ONLINE.data.base_url) || "",
+      title: () => "",
+    }),
+  });
+  shell.chat.mount();
+  chatHost.appendChild(chatFoot);
+  return shell;
 }
 
-/** 局内状态：轮到谁、胜负、超时/暂停这类「服务端说了算」的事实。 */
-function roomStatusLine(room) {
-  if (room.status === "archived" || room.status === "abandoned") {
-    return room.status === "abandoned" ? "这间房已经解散" : "这间房已归档";
+/** 房间壳内的一切内容更新（不新建 shell、不搬棋盘宿主）。 */
+function updateRoomShell(shell, room, ctx) {
+  shell.room = room;
+  shell.watch = ctx.watch;
+  const match = roomMatch(room, {
+    log: ONLINE.moveRoom === room.id ? ONLINE.moveLog : [],
+    logNext: ONLINE.moveNext,
+    logTruncated: ONLINE.moveTruncated,
+  });
+
+  shell.renderer.setBusy(ONLINE.moveBusy);
+  shell.renderer.seats(match);
+  shell.renderer.status(match);
+  shell.renderer.log(match);
+
+  // 棋盘：拿到局面且这个棋种有网页棋盘才挂；等待房给一句人话，不留空画布。
+  const canBoard = !!room.view && boardSupport(room.kind);
+  shell.boardShell.classList.toggle("hidden", !canBoard);
+  shell.boardPlaceholder.classList.toggle("hidden", canBoard);
+  if (canBoard) {
+    // 隐藏的标签页里宿主宽度是 0：等它真正可见再挂，画布才不会按 0 尺寸初始化。
+    // 没有 requestAnimationFrame 的环境（Node 测试/无头视口）直接挂，不空转等帧。
+    const mountBoard = () => {
+      shell.renderer.board(match);
+      syncResultGlass(room, shell);
+      maybeConfetti(room);
+    };
+    if (shell.boardShell.clientWidth || shell.boardTries > 0 || typeof requestAnimationFrame !== "function") {
+      mountBoard();
+    } else if (!shell.boardRetry) {
+      shell.boardRetry = requestAnimationFrame(() => {
+        shell.boardRetry = 0;
+        shell.boardTries += 1;
+        if (ONLINE.roomShell === shell) updateRoomShell(shell, shell.room, roomContext(shell.room));
+      });
+    }
+  } else {
+    shell.boardPlaceholder.textContent = room.status === "waiting" || room.status === "starting"
+      ? "开局后，棋盘会出现在这里。"
+      : boardSupport(room.kind)
+        ? "棋局还没同步过来，稍等一下。"
+        : "这个棋种在网页上还没有棋盘；可以先回大厅看看别的桌。";
   }
-  if (room.status === "settled") {
-    const winners = (room.outcome && room.outcome.winners) || [];
-    const names = winners
-      .map((seat) => {
-        const row = room.seats.find((item) => item.seat === seat);
-        return row && row.person ? row.person.display : `座位 ${seat + 1}`;
+
+  syncNoticeLine(shell, room);
+  renderRoomActions(shell.actionRow, room, ctx);
+  syncRoomChat(shell, room, ctx);
+  syncLogFoot(shell, room, ctx);
+  ensureMoveLog(room, ctx);
+}
+
+/** 回合提醒（`room.notice`）落在状态行下方，随壳复用。 */
+function syncNoticeLine(shell, room) {
+  let node = shell.notice || null;
+  const next = turnNoticeLine(room);
+  if (!next) {
+    if (node) node.remove();
+    shell.notice = null;
+    return;
+  }
+  if (!node) {
+    node = next;
+    shell.notice = node;
+    shell.stage.insertBefore(node, shell.actionRow);
+    return;
+  }
+  if (node.textContent !== next.textContent) node.textContent = next.textContent;
+  node.className = next.className;
+}
+
+/** 聊天：面板本身常驻，只把权威新行喂进去（不重绘整表、不动阅读位置）。 */
+function syncRoomChat(shell, room, ctx) {
+  const panel = shell.chat;
+  if (!panel) return;
+  panel.setEnabled(roomChatEnabled(room, ctx));
+  const rows = roomChatRows(room, {
+    history: ONLINE.historyRoom === room.id ? ONLINE.historyEvents : [],
+  });
+  panel.sync(chatMessages(rows, { myId: myIdentityId() }));
+  syncChatFoot(shell, room, ctx);
+  // 服务端明说这段聊天被截断过：进房后自动回填一次（不反复重试）。
+  if (room.chatTruncated && !ONLINE.historyTried.has(room.id) && ONLINE.data.writable && !ctx.watch) {
+    ONLINE.historyTried.add(room.id);
+    setTimeout(() => loadChatHistory(room), 0);
+  }
+}
+
+/** 聊天回填入口：终局/观战不给（服务端只允许活跃房间），已载入就写明。 */
+function syncChatFoot(shell, room, ctx) {
+  const more = shell.chatMore;
+  if (!more) return;
+  const live = liveRoomChat(room) && !ctx.watch && !!(ONLINE.data && ONLINE.data.writable);
+  more.classList.toggle("hidden", !live);
+  if (!live) return;
+  const loaded = ONLINE.historyRoom === room.id;
+  more.disabled = ONLINE.historyBusy || loaded;
+  more.textContent = ONLINE.historyBusy ? "载入中…" : loaded ? "已载入完整记录" : "载入更早的聊天";
+}
+
+/** 房间聊天输入区是否可用：只读部署 / 终局 / 观战席都不能发言。 */
+function roomChatEnabled(room, ctx = null) {
+  const watch = ctx ? ctx.watch : watching(room);
+  return !!(ONLINE.data && ONLINE.data.writable) && !watch && liveRoomChat(room);
+}
+
+/** 房间聊天行（权威投影 + 回填页）。 */
+function roomChatMessages(room) {
+  const rows = roomChatRows(room, {
+    history: ONLINE.historyRoom === room.id ? ONLINE.historyEvents : [],
+  });
+  return chatMessages(rows, { myId: myIdentityId() });
+}
+
+/** 记录面板底部的分页状态：能不能继续拉、拉到哪了。 */
+function syncLogFoot(shell, room, ctx) {
+  const more = shell.logMore;
+  if (ctx.watch) {
+    // 观战席服务端不给走子记录（409）：收起入口，日志区自己说清楚。
+    more.classList.add("hidden");
+    return;
+  }
+  const loaded = ONLINE.moveRoom === room.id ? ONLINE.moveRows.length : 0;
+  const supported = capability("moves");
+  const denied = ONLINE.moveDenied === room.id;
+  // 服务端没这个能力 / 这间房明确拒绝时都不留死按钮：空的记录区已经说清楚了。
+  more.classList.toggle("hidden", !supported || denied);
+  if (!supported || denied) return;
+  const complete = !ONLINE.moveTruncated && loaded > 0;
+  more.disabled = ONLINE.logBusy || complete || !(ONLINE.data && ONLINE.data.writable);
+  if (ONLINE.logBusy) more.textContent = "载入中…";
+  else if (complete) more.textContent = `已载入全部 ${loaded} 手`;
+  else if (loaded) more.textContent = `继续载入记录（已载入 ${loaded} 手）`;
+  else more.textContent = "载入对局记录";
+}
+
+/* ---------------- 操作区 ---------------- */
+
+function roomActionButton({ label, cls = "", id = "", disabled = false, onClick, pressed = null }) {
+  const btn = el("button", `btn sm${cls ? ` ${cls}` : ""}`, label);
+  btn.type = "button";
+  if (id) btn.id = id;
+  // 稳定键：整行重绘后把键盘焦点还回同一个按钮（与本地对局页同一套）。
+  btn.dataset.act = id || label;
+  btn.disabled = disabled;
+  if (pressed != null) btn.setAttribute("aria-pressed", pressed ? "true" : "false");
+  if (onClick) btn.addEventListener("click", onClick);
+  return btn;
+}
+
+function renderRoomActions(row, room, ctx) {
+  const focusKey = focusKeyOf([row], typeof document === "undefined" ? null : document.activeElement);
+  row.textContent = "";
+  if (!room.id) return;
+
+  const { waiting, starting, closed, watch, readiness, waitingMember, host, agentHosted, agentRoom, seated } = ctx;
+  const readyToStart = canStart(room);
+  const note = (text) => {
+    if (text) row.prepend(el("span", "online-note", text));
+  };
+
+  if (watch) {
+    // 观战席：只读。服务端同样拒绝一切落子/发言，这里不留假按钮；
+    // 只有服务端明确给了授权提示（换席上场 / 开局前换座位）才给动作。
+    const ownAiPlaying = !!(ctx.agentRoom && ctx.agentRoom.id === room.id && ctx.agentRoom.status === "playing");
+    const transfer = room.status === "waiting" ? seatTransferButton(room) : null;
+    const takeover = room.takeoverAvailable === true
+      ? roomActionButton({
+        label: ONLINE.takeoverBusy ? "换席中…" : "换席上场",
+        cls: "ghost",
+        id: "online-spectate-takeover",
+        disabled: ONLINE.takeoverBusy || !ONLINE.data.writable,
+        onClick: () => takeOverAgentSeat(room),
       })
-      .filter(Boolean);
-    if (names.length) return `本局结束：${names.join("、")} 胜`;
-    return room.outcome && room.outcome.reason === "forfeit" ? "本局结束：对手认输" : "本局结束";
+      : null;
+    note(takeover
+      ? "观战中：可以换席上场，由你接手"
+      : transfer
+        ? "观战中：可以在开局前把这一席换到自己名下"
+        : ownAiPlaying
+          ? "只读：这是你的主 AI 在打"
+          : SPECTATE_NOTE);
+    if (transfer) row.appendChild(transfer);
+    if (takeover) row.appendChild(takeover);
+    row.appendChild(roomActionButton({
+      label: "退出观战",
+      cls: "ghost",
+      id: "online-spectate-exit",
+      disabled: ONLINE.spectatorBusy || !ONLINE.data.writable,
+      onClick: exitSpectate,
+    }));
+    restoreFocus(focusKey, [row]);
+    return;
   }
-  if (room.status !== "playing") return "";
-  const turn = room.turn;
-  const verb = turnVerb(room);
-  if (!turn) return "等待服务端发下一手…";
-  if (turn.phase === "paused") return "回合已暂停，等房主处理";
-  if (watching(room)) {
-    const row = room.seats.find((item) => item.seat === turn.seat);
-    const who = row && row.person ? row.person.display : `座位 ${turn.seat + 1}`;
-    return `观战中 · 等 ${who}${verb}`;
+
+  let hint = "";
+  if (waiting) {
+    if (waitingMember) {
+      const readyState = readiness.ready;
+      row.appendChild(roomActionButton({
+        label: ONLINE.readyBusy ? "提交中…" : readyState ? "取消准备" : "准备",
+        cls: readyState ? "ghost" : "primary",
+        id: "online-ready",
+        disabled: ONLINE.readyBusy || !ONLINE.data.writable,
+        onClick: () => toggleReady(room, !readyState),
+      }));
+      if (!readiness.seated) hint = "点「准备」后入座";
+    }
+
+    const transfer = seatTransferButton(room);
+    if (transfer) row.appendChild(transfer);
+
+    // 开局：只有确认是房主才给按钮，看不出房主就不给（不做假入口）
+    if (agentHosted) {
+      // AI 房主：人类不给普通开局按钮，改用专用端点（见下）
+      if (!readyToStart) hint = `等${agentName()}和你都准备好`;
+    } else if (host.known && host.mine) {
+      row.appendChild(roomActionButton({
+        label: ONLINE.startBusy ? "开局中…" : "开始对局",
+        cls: readyToStart ? "primary" : "ghost",
+        id: "online-start",
+        disabled: ONLINE.startBusy || !ONLINE.data.writable || !readyToStart,
+        onClick: () => startRoom(room),
+      }));
+      if (!readyToStart) {
+        const need = seatBounds(room.kind).min;
+        hint = need > 2
+          ? `要 ${need} 个人、每人点准备，才能开局`
+          : "要两个人、而且每人都点了准备，才能开局";
+      }
+    } else if (!host.known) {
+      hint = "看不出谁是房主，等对面开局";
+    } else if (!seated) {
+      hint = "等房主开局";
+    }
+
+    if (seated) {
+      if (!hint) hint = agentHosted ? `${agentName()}是房主，准备好请它开局` : `${agentName()}已在房间里`;
+    } else {
+      row.appendChild(roomActionButton({
+        label: ONLINE.agentBusy ? "邀请中…" : `邀请${agentName()}入席`,
+        cls: "ghost",
+        id: "online-room-agent-join",
+        disabled: ONLINE.agentBusy || ONLINE.agentInvited === room.id || !ONLINE.data.writable,
+        onClick: () => inviteOnlineAgent(room),
+      }));
+      if (ONLINE.agentInvited === room.id) hint = `已发出邀请，正在等${agentName()}坐下…`;
+    }
+
+    // AI 队友是房主时，开局按钮由它自己按（浏览器只发一个受控请求）。
+    if (agentHosted && agentRoom.canStart) {
+      row.appendChild(roomActionButton({
+        label: ONLINE.startBusy ? "开局中…" : `请${agentName()}开局`,
+        cls: "primary",
+        id: "online-room-agent-start",
+        disabled: ONLINE.startBusy || !ONLINE.data.writable,
+        onClick: () => startRoomByAgent(room),
+      }));
+    }
+  } else if (room.status === "settled") {
+    hint = "本局已结束，记录在服务端";
+  } else if (starting) {
+    hint = "正在开局…";
+  } else if (closed) {
+    hint = room.status === "abandoned" ? "这间房已经解散" : "这间房已归档";
+  } else {
+    const verb = turnVerb(room);
+    hint = myTurn(room)
+      ? room.delegate === true ? `${agentName()}正在替你${verb}…` : `轮到你${verb}`
+      : "等对手行动";
+    // 未坐下：说明只能看，不给落子文案
+    if (room.viewerRole !== "player" || room.seat === null) hint = "观战中：只能看，不能出手";
+
+    // 这一席交给本机 AI 代下 / 收回（P5）：服务端按 chair_epoch 复核。
+    if (room.viewerRole === "player" && room.seat !== null) {
+      const delegated = room.delegate === true;
+      row.appendChild(roomActionButton({
+        label: ONLINE.delegateBusy
+          ? "提交中…"
+          : delegated ? `停止${agentName()}代下` : `让${agentName()}代下`,
+        cls: `ghost online-delegate${delegated ? " on" : ""}`,
+        id: "online-delegate",
+        pressed: delegated,
+        disabled: ONLINE.delegateBusy || !ONLINE.data.writable,
+        onClick: () => toggleDelegate(room, !delegated),
+      }));
+    }
   }
-  const row = room.seats.find((item) => item.seat === turn.seat);
-  const who = row && row.person ? row.person.display : `座位 ${turn.seat + 1}`;
-  if (myTurn(room)) {
-    return room.delegate === true ? `${agentName()}正在替你${verb}…` : `轮到你${verb}`;
+
+  // 收回这一席（从本机 AI 手里拿回控制）：只在本机 AI 正坐着这把椅子时出现。
+  if (ownsAiSeat(room) && room.status !== "settled" && room.status !== "archived" && room.status !== "abandoned") {
+    row.appendChild(roomActionButton({
+      label: ONLINE.takeoverBusy ? "换席中…" : `和${agentName()}换席`,
+      cls: "ghost",
+      id: "online-takeover",
+      disabled: ONLINE.takeoverBusy || !ONLINE.data.writable,
+      onClick: () => takeOverAgentSeat(room),
+    }));
   }
-  return `等 ${who}${verb}`;
+
+  // 认输：只在「进行中 + 我是玩家 + 有席 + 没在代打」时出现；载荷只取权威视图。
+  if (resignPayload(room) && capability("resign")) row.appendChild(resignButton(room));
+
+  // 观察中/已坐下都不影响「离开房间」；观战走独立的退出观战。
+  row.appendChild(roomActionButton({
+    label: "离开房间",
+    cls: "ghost",
+    id: "online-room-leave",
+    disabled: !ONLINE.data.writable,
+    onClick: () => onlineCommand(ONLINE_COMMAND.roomLeave, { room: room.id }),
+  }));
+
+  note(hint);
+  if (ONLINE.roomError) {
+    const err = el("p", "id-err", ONLINE.roomError);
+    err.id = "online-room-agent-err";
+    err.setAttribute("role", "alert");
+    row.appendChild(err);
+  } else if (waiting) {
+    row.appendChild(el("p", "identity-note", "准备后由房主开局；AI 队友只进这间等待中的房间。"));
+  }
+  restoreFocus(focusKey, [row]);
 }
+
+/* ---------------- 房间上下文 ---------------- */
+
+function roomContext(room) {
+  const watch = watching(room);
+  const waiting = room.status === "waiting";
+  const starting = room.status === "starting";
+  const closed = room.status === "archived" || room.status === "abandoned";
+  // 等待房准备之前服务端还没绑椅子（成员会投影成 spectator）：用成员资格判断，
+  // 而不是只看 mySeat。旁观者四条依据都不成立，拿不到准备入口；观战席更不行。
+  const readiness = waitingReadiness(room, {
+    myId: myIdentityId(),
+    admitted: ONLINE.admittedRooms.has(room.id),
+    spectating: watch,
+  });
+  const agentRoom = ONLINE.data && ONLINE.data.agentRoom;
+  const agentHosted = !!(agentRoom && agentRoom.id === room.id && agentRoom.owned);
+  return {
+    watch,
+    waiting,
+    starting,
+    closed,
+    readiness,
+    waitingMember: !!(readiness && readiness.member),
+    // 宿主 AI 是这间房的房主时，开局由它自己按（走专用控制端点）
+    host: hostState(room),
+    agentHosted,
+    agentRoom,
+    seated: agentSeated(room),
+  };
+}
+
+/* ---------------- 终局结果层（Kira 特有） ---------------- */
 
 /** 终局结果层：胜/负贴纸只给本局参局者；房主观战或和棋不叠贴纸。 */
 function resultGlass(room) {
@@ -2449,68 +2882,274 @@ function resultGlass(room) {
   img.alt = won ? "这局你赢了" : "这局输了";
   img.addEventListener("error", () => img.remove(), { once: true });
   glass.appendChild(img);
-  glass.appendChild(el("span", "result-text", roomStatusLine(room)));
+  glass.appendChild(el("span", "result-text", settledText(room)));
   return glass;
-}
-
-function maybeConfetti(room) {
-  if (room.status !== "settled" || room.seat === null) return;
-  const winners = (room.outcome && room.outcome.winners) || [];
-  if (!winners.includes(room.seat)) return;
-  const key = `${room.id}:${room.version}`;
-  if (key === ONLINE.resultKey) return;
-  ONLINE.resultKey = key;
-  if (ONLINE.board && ONLINE.board.host) confettiBurst(ONLINE.board.host);
-}
-
-function renderBoardBlock(room) {
-  const table = CARD_KINDS.has(room.kind);
-  const box = el("div", `online-board-block${table ? " is-table" : ""}`);
-  const line = el("p", "online-turn");
-  line.id = "online-turn";
-  line.setAttribute("aria-live", "polite");
-  line.textContent = roomStatusLine(room);
-  if (myTurn(room) && !watching(room)) line.classList.add("is-mine");
-  box.appendChild(line);
-
-  const notice = turnNoticeLine(room);
-  if (notice) box.appendChild(notice);
-
-  if (boardSupport(room.kind)) {
-    if (!room.view) {
-      box.appendChild(el("p", "online-empty", "棋盘还没同步过来，稍等一下。"));
-    } else {
-      const entry = ensureBoard(room);
-      box.appendChild(entry.meta);
-      box.appendChild(entry.host);
-      syncResultGlass(room, entry);
-      updateBoard();
-      maybeConfetti(room);
-    }
-  } else {
-    // 没有网页棋盘的棋种：诚实说明，不留死按钮。
-    box.appendChild(el("p", "online-empty", "这个棋种在网页上还没有棋盘；可以先去大厅看看别的桌，或让本机 AI 上桌。"));
-  }
-  return box;
 }
 
 /**
  * 结果层只建一次：每次重渲染重建会让贴纸动画重新播一遍（截屏/视觉都抖）。
- * 棋盘块复用路径（updateBoardBlock）也要调用它，否则终局结果层永远不出现。
  */
-function syncResultGlass(room, entry = ONLINE.board) {
-  if (!entry || !entry.host) return;
-  let glass = entry.host.querySelector(".online-result");
+function syncResultGlass(room, shell = ONLINE.roomShell) {
+  if (!shell || !shell.boardShell) return;
+  let glass = shell.boardShell.querySelector(".online-result");
   if (room && room.status === "settled") {
     if (!glass) {
       glass = resultGlass(room);
-      if (glass) entry.host.appendChild(glass);
+      if (glass) shell.boardShell.appendChild(glass);
     }
   } else if (glass) {
     glass.remove();
   }
 }
 
+function maybeConfetti(room) {
+  if (!room || room.status !== "settled" || room.seat === null) return;
+  const winners = (room.outcome && room.outcome.winners) || [];
+  if (!winners.includes(room.seat)) return;
+  const key = `${room.id}:${room.version}`;
+  if (key === ONLINE.resultKey) return;
+  ONLINE.resultKey = key;
+  const shell = ONLINE.roomShell;
+  if (shell && shell.boardShell) confettiBurst(shell.boardShell);
+}
+
+/** 只用当前局面重画棋盘（落子在途/结束后立刻反馈，不必等下一次轮询）。 */
+function syncBoard() {
+  const shell = ONLINE.roomShell;
+  const room = boardRoom();
+  if (!shell || !shell.renderer || !room) return;
+  shell.renderer.setBusy(ONLINE.moveBusy);
+  shell.renderer.refresh(roomMatch(room, {
+    log: ONLINE.moveRoom === room.id ? ONLINE.moveLog : [],
+    logNext: ONLINE.moveNext,
+    logTruncated: ONLINE.moveTruncated,
+  }));
+}
+
+/* ---------------- 房间主渲染 ---------------- */
+
+function roomUiKey(room) {
+  return [
+    roomFrameKey(room),
+    ONLINE.roomError,
+    ONLINE.data && ONLINE.data.writable ? "w" : "ro",
+    watching(room) ? "watch" : "play",
+    ONLINE.readyBusy ? "rb" : "", ONLINE.startBusy ? "sb" : "", ONLINE.agentBusy ? "ab" : "",
+    ONLINE.agentInvited === room.id ? "inv" : "", ONLINE.delegateBusy ? "db" : "",
+    ONLINE.seatTransferBusy ? "st" : "",
+    ONLINE.takeoverBusy ? "tb" : "", ONLINE.historyBusy ? "hb" : "",
+    ONLINE.moveBusy ? "mb" : "", ONLINE.logBusy ? "lb" : "",
+    ONLINE.resignArmed === room.id ? "armed" : "", capability("resign") ? "res" : "",
+    ONLINE.historyRoom === room.id ? "hist" : "",
+    ONLINE.moveRoom === room.id ? `mv${ONLINE.moveRows.length}:${ONLINE.moveTruncated ? 1 : 0}` : "mv0",
+    ONLINE.moveDenied === room.id ? "mvdeny" : "",
+    ONLINE.data && ONLINE.data.agentRoom ? ONLINE.data.agentRoom.status : "",
+  ].join("|");
+}
+
+function removeRoomShell() {
+  const shell = ONLINE.roomShell;
+  ONLINE.roomShell = null;
+  if (!shell) return;
+  ONLINE.resultKey = "";
+  try {
+    if (shell.chat) shell.chat.destroy();
+    if (shell.renderer) shell.renderer.destroy();
+  } catch {
+    /* 销毁失败不影响换房 */
+  }
+  if (shell.root && shell.root.parentNode) shell.root.parentNode.removeChild(shell.root);
+}
+
+/**
+ * 房间视图（玩家与观战同一套渲染层）。房间壳按 (房间, 棋种, 视角) 复用：
+ * 同一帧的轮询不重画；帧变了也只更新文字/按钮，不搬棋盘宿主与聊天面板。
+ */
+function renderRoom(slot, room) {
+  if (!room) return;
+  const watch = watching(room);
+  const uiKey = `${watch ? "watch|" : ""}${roomUiKey(room)}`;
+  const shellKey = roomShellKey(room, watch);
+  let shell = ONLINE.roomShell;
+  if (shell && (shell.key !== shellKey || shell.slot !== slot)) {
+    removeRoomShell();
+    shell = null;
+  }
+  if (shell && ONLINE.roomFrame === uiKey && slot.firstChild) {
+    ONLINE.roomFrame = uiKey;
+    syncNoticeTicker();
+    return;
+  }
+  ONLINE.roomFrame = uiKey;
+
+  // 换了房间就丢掉上一间的「已邀请/错误/回填」残留
+  if (ONLINE.agentInvited && ONLINE.agentInvited !== room.id) ONLINE.agentInvited = "";
+  if (ONLINE.historyRoom && ONLINE.historyRoom !== room.id) {
+    ONLINE.historyRoom = "";
+    ONLINE.historyEvents = [];
+  }
+  if (!room.id) ONLINE.roomError = "";
+  if (ONLINE.chatRoomId !== room.id) ONLINE.chatRoomId = room.id;
+  if (ONLINE.moveRoom !== room.id) resetMoveLog(room.id);
+
+  const seated = agentSeated(room);
+  if (seated) ONLINE.agentInvited = "";
+
+  const ctx = roomContext(room);
+  if (!shell) {
+    slot.textContent = "";
+    shell = ONLINE.roomShell = buildRoomShell({ slot, room, watch });
+    slot.appendChild(shell.root);
+  }
+  updateRoomShell(shell, room, ctx);
+  syncNoticeTicker();
+}
+
+/* ---------------- 走子日志（room.move.history） ---------------- */
+
+function resetMoveLog(roomId = "") {
+  ONLINE.moveRoom = roomId;
+  ONLINE.moveRows = [];
+  ONLINE.moveLog = [];
+  ONLINE.moveNext = 0;
+  ONLINE.moveTruncated = false;
+  ONLINE.moveBusy = false;
+  ONLINE.logBusy = false;
+  ONLINE.moveVersion = -1;
+  ONLINE.moveRetryAt = 0;
+  ONLINE.moveDenied = "";
+}
+
+/**
+ * 自动补拉记录：房间版本前进就再拉一次（一局里每落一手都会涨一版），
+ * 所以面板始终跟得上，不需要玩家手动点。观战席/未开局/只读部署不拉。
+ *
+ * 防风暴：`moveVersion` 记的是「尝试过的版本」（无论成败都推进），短暂失败再叠
+ * 一个 MOVE_RETRY_MS 退避窗口——同一版本在窗口内绝不重复请求；窗口到期后由
+ * 下一次轮询渲染用**同一个 since** 续上（不丢行）；窗口内的「重试」只来自面板按钮。
+ */
+function ensureMoveLog(room, ctx) {
+  if (!room || !room.id) return;
+  if (ONLINE.moveRoom !== room.id) resetMoveLog(room.id);
+  if (ctx.watch) return; // 观战席服务端不给走子记录（403），不留死入口
+  if (!room.view) return; // 还没开局：没有走子可记
+  if (!(ONLINE.data && ONLINE.data.writable)) return;
+  if (ONLINE.logBusy || !capability("moves")) return;
+  if (ONLINE.moveDenied === room.id) return; // 本房已明确拒绝：不再自动打
+  const version = Number(room.version);
+  const target = Number.isInteger(version) ? version : ONLINE.moveVersion + 1;
+  if (ONLINE.moveVersion >= target) {
+    // 这一版已经尝试过：只有退避窗口到期才允许再自动试一次（同游标续拉）。
+    if (!(ONLINE.moveRetryAt && Date.now() >= ONLINE.moveRetryAt)) return;
+  }
+  loadMoveHistory(room, { auto: true, version: target });
+}
+
+/**
+ * 轮询兜底：房间帧没变时 `renderRoom` 会提早返回，`updateRoomShell` 里的补拉
+ * 就不会发生——一次瞬时失败后，静止的房间要等到下一版才补得回缺的那一行
+ * （最坏是终局后最后一手永远缺）。这里让每次轮询都过一遍 `ensureMoveLog`，
+ * 闸门（logBusy / moveVersion / moveRetryAt）全在它里面，稳定态只是几次比较。
+ */
+function pollMoveLog() {
+  const data = ONLINE.data;
+  if (!data || !data.connected) return;
+  const room = boardRoom();
+  if (!room || !room.id) return;
+  ensureMoveLog(room, roomContext(room));
+}
+
+/**
+ * 拉走子记录（`room.move.history {since}`）。分页与聊天回填同一模式：
+ * - since 游标只送服务端返回的 next（`publicCommandPayload` 兜住坏值 → 0）；
+ * - 进房/每次版本前进自动补拉，最多 MOVE_PAGE_AUTO 页；剩余页交给面板底部按钮；
+ * - 按钮每点一次只走一页，用户自己决定翻多少。
+ *
+ * 失败语义（门禁裁决，两仓同一张表）：
+ * - unsupported_command / 404 / 405 / 501（含 remote_protocol 的 404/405/501：
+ *   旧服务端没有这个命令，回的是 text/plain）→ 会话级 markUnsupported("moves")，
+ *   日志区说「这间服务器还没有对局记录接口。」；
+ * - 403 / 409 → 只记本房 moveDenied（换房/换视角不受影响），文案交给观战/本房说明；
+ * - 网络 / 5xx / 503（含网关回的 HTML 页 remote_protocol + 502/503）→ 瞬时：
+ *   每版最多一次自动尝试 + MOVE_RETRY_MS 退避，不丢行。
+ *
+ * 无论成败，finally 都把 moveVersion 推到本次 target：这是防「失败即重试」风暴的
+ * 唯一闸门（否则 finally 的 renderOnline 会立刻再触发一次自动尝试）。
+ */
+async function loadMoveHistory(room, { auto = false, version = null } = {}) {
+  if (ONLINE.logBusy || !room || !room.id) return;
+  const current = boardRoom();
+  if (!current || current.id !== room.id) return;
+  if (watching(current)) return;
+  if (!(ONLINE.data && ONLINE.data.writable)) return;
+  if (!capability("moves")) return;
+  if (ONLINE.moveRoom !== room.id) resetMoveLog(room.id);
+  const versionNow = Number(current.version);
+  const target = Number.isInteger(version) ? version : Number.isInteger(versionNow) ? versionNow : ONLINE.moveVersion;
+  ONLINE.logBusy = true;
+  renderOnline();
+  let pages = 0;
+  let payloadSeen = false;
+  let transient = false;
+  try {
+    do {
+      const page = await hostApi("/online/command", {
+        method: "POST",
+        body: commandFrame({
+          type: ONLINE_COMMAND.roomMoveHistory,
+          room: room.id,
+          // 公开命令的载荷只有 since；坏值/缺失一律归 0（服务端也按 0 兜底）。
+          payload: publicCommandPayload(ONLINE_COMMAND.roomMoveHistory, { since: ONLINE.moveNext }),
+          rid: newRid(),
+        }),
+      });
+      const pageObject = movePageOf(page);
+      if (!pageObject) break; // 形状不认识：下面按「后端还没有」收口
+      payloadSeen = true;
+      const norm = normalizeMoves(pageObject);
+      const merged = mergeMoveRows(ONLINE.moveRows, norm);
+      ONLINE.moveRows = merged;
+      ONLINE.moveLog = movesLog(merged);
+      ONLINE.moveTruncated = norm.truncated === true;
+      // next 非法/空页（null）时沿用手里游标，不把翻页位置写坏。
+      if (Number.isInteger(norm.next) && norm.next >= 0) ONLINE.moveNext = norm.next;
+      stashMoveLog(room);
+      pages += 1;
+      if (!ONLINE.moveTruncated) break;
+    } while (pages < (auto ? MOVE_PAGE_AUTO : 1));
+    if (!payloadSeen) {
+      // 旧服务端：命令存在但回包没有 moves 页 → 视为会话级没有这个能力。
+      markUnsupported("moves");
+    }
+    ONLINE.moveRetryAt = 0;
+  } catch (err) {
+    const status = Number(err && err.status) || 0;
+    const code = String((err && err.code) || "");
+    if (code === "unsupported_command" || [404, 405, 501].includes(status)) {
+      // 旧服务端没有这个命令，或它回的是 text/plain 404：会话级判「无能力」。
+      // remote_protocol 只看状态码：网关的 502/503 HTML 页是瞬时故障，不是没接口，
+      // 否则一次网关抖动就把「对局记录」整个会话封掉（要重新登录才回来）。
+      markUnsupported("moves");
+      ONLINE.moveRetryAt = 0;
+    } else if (status === 403 || status === 409) {
+      // 观战/无权/回合态拒绝：只影响这一间房，不封全局能力（换房当玩家仍可拉）。
+      ONLINE.moveDenied = room.id;
+      ONLINE.moveRetryAt = 0;
+    } else {
+      // 网络 / 5xx / 503：瞬时问题，退避后同游标续拉，绝不静默丢行。
+      transient = true;
+      ONLINE.moveRetryAt = Date.now() + MOVE_RETRY_MS;
+      ONLINE.roomError = onlineErrorText(err);
+    }
+  } finally {
+    // 风暴闸门：无论成败都算「这一版已经尝试过」。瞬时失败额外进入退避窗口，
+    // 到期后由轮询渲染用同一个 since 续上；期间只有面板按钮能主动重试。
+    ONLINE.moveVersion = target;
+    if (!transient && ONLINE.moveRetryAt) ONLINE.moveRetryAt = 0;
+    ONLINE.logBusy = false;
+    renderOnline();
+  }
+}
 /**
  * 回合提醒（`room.notice`）：服务端只发给该出手的人，所以这里再核一次
  * 「确实轮到我、且没有交给 AI 代下」。秒数按本地时钟算，deadline 是权威值。
@@ -2552,90 +3191,6 @@ function syncNoticeTicker() {
     clearInterval(ONLINE.noticeTimer);
     ONLINE.noticeTimer = 0;
   }
-}
-
-/** 座位在各自棋种里的叫法：棋类按棋色，牌桌按第几席。 */
-/* ---------------- 渲染：房间视图 ---------------- */
-
-/**
- * 房间座位网格。等待房在第一次准备前 chairs 为空（服务端还没绑椅子），
- * 这时如果我是已受理的成员，就多给一格「你 · 准备后入座」，
- * 免得自己看着两个空位以为没进去。
- */
-function seatCardCount(room, seat) {
-  const view = room && room.view;
-  const counts = view && Array.isArray(view.counts) ? view.counts : [];
-  const value = Number(counts[seat]);
-  return Number.isInteger(value) && value >= 0 ? value : null;
-}
-
-function seatGrid(room, readiness) {
-  // 从自己的座位起环绕：同一局两端结构对称，只有座号在镜像。
-  const seats = seatsFromViewer(room);
-  const unseated = !!(readiness && readiness.member && !readiness.seated);
-  const playing = room.status === "playing" || room.status === "settled";
-  const turnSeat = playing && room.turn ? room.turn.seat : null;
-  const grid = el("div", `seat-grid seats-${Math.max(2, seats.length)}`);
-  if (unseated) {
-    // 还没绑椅子：成员资格已确认，点准备时才真正入座（服务端 room.ready 绑定）。
-    // 放在第一位：一眼能看到「我已经在房间里」，后面才是空位。
-    const card = el("div", "seat-card is-human is-pending");
-    const me = ONLINE.data && ONLINE.data.profiles.human;
-    if (me) card.appendChild(avatarNode(me, { you: true }));
-    else card.appendChild(el("span", "seat-avatar is-empty", "你"));
-    const who = el("div", "seat-who");
-    const nameRow = el("div", "seat-name-row");
-    nameRow.appendChild(el("span", "seat-name", me ? me.display : "你"));
-    nameRow.appendChild(el("span", "pill you", "你"));
-    who.appendChild(nameRow);
-    who.appendChild(el("span", "seat-where", "已进入房间"));
-    card.appendChild(who);
-    card.appendChild(el("span", "seat-state", "准备后入座"));
-    grid.appendChild(card);
-  }
-  for (const row of seats) {
-    const card = el("div", "seat-card");
-    card.dataset.seat = String(row.seat);
-    if (row.seat === room.seat) card.classList.add("is-me");
-    if (row.seat === turnSeat) card.classList.add("is-turn");
-    if (!row.occupied || !row.person) {
-      card.classList.add("is-empty");
-      card.appendChild(el("span", "seat-avatar is-empty", String(row.seat + 1)));
-      const who = el("div", "seat-who");
-      who.appendChild(el("span", "seat-name", "空位"));
-      who.appendChild(el("span", "seat-where", seatLabel(room.kind, row.seat)));
-      card.appendChild(who);
-      card.appendChild(el("span", "seat-state", "等一位玩家"));
-      grid.appendChild(card);
-      continue;
-    }
-    card.classList.add(row.person.kind === "agent" ? "is-agent" : "is-human");
-    card.dataset.uid = row.person.identity_id || "";
-    card.appendChild(avatarNode(row.person, { you: isLocalHuman(row.person) || row.seat === room.seat }));
-    const who = el("div", "seat-who");
-    const nameRow = el("div", "seat-name-row");
-    nameRow.appendChild(el("span", "seat-name", row.person.display));
-    if (row.seat === room.seat) nameRow.appendChild(el("span", "pill you", "你"));
-    who.appendChild(nameRow);
-    who.appendChild(el("span", "seat-where", `${seatLabel(room.kind, row.seat)} · ${profileLabel(row.person.kind)}`));
-    card.appendChild(who);
-    const state = el("span", "seat-state");
-    const count = seatCardCount(room, row.seat);
-    if (row.seat === turnSeat) {
-      state.classList.add("is-turn");
-      state.textContent = row.seat === room.seat
-        ? (room.delegate === true ? `${agentName()}代下` : "轮到你")
-        : "出牌中";
-    } else if (room.status === "waiting") {
-      if (row.ready) state.classList.add("is-ready");
-      state.textContent = row.ready ? "已准备" : "未准备";
-    } else if (count != null) {
-      state.textContent = `${count} 张`;
-    }
-    card.appendChild(state);
-    grid.appendChild(card);
-  }
-  return grid;
 }
 
 /** 宿主仅允许在活跃房间发言或回填聊天，终局只展示已有记录。 */
@@ -2729,475 +3284,6 @@ async function resignRoom(room) {
     }
   }
   renderOnline();
-}
-
-/** 房间 UI 签名：未变化时整块跳过重渲染（棋盘宿主/手牌/焦点/滚动都不动）。 */
-function roomUiKey(room) {
-  return [
-    roomFrameKey(room),
-    ONLINE.roomError,
-    ONLINE.data && ONLINE.data.writable ? "w" : "ro",
-    watching(room) ? "watch" : "play",
-    ONLINE.readyBusy ? "rb" : "", ONLINE.startBusy ? "sb" : "", ONLINE.agentBusy ? "ab" : "",
-    ONLINE.agentInvited === room.id ? "inv" : "", ONLINE.delegateBusy ? "db" : "",
-    ONLINE.seatTransferBusy ? "st" : "",
-    ONLINE.takeoverBusy ? "tb" : "", ONLINE.historyBusy ? "hb" : "", ONLINE.moveBusy ? "mb" : "",
-    ONLINE.resignArmed === room.id ? "armed" : "", capability("resign") ? "res" : "",
-    ONLINE.historyRoom === room.id ? "hist" : "",
-    ONLINE.data && ONLINE.data.agentRoom ? ONLINE.data.agentRoom.status : "",
-  ].join("|");
-}
-
-function removeRoomShell() {
-  const shell = ONLINE.roomShell;
-  ONLINE.roomShell = null;
-  if (!shell) return;
-  if (shell.board && shell.board.parentNode) shell.board.parentNode.removeChild(shell.board);
-  if (shell.body && shell.body.parentNode) shell.body.parentNode.removeChild(shell.body);
-}
-
-/** 重画前记住房间聊天的阅读位置和输入草稿。 */
-function preserveRoomUi(body, roomId) {
-  if (!body) return;
-  const chat = body.querySelector(".online-chat");
-  if (chat) {
-    const atBottom = chat.scrollHeight - chat.clientHeight - chat.scrollTop <= 24;
-    ONLINE.roomScroll.set(roomId, { top: chat.scrollTop, atBottom });
-  }
-  const input = body.querySelector(".online-compose input");
-  if (input && typeof input.value === "string") {
-    ONLINE.roomDraft = input.value;
-    ONLINE.roomFocus = document.activeElement === input;
-  }
-}
-
-function restoreRoomUi(body, roomId) {
-  const chat = body.querySelector(".online-chat");
-  if (chat) {
-    const saved = ONLINE.roomScroll.get(roomId);
-    chat.scrollTop = !saved || saved.atBottom ? chat.scrollHeight : saved.top;
-  }
-  const input = body.querySelector(".online-compose input");
-  if (input) {
-    if (ONLINE.roomDraft) input.value = ONLINE.roomDraft;
-    if (ONLINE.roomFocus) {
-      input.focus();
-      const end = input.value.length;
-      try { input.setSelectionRange(end, end); } catch { /* 老浏览器忽略 */ }
-    }
-  }
-}
-
-/** 只改状态行与提醒：棋盘/结果层节点本身不搬动。 */
-function updateBoardBlock(box, room) {
-  if (!box) return;
-  const line = box.querySelector(".online-turn");
-  if (line) {
-    line.textContent = roomStatusLine(room);
-    line.classList.toggle("is-mine", myTurn(room) && !watching(room));
-  }
-  const had = box.querySelector("#online-notice");
-  if (had) had.remove();
-  const notice = turnNoticeLine(room);
-  if (notice) {
-    const board = box.querySelector(".online-board");
-    if (board) box.insertBefore(notice, board);
-    else box.appendChild(notice);
-  }
-  // 模块是异步挂载的：首帧没有 meta，挂好后要补进 box（已在位就不搬）。
-  const entry = ONLINE.board;
-  if (entry) {
-    if (entry.meta && entry.meta.parentNode !== box) box.insertBefore(entry.meta, entry.host || null);
-    if (entry.host && entry.host.parentNode !== box) box.appendChild(entry.host);
-  }
-  updateBoard();
-  syncResultGlass(room);
-  maybeConfetti(room);
-}
-
-/** Read-only spectator room. Waiting rooms use authoritative occupants; playing
- *  rooms keep public seat geometry for the board but a participant roster. No
- *  cached player chat, no private fields, and takeover only when the host lane
- *  supplied a verified preview for this paired AI room. */
-function renderSpectator(slot, room) {
-  // Writability is part of the key: a host-side read-only flip changes no room
-  // frame, but must re-render the disabled state of 退出观战 / 换席.
-  const uiKey = `watch|${roomFrameKey(room)}|${ONLINE.roomError}|${ONLINE.spectatorBusy ? 1 : 0}`
-    + `|${ONLINE.seatTransferBusy ? 1 : 0}|${ONLINE.takeoverBusy ? 1 : 0}`
-    + `|${ONLINE.data && ONLINE.data.writable ? "w" : "ro"}`;
-  const shell = ONLINE.roomShell;
-  if (ONLINE.spectateFrame === uiKey && shell && shell.slot === slot
-    && shell.key === `${room.id}:${room.kind}:watch` && slot.firstChild) {
-    return;
-  }
-  ONLINE.spectateFrame = uiKey;
-  if (ONLINE.board && ONLINE.board.key !== `${room.id}:${room.kind}`) disposeBoard();
-  const waiting = room.status === "waiting";
-  const playing = room.status === "playing" || room.status === "settled";
-  let body;
-  if (playing) {
-    const shellKey = `${room.id}:${room.kind}:watch`;
-    if (!shell || shell.key !== shellKey || shell.slot !== slot) {
-      removeRoomShell();
-      slot.textContent = "";
-      const next = ONLINE.roomShell = {
-        key: shellKey,
-        slot,
-        board: renderBoardBlock(room),
-        body: el("div", "online-room-body"),
-      };
-      slot.appendChild(next.board);
-      slot.appendChild(next.body);
-    } else {
-      updateBoardBlock(shell.board, room);
-    }
-    body = ONLINE.roomShell.body;
-  } else {
-    removeRoomShell();
-    slot.textContent = "";
-    body = el("div", "online-room-body");
-    slot.appendChild(body);
-  }
-  body.textContent = "";
-
-  const grid = el("div", "hall-grid room-grid");
-  grid.appendChild(hallColumn(
-    waiting ? "房间里的人" : "房间里的玩家",
-    waiting ? waitingRoster(room) : hallList(room.participants, "房间里还没有人", (p) => personRow(p))
-  ));
-  const chat = el("div", "hall-col chat");
-  chat.appendChild(el("h3", null, "房间聊天"));
-  chat.appendChild(el("p", "online-empty", "观战看不到房间聊天记录；退出观战后才能发言。"));
-  grid.appendChild(chat);
-  body.appendChild(grid);
-
-  const actions = el("div", "online-actions");
-  const agentRoom = ONLINE.data && ONLINE.data.agentRoom;
-  const ownAiPlaying = !!(agentRoom && agentRoom.id === room.id && agentRoom.status === "playing");
-  const transfer = waiting ? seatTransferButton(room) : null;
-  // Final contract: render this entry solely from the positively authorized
-  // host hint. Do not infer it from room phase or the waiting seat transfer.
-  const takeover = room.takeoverAvailable === true
-    ? (() => {
-        const btn = el("button", "btn ghost sm", ONLINE.takeoverBusy ? "换席中…" : "换席上场");
-        btn.type = "button";
-        btn.id = "online-spectate-takeover";
-        btn.disabled = ONLINE.takeoverBusy || !ONLINE.data.writable;
-        btn.addEventListener("click", () => takeOverAgentSeat(room));
-        return btn;
-      })()
-    : null;
-  actions.appendChild(el("span", "online-note", takeover
-    ? "观战中：可以换席上场，由你接手"
-    : transfer
-      ? "观战中：可以在开局前把这一席换到自己名下"
-      : ownAiPlaying
-        ? "只读：这是你的主 AI 在打"
-        : "只读：不能落子或发言"));
-  if (transfer) actions.appendChild(transfer);
-  if (takeover) actions.appendChild(takeover);
-  const leave = el("button", "btn ghost sm", "退出观战");
-  leave.type = "button";
-  leave.id = "online-spectate-exit";
-  leave.disabled = ONLINE.spectatorBusy || !ONLINE.data.writable;
-  leave.addEventListener("click", exitSpectate);
-  actions.appendChild(leave);
-  // Actions sit directly under the board so resign/leave never fall below the fold.
-  body.insertBefore(actions, grid);
-
-  if (ONLINE.roomError) {
-    const err = el("p", "id-err", ONLINE.roomError);
-    err.id = "online-room-agent-err";
-    err.setAttribute("role", "alert");
-    body.appendChild(err);
-  }
-}
-
-function renderRoom(slot, room) {
-  if (watching(room)) return renderSpectator(slot, room);
-  const uiKey = roomUiKey(room);
-  if (ONLINE.roomFrame === uiKey && ONLINE.roomShell && ONLINE.roomShell.slot === slot && slot.firstChild) {
-    syncNoticeTicker();
-    return;
-  }
-  ONLINE.roomFrame = uiKey;
-  // 换了房间就丢掉上一间的「已邀请/错误/回填」残留
-  if (ONLINE.agentInvited && ONLINE.agentInvited !== room.id) ONLINE.agentInvited = "";
-  if (ONLINE.historyRoom && ONLINE.historyRoom !== room.id) {
-    ONLINE.historyRoom = "";
-    ONLINE.historyEvents = [];
-  }
-  if (!room.id) ONLINE.roomError = "";
-  const sameRoom = ONLINE.chatRoomId === room.id;
-  if (!sameRoom) {
-    ONLINE.chatRoomId = room.id;
-    ONLINE.roomDraft = "";
-    ONLINE.roomFocus = false;
-  }
-  if (ONLINE.board && ONLINE.board.key !== `${room.id}:${room.kind}`) disposeBoard();
-
-  const seated = agentSeated(room);
-  if (seated) ONLINE.agentInvited = "";
-
-  const waiting = room.status === "waiting";
-  const starting = room.status === "starting";
-  const closed = room.status === "archived" || room.status === "abandoned";
-  const playing = ["playing", "settled", "archived", "abandoned"].includes(room.status) && !starting;
-  const host = hostState(room);
-  const spectate = watching(room);
-  // 等待房准备之前服务端还没绑椅子（成员会投影成 spectator）：用成员资格判断，
-  // 而不是只看 mySeat。旁观者四条依据都不成立，拿不到准备入口；观战席更不行。
-  const readiness = waitingReadiness(room, {
-    myId: (ONLINE.data && ONLINE.data.profiles.human && ONLINE.data.profiles.human.identity_id) || "",
-    admitted: ONLINE.admittedRooms.has(room.id),
-    spectating: spectate,
-  });
-  const waitingMember = !!(readiness && readiness.member);
-  // 宿主 AI 是这间房的房主时，开局由它自己按（走专用控制端点）
-  const agentRoom = ONLINE.data && ONLINE.data.agentRoom;
-  const agentHosted = !!(agentRoom && agentRoom.id === room.id && agentRoom.owned);
-
-  // 上方：局内状态 + 棋盘（等待中不摆空棋盘，省得看起来像能下）。
-  // 已挂过的棋盘 block 跨版本复用：宿主/画布不搬动，动画与焦点不被重置。
-  // 必须先量再摘：节点一旦脱离 DOM，scrollHeight/clientHeight 都是 0；
-  // 同时只采信属于当前房间的壳或槽内节点，避免同槽换房时把上一间的草稿/滚动串到新房间。
-  const sameShellRoom = !!(ONLINE.roomShell && ONLINE.roomShell.slot === slot
-    && typeof ONLINE.roomShell.key === "string" && ONLINE.roomShell.key.startsWith(`${room.id}:`));
-  const previous = sameShellRoom ? ONLINE.roomShell.body
-    : sameRoom && slot.firstChild && slot.firstChild.className === "online-room-body" ? slot.firstChild : null;
-  preserveRoomUi(previous, room.id);
-
-  let body;
-  if (playing) {
-    const shellKey = `${room.id}:${room.kind}:${spectate ? "watch" : "play"}`;
-    let shell = ONLINE.roomShell;
-    if (!shell || shell.key !== shellKey || shell.slot !== slot) {
-      removeRoomShell();
-      slot.textContent = "";
-      shell = ONLINE.roomShell = {
-        key: shellKey,
-        slot,
-        board: renderBoardBlock(room),
-        body: el("div", "online-room-body"),
-      };
-      slot.appendChild(shell.board);
-      slot.appendChild(shell.body);
-    } else {
-      updateBoardBlock(shell.board, room);
-    }
-    body = shell.body;
-  } else {
-    removeRoomShell();
-    slot.textContent = "";
-    body = el("div", "online-room-body");
-    slot.appendChild(body);
-  }
-  body.textContent = "";
-
-  const grid = el("div", "hall-grid room-grid");
-  grid.appendChild(hallColumn(
-    waiting ? "房间里的人" : "房间座位",
-    waiting ? waitingRoster(room) : seatGrid(room, readiness)
-  ));
-  const chat = el("div", "hall-col chat");
-  chat.appendChild(el("h3", null, "房间聊天"));
-  const chatRows = mergeChatEvents(ONLINE.historyRoom === room.id ? ONLINE.historyEvents : [], room.chat);
-  const scroller = chatList(chatRows, "房间里还没人说话", { withAvatar: true });
-  scroller.id = "room-chat";
-  scroller.setAttribute("role", "log");
-  scroller.setAttribute("aria-label", "房间聊天记录");
-  chat.appendChild(scroller);
-  if (spectate) {
-    chat.appendChild(el("p", "online-empty", "观战席只能看，不能发言。"));
-  } else if (liveRoomChat(room)) {
-    // 服务端只为最近一小段聊天保鲜；需要时再按 since=0 回填完整记录。
-    const loaded = ONLINE.historyRoom === room.id;
-    const history = el(
-      "button",
-      "btn ghost sm online-history",
-      ONLINE.historyBusy ? "载入中…" : loaded ? "已载入完整记录" : "载入更早的聊天"
-    );
-    history.type = "button";
-    history.id = "online-chat-history";
-    history.disabled = ONLINE.historyBusy || loaded || !ONLINE.data.writable;
-    history.addEventListener("click", () => loadChatHistory(room));
-    chat.appendChild(history);
-    chat.appendChild(composeRow("在房间里说一句", (input) => sendChat(input, ONLINE_COMMAND.roomChat, room.id)));
-    // 服务端明说这段聊天被截断过：进房后自动回填一次（不反复重试）。
-    if (room.chatTruncated && !ONLINE.historyTried.has(room.id) && ONLINE.data.writable) {
-      ONLINE.historyTried.add(room.id);
-      setTimeout(() => loadChatHistory(room), 0);
-    }
-  }
-  grid.appendChild(chat);
-  body.appendChild(grid);
-
-  if (!room.id) return;
-
-  const actions = el("div", "online-actions");
-
-  // 同一行只允许一个高亮按钮：没准备好时高亮「准备」，准备好后高亮「开始对局」
-  const readyToStart = canStart(room);
-  let hint = "";
-
-  if (spectate) {
-    // 观战席：只读。服务端同样拒绝一切落子/发言，这里不留假按钮。
-    hint = SPECTATE_NOTE;
-    const stop = el("button", "btn ghost sm", "退出观战");
-    stop.type = "button";
-    stop.id = "online-spectate-stop";
-    stop.disabled = ONLINE.spectatorBusy || !ONLINE.data.writable;
-    stop.addEventListener("click", exitSpectate);
-    actions.appendChild(stop);
-    actions.prepend(el("span", "online-note", hint));
-    // Actions sit directly under the board so resign/leave never fall below the fold.
-    body.insertBefore(actions, grid);
-    if (ONLINE.roomError) {
-      const err = el("p", "id-err", ONLINE.roomError);
-      err.id = "online-room-agent-err";
-      err.setAttribute("role", "alert");
-      body.appendChild(err);
-    }
-    restoreRoomUi(body, room.id);
-    return;
-  }
-
-  if (waiting) {
-    if (waitingMember) {
-      const readyState = readiness.ready;
-      const ready = el(
-        "button",
-        `btn ${readyState ? "ghost" : "primary"} sm`,
-        ONLINE.readyBusy ? "提交中…" : readyState ? "取消准备" : "准备"
-      );
-      ready.type = "button";
-      ready.id = "online-ready";
-      ready.disabled = ONLINE.readyBusy || !ONLINE.data.writable;
-      ready.addEventListener("click", () => toggleReady(room, !readyState));
-      actions.appendChild(ready);
-      if (!readiness.seated) hint = "点「准备」后入座";
-    }
-
-    const transfer = seatTransferButton(room);
-    if (transfer) actions.appendChild(transfer);
-
-    // 开局：只有确认是房主才给按钮，看不出房主就不给（不做假入口）
-    if (agentHosted) {
-      // AI 房主：人类不给普通开局按钮，改用专用端点（见下）
-      if (!readyToStart) hint = `等${agentName()}和你都准备好`;
-    } else if (host.known && host.mine) {
-      const start = el(
-        "button",
-        `btn ${readyToStart ? "primary" : "ghost"} sm`,
-        ONLINE.startBusy ? "开局中…" : "开始对局"
-      );
-      start.type = "button";
-      start.id = "online-start";
-      start.disabled = ONLINE.startBusy || !ONLINE.data.writable || !readyToStart;
-      start.addEventListener("click", () => startRoom(room));
-      actions.appendChild(start);
-      if (!readyToStart) {
-        const need = seatBounds(room.kind).min;
-        hint = need > 2
-          ? `要 ${need} 个人、每人点准备，才能开局`
-          : "要两个人、而且每人都点了准备，才能开局";
-      }
-    } else if (!host.known) {
-      hint = "看不出谁是房主，等对面开局";
-    } else if (!seated) {
-      hint = "等房主开局";
-    }
-
-    if (seated) {
-      if (!hint) hint = agentHosted ? `${agentName()}是房主，准备好请它开局` : `${agentName()}已在房间里`;
-    } else {
-      const invite = el("button", "btn ghost sm", ONLINE.agentBusy ? "邀请中…" : `邀请${agentName()}入席`);
-      invite.type = "button";
-      invite.id = "online-room-agent-join";
-      invite.disabled = ONLINE.agentBusy || ONLINE.agentInvited === room.id || !ONLINE.data.writable;
-      invite.addEventListener("click", () => inviteOnlineAgent(room));
-      actions.appendChild(invite);
-      if (ONLINE.agentInvited === room.id) {
-        hint = `已发出邀请，正在等${agentName()}坐下…`;
-      }
-    }
-
-    // AI 队友是房主时，开局按钮由它自己按（浏览器只发一个受控请求）。
-    if (agentHosted && agentRoom.canStart) {
-      const letAgent = el("button", "btn primary sm", ONLINE.startBusy ? "开局中…" : `请${agentName()}开局`);
-      letAgent.type = "button";
-      letAgent.id = "online-room-agent-start";
-      letAgent.disabled = ONLINE.startBusy || !ONLINE.data.writable;
-      letAgent.addEventListener("click", () => startRoomByAgent(room));
-      actions.appendChild(letAgent);
-    }
-    if (hint) actions.prepend(el("span", "online-note", hint));
-  } else if (room.status === "settled") {
-    actions.appendChild(el("span", "online-note", "本局已结束，记录在服务端"));
-  } else if (starting) {
-    actions.appendChild(el("span", "online-note", "正在开局…"));
-  } else if (closed) {
-    actions.appendChild(el("span", "online-note", room.status === "abandoned" ? "这间房已经解散" : "这间房已归档"));
-  } else {
-    const verb = turnVerb(room);
-    let playHint = myTurn(room)
-      ? room.delegate === true ? `${agentName()}正在替你${verb}…` : `轮到你${verb}`
-      : "等对手行动";
-    // 观战席/未坐下：说明只能看，不给落子文案
-    if (room.viewerRole !== "player" || room.seat === null) playHint = "观战中：只能看，不能出手";
-    actions.prepend(el("span", "online-note", playHint));
-
-    // 这一席交给本机 AI 代下 / 收回（P5）：服务端按 chair_epoch 复核。
-    if (room.viewerRole === "player" && room.seat !== null) {
-      const delegated = room.delegate === true;
-      const toggle = el(
-        "button",
-        `btn ghost sm online-delegate${delegated ? " on" : ""}`,
-        ONLINE.delegateBusy
-          ? "提交中…"
-          : delegated ? `停止${agentName()}代下` : `让${agentName()}代下`
-      );
-      toggle.type = "button";
-      toggle.id = "online-delegate";
-      toggle.setAttribute("aria-pressed", delegated ? "true" : "false");
-      toggle.disabled = ONLINE.delegateBusy || !ONLINE.data.writable;
-      toggle.addEventListener("click", () => toggleDelegate(room, !delegated));
-      actions.appendChild(toggle);
-    }
-  }
-
-  // 收回这一席（从本机 AI 手里拿回控制）：只在本机 AI 正坐着这把椅子时出现。
-  if (!spectate && ownsAiSeat(room) && room.status !== "settled" && room.status !== "archived" && room.status !== "abandoned") {
-    const takeover = el("button", "btn ghost sm", ONLINE.takeoverBusy ? "换席中…" : `和${agentName()}换席`);
-    takeover.type = "button";
-    takeover.id = "online-takeover";
-    takeover.disabled = ONLINE.takeoverBusy || !ONLINE.data.writable;
-    takeover.addEventListener("click", () => takeOverAgentSeat(room));
-    actions.appendChild(takeover);
-  }
-
-  // 认输：只在「进行中 + 我是玩家 + 有席 + 没在代打」时出现；载荷只取权威视图。
-  if (!spectate && resignPayload(room) && capability("resign")) actions.appendChild(resignButton(room));
-
-  // 观察中/已坐下都不影响「离开房间」；观战走独立的退出观战。
-  const leave = el("button", "btn ghost sm", "离开房间");
-  leave.type = "button";
-  leave.id = "online-room-leave";
-  leave.disabled = !ONLINE.data.writable;
-  leave.addEventListener("click", () => onlineCommand(ONLINE_COMMAND.roomLeave, { room: room.id }));
-  actions.appendChild(leave);
-  // Actions sit directly under the board so resign/leave never fall below the fold.
-  body.insertBefore(actions, grid);
-
-  if (ONLINE.roomError) {
-    const err = el("p", "id-err", ONLINE.roomError);
-    err.id = "online-room-agent-err";
-    err.setAttribute("role", "alert");
-    body.appendChild(err);
-  } else if (waiting) {
-    body.appendChild(el("p", "identity-note", "准备后由房主开局；AI 队友只进这间等待中的房间。"));
-  }
-  restoreRoomUi(body, room.id);
 }
 
 /** 这把椅子是不是本机 AI 坐着（按 identity_id，不按昵称）。 */
@@ -3426,7 +3512,7 @@ async function submitRendererMove(move) {
   }
   ONLINE.moveBusy = true;
   ONLINE.roomError = "";
-  updateBoard();
+  syncBoard();
   try {
     const result = await onlineCommand(ONLINE_COMMAND.roomAction, { room: room.id, payload });
     if (!result.ok) {
@@ -3438,7 +3524,7 @@ async function submitRendererMove(move) {
     }
   } finally {
     ONLINE.moveBusy = false;
-    updateBoard();
+    syncBoard();
     renderOnline();
   }
 }
@@ -3778,6 +3864,9 @@ function renderOnline() {
   // 否则阅读位置会被量成 0、未读也被误标已读。回到在线 tab 会补一次渲染。
   const panel = $("panel-online");
   if (panel && panel.classList.contains("hidden")) {
+    // 切到「本地棋桌」时大厅 DOM 只是隐藏：停掉缓存中的语音，避免后台继续出声。
+    ONLINE.hallView = "";
+    disposeLobbyMedia();
     syncOnlineTab();
     return;
   }
@@ -3795,6 +3884,8 @@ function renderOnline() {
   const draft = captureOnlineDraft();
   captureLobbyScroll();
   renderHall();
+  // 房间帧不变时 renderRoom 不再重画：退避到期的补拉必须由轮询这一侧发起。
+  pollMoveLog();
   restoreOnlineDraft(draft);
   restoreLobbyScroll();
   updateChatJump();
@@ -3845,22 +3936,6 @@ async function onlineCommand(type, { room = "", payload } = {}) {
   }
 }
 
-async function sendChat(input, type, room = "") {
-  const text = String(input.value || "").trim();
-  if (!text) return;
-  input.value = "";
-  ONLINE.roomDraft = "";
-  const session = onlineSession;
-  const revision = ++lobbyComposeRevision;
-  const result = await onlineCommand(type, { room, payload: { text } });
-  // 发失败把话放回去：只恢复当前会话里没被重新编辑/重发过的草稿，
-  // 旧输入框可能已被轮询重建，绝不回读它。
-  if (!result.ok && session === onlineSession && revision === lobbyComposeRevision) {
-    ONLINE.roomDraft = text;
-    renderOnline();
-  }
-}
-
 /* ---------------- 登录 / 忘记 ---------------- */
 
 function resetOnlineSession() {
@@ -3870,13 +3945,14 @@ function resetOnlineSession() {
   ONLINE.lastApplied = null;
   ONLINE.agentControlBusy = "";
   ONLINE.seatTransferBusy = false;
-  ONLINE.spectateFrame = "";
   ONLINE.agentStart.allow_takeover = true;
   ONLINE.takeoverPermission.clear();
   ONLINE.takeoverDenied.clear();
   ONLINE.takeoverRoom = "";
   ONLINE.unsupported = {}; // 换服/换账号后重新探测能力，不把旧服务端的结论带到新会话
   syncInstallationSeats([]);
+  ONLINE.hallView = "";
+  disposeLobbyMedia();
   resetOnlineChatState();
 }
 

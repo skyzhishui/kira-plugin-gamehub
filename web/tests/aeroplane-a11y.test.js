@@ -217,7 +217,8 @@ test("四席停机坪角标始终是玩家名；战况留在最近战报", () =>
 test("短屏/横屏与单一播报的源码契约只作用于飞行棋", () => {
   const read = (rel) => fs.readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
   const css = read("app.css");
-  const matchJs = read("match.js");
+  // 状态行渲染核心已抽到 shared/match-render.js（本地对局与在线房间共用）
+  const renderJs = read("shared/match-render.js");
   const indexJs = read("games/aeroplane/index.js");
 
   // 短屏：棋盘按可用高度收，并把操作行排到次级信息之前。
@@ -259,9 +260,9 @@ test("短屏/横屏与单一播报的源码契约只作用于飞行棋", () => {
   assert.doesNotMatch(indexJs, /用下方编号按钮/);
 
   // 唯一播报源：飞行棋去掉全局状态行的 aria-live，其它棋种保留。
-  assert.match(matchJs, /if \(aeroplane\) line\.removeAttribute\("aria-live"\)/);
-  assert.match(matchJs, /else if \(!line\.hasAttribute\("aria-live"\)\) line\.setAttribute\("aria-live", "polite"\)/);
+  assert.match(renderJs, /if \(aeroplane\) line\.removeAttribute\("aria-live"\)/);
+  assert.match(renderJs, /else if \(!line\.hasAttribute\("aria-live"\)\) line\.setAttribute\("aria-live", "polite"\)/);
   // 飞行棋参与者对局中隐藏重复的全局回合文案；观战与终局仍保留。
-  assert.match(matchJs, /const aeroDuplicate = aeroplane && participant && !isOver\(match\);/);
-  assert.match(matchJs, /line\.classList\.toggle\("hidden", aeroDuplicate \|\| \(isOver\(match\)/);
+  assert.match(renderJs, /const aeroDuplicate = aeroplane && participant && !isOver\(match\);/);
+  assert.match(renderJs, /line\.classList\.toggle\("hidden", aeroDuplicate \|\| \(isOver\(match\)/);
 });

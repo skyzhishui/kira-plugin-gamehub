@@ -29,6 +29,7 @@ from . import tools as game_tools
 from .host.settings import Settings
 from .host.online_web import OnlineWeb
 from .host.remote_chat import OnlineChat, bypass_game_hooks
+from .host.session import LOBBY_SID
 from .online import OnlineError, OnlineLink
 from .remote_agent import RemoteAgent, RemoteDecision
 
@@ -378,7 +379,6 @@ class GamehubPlugin(BasePlugin):
     @on.im_message(priority=_GROUP_ROUTE_PRIORITY)
     async def route_game_group(self, event):
         from .host.group_chat import route_group_message
-        from .host.session import LOBBY_SID
 
         if str(event.session) == LOBBY_SID:
             self._online_chat.fence_lobby_event(event)
@@ -399,7 +399,10 @@ class GamehubPlugin(BasePlugin):
 
     @on.llm_request(priority=Priority.MEDIUM)
     async def inject_game_context(self, event, request, tag_set=None):
-        """Inject the board block and request-scoped turn tools."""
+        """Inject request-scoped room tools or online lobby generation tags."""
+        if str(getattr(event, "sid", "") or "") == LOBBY_SID and tag_set is not None:
+            await self._online_chat.register_lobby_media_tags(event, tag_set)
+            return
         if bypass_game_hooks(event):
             return
         from .host.prompt import hook_scope, inject_into_request
@@ -509,13 +512,13 @@ class GamehubPlugin(BasePlugin):
     async def record_window_reply(self, event, action=None, result=None, *args, **kwargs):
         """Mirror one delivered host reply into its match's chat window.
 
-        ``ON_MESSAGE_SENT`` fires after each text delivery with the trigger
+        ``ON_MESSAGE_SENT`` fires after each message delivery with the trigger
         batch, so the reply's match comes from the trigger itself (explicit
         ``extra["match_id"]``), never from ambient or sole-room state. A batch
         whose triggers are unscoped, or span two matches, writes nothing.
         """
         from .host.group_chat import trigger_match_id
-        from .host.session import GAME_SID, LOBBY_SID
+        from .host.session import GAME_SID
 
         if str(getattr(event, "sid", "") or "") not in (GAME_SID, LOBBY_SID):
             return
@@ -796,6 +799,27 @@ class GamehubPlugin(BasePlugin):
 
             raise HTTPException(status_code=404, detail="宿主没有自拍参考图")
         return FileResponse(str(path))
+
+    @register.api(method="GET", path="/chat-media/{media_ref}")
+    async def api_chat_media(self, media_ref: str):
+        """Serve one archived chat attachment (plugin data dir only).
+
+        The path segment must be the SHA-256 name produced by ``host.media``;
+        anything else (separators, dots, uppercase, wrong length) is a 404 and
+        never reaches the filesystem. Auth is the plugin page's usual
+        ``require_auth`` (Bearer header or the same-origin ``kira_token``
+        cookie the iframe's <img>/<audio> subresources carry).
+        """
+        from fastapi import HTTPException
+        from fastapi.responses import FileResponse
+
+        from .host.media import chat_media_file
+
+        found = chat_media_file(self, media_ref)
+        if found is None:
+            raise HTTPException(status_code=404, detail="媒体不存在")
+        path, media_type, headers = found
+        return FileResponse(str(path), media_type=media_type, headers=headers)
 
     @register.api(method="GET", path="/chat")
     async def api_chat_history(self, limit: int = 100, match_id: str | None = None):

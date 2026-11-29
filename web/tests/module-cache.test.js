@@ -7,19 +7,41 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
     "index.html": ["./hub.js"],
     "match.html": ["./match.js"],
     "hub.js": ["./shared/api.js", "./shared/chat.js", "./online-hub.js", "./games/registry.js"],
-    "match.js": ["./chat-panel.js", "./shared/api.js", "./shared/chat.js", "./shared/spectator.js"],
+    "match.js": ["./chat-panel.js", "./shared/api.js", "./shared/chat.js", "./shared/spectator.js", "./shared/match-render.js"],
     "chat-panel.js": ["./shared/api.js", "./shared/spectator.js"],
     "shared/api.js": ["./spectator.js"],
     "shared/chat.js": ["./api.js"],
-    "online-hub.js": ["./shared/api.js", "./shared/online-core.js", "./games/registry.js"],
-    "shared/online-core.js": ["./online.js", "./online.js"],
+    "shared/match-render.js": ["./mode.js", "../games/registry.js", "../games/doudizhu/table.js"],
+    "online-room.js": ["./shared/online-core.js", "./shared/kira-media.js", "./lobby-media.js", "./shared/match-render.js"],
+    "online-hub.js": [
+      "./shared/api.js", "./shared/online-core.js",
+      // 棋盘模块改由共享渲染核心统一挂载：registry 的入口在 shared/match-render.js。
+      "./shared/match-render.js", "./chat-panel.js", "./online-room.js",
+    ],
+    "shared/online-core.js": ["./online.js", "./online.js", "./online.js"],
   };
   const minimumRevisions = new Map([
-    ["index.html → ./hub.js", 34],
-    ["hub.js → ./online-hub.js", 34],
-    ["online-hub.js → ./shared/online-core.js", 18],
-    ["shared/online-core.js → ./online.js", 18],
-    ["match.html → ./match.js", 34],
+    ["index.html → ./hub.js", 50],
+    ["hub.js → ./online-hub.js", 50],
+    ["online-hub.js → ./shared/online-core.js", 35],
+    ["online-hub.js → ./chat-panel.js", 21],
+    ["online-hub.js → ./online-room.js", 2],
+    ["online-hub.js → ./shared/match-render.js", 19],
+    ["online-room.js → ./shared/match-render.js", 19],
+    ["online-room.js → ./shared/online-core.js", 35],
+    // kira-media 是插件自己的附件层（§1 起），与共享 k18 组分开计版本。
+    ["online-room.js → ./shared/kira-media.js", 1],
+    ["online-room.js → ./lobby-media.js", 35],
+    ["shared/match-render.js → ../games/doudizhu/table.js", 17],
+    ["shared/match-render.js → ../games/registry.js", 17],
+    ["shared/match-render.js → ./mode.js", 18],
+    ["shared/online-core.js → ./online.js", 35],
+    ["match.html → ./match.js", 50],
+    // Both importers must bypass the pre-k21 media-only WS replay behavior.
+    ["match.js → ./chat-panel.js", 21],
+    // The rendered core moved to shared/match-render.js: match.js must bypass any
+    // pre-k19 copy of it, and the module graph must keep one mode.js instance.
+    ["match.js → ./shared/match-render.js", 19],
     // The registry itself gained a revision: every page that imports it must
     // bypass the pre-k17 copy, or old module URLs (uno?v=3 / doudizhu?v=k16)
     // keep loading from the browser cache after an upgrade.

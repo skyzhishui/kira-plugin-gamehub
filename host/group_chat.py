@@ -30,8 +30,9 @@ def _build_event(
     if adapter is None:
         raise RuntimeError("Game Hub adapter is unavailable")
     now = int(time.time())
+    supported = ["text", "at", "reply", "img", "record", "sticker"] if group_id == "lobby" else ["text"]
     return KiraMessageEvent(
-        adapter=adapter.info, supported_elements=["text", "at", "reply"] if group_id == "lobby" else ["text"], timestamp=now,
+        adapter=adapter.info, supported_elements=supported, timestamp=now,
         message=KiraIMMessage(
             message_id=message_id or uuid.uuid4().hex, self_id=self_id, timestamp=now,
             sender=User(user_id=uid, nickname=name),
