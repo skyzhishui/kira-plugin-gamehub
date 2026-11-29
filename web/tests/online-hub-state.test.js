@@ -47,6 +47,7 @@ async function setup(t) {
   const nodes = { online: card, "panel-online": panel };
   const document = {
     body: element(), createElement: element,
+    createTextNode: (textContent) => ({ textContent }),
     getElementById: (id) => nodes[id] ?? null,
     querySelector: (selector) => ["#online-lobby .compose-input", "#online-lobby .online-compose input"].includes(selector)
       ? nodes.composer ?? null : null,
@@ -422,6 +423,40 @@ test("room seat avatars pass an allowed URL to the shared renderer and fall back
   const src = "https://lobby.example/v1/lobby/avatar/agent";
   assert.deepEqual(avatar(src), { src, agent: true });
   assert.deepEqual(avatar("https://untrusted.example/avatar.png"), { fallback: true, agent: true });
+});
+
+test("polling refreshes a delegated opponent card and pause status without a board version change", async (t) => {
+  const { ONLINE, renderRoom } = await setup(t);
+  const slot = globalThis.document.createElement("div");
+  const initial = {
+    id: room, kind: "uno", status: "playing", version: 3, seq: 5, seat: 0,
+    viewerRole: "player", participants: [], chat: [],
+    turn: { seat: 1, turnId: 1, phase: "active" },
+    seats: [
+      { seat: 0, occupied: true, person: { kind: "human", display: "Me" } },
+      { seat: 1, occupied: true, person: { kind: "human", display: "Opponent" } },
+    ],
+  };
+  ONLINE.data = { room: initial, writable: true, profiles: { agent: null } };
+  ONLINE.moveRoom = room;
+  renderRoom(slot, initial);
+  const shell = ONLINE.roomShell;
+  const delegateLabel = () => shell.actionRow.children.find((node) => node.id === "online-delegate").textContent;
+  assert.equal(delegateLabel(), "让AI 队友代出");
+
+  renderRoom(slot, { ...initial, seq: 6, turn: { ...initial.turn, phase: "grace" } });
+  assert.equal(shell.room, initial, "non-visible changes do not repaint the room");
+
+  const next = { ...initial, seq: 7, turn: { ...initial.turn, phase: "paused" }, seats: [
+    initial.seats[0], { ...initial.seats[1], driver: { kind: "agent", display: "Driver" } },
+  ] };
+  const delegated = { ...next, turn: initial.turn };
+  renderRoom(slot, delegated);
+  assert.equal(ONLINE.roomShell, shell);
+  assert.equal(shell.seatsHost.children.at(-1).dataset.identity, "agent");
+
+  renderRoom(slot, next);
+  assert.equal(shell.statusLine.textContent, "回合已暂停，等房主处理");
 });
 
 test("房间壳跨轮询复用：聊天面板与输入框不被重绘，新消息只追加", async (t) => {

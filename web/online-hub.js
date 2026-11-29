@@ -22,7 +22,7 @@ import { toast } from "./shared/toast.js";
 import { GAME_NAMES } from "./shared/matches.js?v=k18";
 import { confettiBurst } from "./shared/confetti.js";
 // 在线房间与本地对局页共用同一套渲染核心与聊天面板。
-import { createMatchRender, turnVerb } from "./shared/match-render.js?v=k19";
+import { createMatchRender, delegateWord, turnVerb } from "./shared/match-render.js?v=k19";
 import { createChatPanel } from "./chat-panel.js?v=k21";
 import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
 import {
@@ -38,7 +38,7 @@ import {
   roomSeatChips,
   roomStatusOverride,
   settledText,
-} from "./online-room.js?v=k5";
+} from "./online-room.js?v=k6";
 import {
   BOARD_KINDS,
   MAX_CHAT_MENTIONS,
@@ -77,7 +77,7 @@ import {
   shortUid,
   stateLabel,
   waitingReadiness,
-} from "./shared/online-core.js?v=k39";
+} from "./shared/online-core.js?v=k40";
 
 const $ = (id) => document.getElementById(id);
 
@@ -2212,7 +2212,7 @@ function renderHall() {
       if (people) bits.push(`${people} 人在房间里`);
       if (shown.seat !== null) bits.push(`你的座位 ${shown.seat + 1}`);
     }
-    if (shown.delegate) bits.push(`${agentName()}代下`);
+    if (shown.delegate) bits.push(`${agentName()}${delegateWord(shown)}`);
     count.textContent = bits.filter(Boolean).join(" · ");
     count.classList.toggle("hidden", !bits.filter(Boolean).length);
 
@@ -2589,8 +2589,7 @@ function roomShellKey(room, watch) {
   return `${room.id}:${room.kind}:${watch ? "watch" : "play"}`;
 }
 
-/** 座位头像：只认同源/同一在线服务器基址的权威地址；失败/缺失走首字占位。
- * 绝不借用插件自己的 agent-avatar（那是本机对局页的口径）。 */
+// Use the displayed seat's public profile, not the local match page's agent avatar.
 function roomSeatAvatar({ seat }) {
   const person = seat && seat.person;
   if (!person) return null;
@@ -2701,10 +2700,8 @@ function buildRoomShell({ slot, room, watch }) {
     avatars: roomSeatAvatar,
     // 在线房间不写「对手/陪练」：座位身份由头像与在线昵称承担。
     kindLabelOf: () => "",
-    // 在线房间的 AI 座位是在线 agent（头像/边框口径同「对手位」），不是宿主人设。
-    identityOf: ({ seat }) => (seat && seat.person
-      ? (seat.person.kind === "agent" ? "agent" : "human")
-      : (seat && seat.kind === "ai" ? "agent" : "human")),
+    // roomMatch classifies the displayed profile, not the raw chair owner.
+    identityOf: ({ seat }) => (seat && seat.kind === "ai" ? "agent" : "human"),
     extraChipsOf: (ctx) => roomSeatChips(shell.room)(ctx),
     statusOf: () => roomStatusOverride(shell.room),
     logLimit: ROOM_LOG_LIMIT,
@@ -3069,10 +3066,11 @@ function renderRoomActions(row, room, ctx) {
     // 这一席交给本机 AI 代下 / 收回（P5）：服务端按 chair_epoch 复核。
     if (room.viewerRole === "player" && room.seat !== null) {
       const delegated = room.delegate === true;
+      const word = delegateWord(room);
       row.appendChild(roomActionButton({
         label: ONLINE.delegateBusy
           ? "提交中…"
-          : delegated ? `停止${agentName()}代下` : `让${agentName()}代下`,
+          : delegated ? `停止${agentName()}${word}` : `让${agentName()}${word}`,
         cls: `ghost online-delegate${delegated ? " on" : ""}`,
         id: "online-delegate",
         pressed: delegated,
@@ -3211,6 +3209,11 @@ function syncBoard() {
 function roomUiKey(room) {
   return [
     roomFrameKey(room),
+    // Only the paused phase changes Kira's visible status line.
+    room.turn?.phase === "paused" ? "paused" : "",
+    // Delegation can change the visible opponent card without advancing the board version.
+    JSON.stringify(room.seats.map(({ seat, driver }) => seat !== room.seat && driver
+      ? [driver.kind, driver.display, driver.avatar_url] : null)),
     ONLINE.roomError,
     ONLINE.data && ONLINE.data.writable ? "w" : "ro",
     watching(room) ? "watch" : "play",
