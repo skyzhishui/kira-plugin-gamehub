@@ -119,24 +119,31 @@ test("挑选区占满 8 个时，手打 @ 不再往里塞（合并后仍是 8 �
     display: `P${i}`,
   }));
   const text = many.map((person) => `@${person.display}`).join(" ");
-  // 挑选区先拿了 8 个：手打区只剩 0 个名额，全部解析出来会被 chatPayload 截掉。
+  // 与页面的合并链同款：完整名册解析 → 剔掉已挑选 → 切剩余名额。
+  const takeTyped = (roster, picked) => {
+    const ids = new Set(picked.map((item) => item.identity_id));
+    return resolveTypedMentions(text, roster)
+      .filter((item) => !ids.has(item.identity_id))
+      .slice(0, Math.max(0, MAX_CHAT_MENTIONS - picked.length));
+  };
+
+  // 挑选区先拿了 8 个：手打区只剩 0 个名额。
   const picked = many.slice(0, 8).map((person) => ({ identity_id: person.identity_id }));
-  const typed = resolveTypedMentions(text, many, { limit: MAX_CHAT_MENTIONS - picked.length });
-  assert.deepEqual(typed, []);
+  const typed = takeTyped(many, picked);
+  assert.deepEqual(typed, [], "名额为 0 时手打区一个都不留");
   const merged = [...picked, ...typed];
   const body = chatPayload({ text, mentions: merged });
   assert.equal(body.mentions.length, 8);
   assert.deepEqual(body.mentions.map((item) => item.identity_id), picked.map((item) => item.identity_id));
 
-  // 对照：不传 limit 时它自己也能到 8，说明名额是唯一的上限来源。
+  // 对照：解析本身能到 8，说明名额只在合并阶段起作用。
   assert.equal(resolveTypedMentions(text, many).length, MAX_CHAT_MENTIONS);
 
   // 挑选区 6 个（P6..P11）+ 手打只剩 2 个名额（正文里的 P0/P1）：合并后正好 8。
   const pickedSix = many.slice(6, 12).map((person) => ({ identity_id: person.identity_id }));
-  const typedTwo = resolveTypedMentions(text, many, { limit: MAX_CHAT_MENTIONS - pickedSix.length });
+  const typedTwo = takeTyped(many, pickedSix);
   assert.deepEqual(typedTwo.map((item) => item.identity_id), ["id_p0_x", "id_p1_x"]);
-  const pickedSixIds = new Set(pickedSix.map((item) => item.identity_id));
-  const mergedTwo = [...pickedSix, ...typedTwo.filter((item) => !pickedSixIds.has(item.identity_id))];
+  const mergedTwo = [...pickedSix, ...typedTwo];
   assert.equal(mergedTwo.length, MAX_CHAT_MENTIONS);
   assert.equal(chatPayload({ text, mentions: mergedTwo }).mentions.length, MAX_CHAT_MENTIONS);
 });
@@ -146,17 +153,22 @@ test("发送路径确实把 resolveTypedMentions 的并集交给 chatPayload", (
     ? "online-hub.js"
     : "hub.js";
   const src = readFileSync(new URL(`../${controller}`, import.meta.url), "utf8");
+  const start = src.indexOf("async function sendLobbyChat");
+  assert.ok(start > 0, "找不到 sendLobbyChat");
+  const body = src.slice(start, src.indexOf("\n}\n", start));
+
   assert.match(src, /const roster = lobbyPeople\(\);/);
-  // 解析输入里先剔掉挑选过的人：名额不会被重复的人占掉（否则后面的 @ 被静默丢弃）。
-  assert.match(src, /const pickedIds = new Set\(picked\.map\(\(m\) => m\.identity_id\)\);/);
-  assert.match(src, /roster\.filter\(\s*\(person\)\s*=>\s*!pickedIds\.has\(person\.identity_id\)\s*\)/);
-  // 手打区只能拿剩下的名额：合并后不可能超服务端上限。
-  assert.match(src, /\{\s*limit:\s*MAX_CHAT_MENTIONS\s*-\s*picked\.length\s*\}/);
-  assert.match(src, /resolveTypedMentions\(\s*text,\s*roster\.filter\([\s\S]{0,120}?\),\s*\{\s*limit:/);
+  // 解析必须用完整名册：先剔人会让重名/重尾的歧义凭空消失（@同名 会落到另一位）。
+  assert.match(body, /resolveTypedMentions\(text, roster\)/);
+  assert.doesNotMatch(body, /roster\.filter\(/, "别再把名册预先过滤一遍");
+  // 名额在合并阶段算：先剔掉已挑选的人，再切剩余名额。
+  assert.match(body, /const pickedIds = new Set\(picked\.map\(\(m\) => m\.identity_id\)\);/);
+  assert.match(body, /\.filter\(\(m\) => !pickedIds\.has\(m\.identity_id\)\)/);
+  assert.match(body, /\.slice\(0, Math\.max\(0, MAX_CHAT_MENTIONS - picked\.length\)\)/);
   assert.match(src, /import \{[^}]*MAX_CHAT_MENTIONS[^}]*\}/);
-  // 合并时不再二次过滤：真去重已经在解析输入里做完，事后 filter 会再吃掉名额。
-  assert.match(src, /const mentions = \[\.\.\.picked, \.\.\.typed\];/);
-  assert.doesNotMatch(src, /typed\.filter\(/);
+  assert.match(body, /const mentions = \[\.\.\.picked, \.\.\.typed\];/);
+  // typed 只出现两次（声明 + 原样并进 mentions）：链外再 filter/slice 会偷偷再丢人。
+  assert.equal(body.match(/\btyped\b/g).length, 2, "typed 不该在合并链之外被二次过滤/截断");
   assert.match(src, /chatPayload\(\{ text, mentions, quote \}\)/);
 });
 
@@ -180,6 +192,15 @@ test("重名的长昵称不退回短昵称：@小林美 不解析，@小林 仍�
 });
 
 test("名额在去重之后才分配：挑选过的人不占手打名额，后面的 @ 不会被静默丢掉", () => {
+  // 页面现在的合并链：完整名册解析 → 剔掉已挑选 → 切剩余名额。
+  const merge = (text, roster, picked) => {
+    const pickedIds = new Set(picked.map((item) => item.identity_id));
+    const typed = resolveTypedMentions(text, roster)
+      .filter((m) => !pickedIds.has(m.identity_id))
+      .slice(0, Math.max(0, MAX_CHAT_MENTIONS - picked.length));
+    return { typed, mentions: [...picked, ...typed] };
+  };
+
   // 正文先提到一个已在挑选区的人（Alice），后面才是两个没挑过的人（Gina/Hank）。
   const people = ["Alice", "Bob", "Carol", "Dave", "Eve", "Fay", "Gina", "Hank"]
     .map((display, index) => ({ identity_id: `id_${display.toLowerCase()}_${index}`, display }));
@@ -189,23 +210,41 @@ test("名额在去重之后才分配：挑选过的人不占手打名额，后�
   const text = "@Alice @Gina @Hank";
   const quota = MAX_CHAT_MENTIONS - picked.length;
 
-  // 页面现在的顺序：先剔掉挑选过的人，再按剩余名额解析 → 两个新人都拿到名额。
-  const typed = resolveTypedMentions(
-    text,
-    people.filter((person) => !pickedIds.has(person.identity_id)),
-    { limit: quota },
-  );
+  const { typed, mentions } = merge(text, people, picked);
   assert.deepEqual(typed.map((item) => item.identity_id), [idOf("Gina"), idOf("Hank")],
     "Gina / Hank 都该存活（正文里还带着 @，不能只带一半）");
-  const mentions = [...picked, ...typed];
   assert.equal(mentions.length, MAX_CHAT_MENTIONS);
   assert.equal(chatPayload({ text, mentions }).mentions.length, MAX_CHAT_MENTIONS);
 
-  // 对照：先按名额解析再去重（旧顺序）会把名额浪费在已挑选的 Alice 上，Hank 静默消失。
-  const legacy = resolveTypedMentions(text, people, { limit: quota });
-  const legacyMerged = [...picked, ...legacy.filter((item) => !pickedIds.has(item.identity_id))];
-  assert.equal(legacyMerged.length, MAX_CHAT_MENTIONS - 1, "旧顺序少一个人，正是被静默丢掉的那位");
-  assert.ok(!legacyMerged.some((item) => item.identity_id === idOf("Hank")), "对照里丢的确实是 Hank");
+  // 对照一：名额放在解析里（在去重之前切）会把名额浪费在已挑选的 Alice 上，Hank 静默消失。
+  const quotaFirst = resolveTypedMentions(text, people, { limit: quota })
+    .filter((item) => !pickedIds.has(item.identity_id));
+  const quotaFirstMerged = [...picked, ...quotaFirst];
+  assert.equal(quotaFirstMerged.length, MAX_CHAT_MENTIONS - 1, "先切名额会少一个人");
+  assert.ok(!quotaFirstMerged.some((item) => item.identity_id === idOf("Hank")), "丢的确实是 Hank");
+});
+
+test("重名的人有一个已在挑选区：@同名 不会落到另一位（歧义不能被预先过滤掉）", () => {
+  // 评审场景：两个人同名，其中一个已经被选择器挑过。
+  const twinPicked = { identity_id: "id_twin_0002", display: "同名" };
+  const twinOther = { identity_id: "id_twin_0003", display: "同名" };
+  const people = [twinPicked, twinOther, { identity_id: "id_agent_7f3a", display: "Nori" }];
+  const picked = [{ identity_id: twinPicked.identity_id }];
+  const pickedIds = new Set(picked.map((item) => item.identity_id));
+  const text = "@同名 你好";
+
+  // 页面的合并链：完整名册解析（@同名 本来就不唯一）→ 剔掉已挑选 → 切名额。
+  const typed = resolveTypedMentions(text, people)
+    .filter((m) => !pickedIds.has(m.identity_id))
+    .slice(0, Math.max(0, MAX_CHAT_MENTIONS - picked.length));
+  assert.deepEqual(typed, [], "@同名 歧义时一个都不解析，不能落到另一位同名的人");
+  const mentions = [...picked, ...typed];
+  assert.deepEqual(mentions, [{ identity_id: twinPicked.identity_id }], "只保留挑选区那一位");
+  assert.equal(chatPayload({ text, mentions }).mentions.length, 1);
+
+  // 对照：先把已挑选的人从名册里剔掉再解析，歧义就凭空消失了，@同名 会落到另一位。
+  const legacy = resolveTypedMentions(text, people.filter((person) => !pickedIds.has(person.identity_id)));
+  assert.deepEqual(legacy, [{ identity_id: twinOther.identity_id }], "旧顺序会多 ping 一个同名的人");
 });
 test("大小写映射会改长度的提及之后，后续 @ 仍能解析（消费游标不混用原文下标）", () => {
   const people = [

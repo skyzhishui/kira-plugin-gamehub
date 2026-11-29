@@ -889,32 +889,6 @@ function lobbyChatColumn(events) {
   expand.addEventListener("click", toggleLobbyChatSheet);
   head.appendChild(expand);
   col.appendChild(head);
-  // 放大态是视觉模态：Esc 还原，Tab 在面板内循环（背景的「加入」等按钮不该被激活）。
-  // 输入框自己拦掉的 Esc（关 @ 候选）已经 preventDefault，不再顺手关面板。
-  col.addEventListener("keydown", (e) => {
-    if (!ONLINE.chatExpanded) return;
-    if (e.key === "Escape") {
-      if (e.defaultPrevented) return;
-      e.preventDefault();
-      closeLobbyChatSheet();
-      return;
-    }
-    if (e.key !== "Tab") return;
-    const items = [...col.querySelectorAll(
-      "button, input, textarea, select, a[href], [tabindex]:not([tabindex='-1'])",
-    )].filter((node) => !node.disabled && node.getClientRects().length);
-    if (!items.length) return;
-    const first = items[0];
-    const last = items[items.length - 1];
-    if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault();
-      first.focus();
-    }
-  });
-
   const people = lobbyPeople();
   const lines = Array.isArray(events) ? events : [];
   const bySeq = new Map();
@@ -1148,6 +1122,40 @@ function bindLobbyChatSheet() {
   const onWidth = () => { if (ONLINE.chatExpanded) applyLobbyChatSheet(); };
   if (typeof mq.addEventListener === "function") mq.addEventListener("change", onWidth);
   else if (typeof mq.addListener === "function") mq.addListener(onWidth);
+  // 面板会被轮询重建，按键只能绑在 document 上：绑在列节点时，重建后焦点落回
+  // body，Esc/Tab 都收不到，模态语义（role=dialog + aria-modal）就破了。
+  // 输入框自己拦掉的 Esc（关 @ 候选）已经 preventDefault，不再顺手关面板。
+  document.addEventListener("keydown", (e) => {
+    if (!ONLINE.chatExpanded) return;
+    if (e.key === "Escape") {
+      if (e.defaultPrevented) return;
+      e.preventDefault();
+      closeLobbyChatSheet();
+      return;
+    }
+    if (e.key !== "Tab") return;
+    const col = document.querySelector("#online-lobby .lobby-chat");
+    if (!col) return;
+    const items = [...col.querySelectorAll(
+      "button, input, textarea, select, a[href], [tabindex]:not([tabindex='-1'])",
+    )].filter((node) => !node.disabled && node.getClientRects().length);
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    // 焦点已被重绘甩到面板外：先拉回面板，Tab 不会再掉进背景的「加入」按钮。
+    if (!col.contains(document.activeElement)) {
+      e.preventDefault();
+      first.focus();
+      return;
+    }
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  });
 }
 
 function lobbyComposer() {
@@ -1553,14 +1561,12 @@ async function sendLobbyChat(input) {
   const online = new Set(roster.map((p) => p.identity_id));
   const dropped = ONLINE.lobbyMentions.filter((m) => !online.has(m.identity_id));
   const picked = ONLINE.lobbyMentions.filter((m) => online.has(m.identity_id));
-  // 先剔掉选择器已经点过的人，再按剩余名额解析：否则名额会被重复的人占掉，
-  // 排在后面的手打 @ 拿不到名额、被静默丢弃（正文里还带着 @，对方却收不到）。
+  // 解析必须用**完整名册**：先剔掉已挑选的人会让重名/重尾的歧义凭空消失，
+  // @ 同名的人反而被解析到另一位、白白多 ping 一个人。名额放到合并阶段再算。
   const pickedIds = new Set(picked.map((m) => m.identity_id));
-  const typed = resolveTypedMentions(
-    text,
-    roster.filter((person) => !pickedIds.has(person.identity_id)),
-    { limit: MAX_CHAT_MENTIONS - picked.length },
-  );
+  const typed = resolveTypedMentions(text, roster)
+    .filter((m) => !pickedIds.has(m.identity_id))
+    .slice(0, Math.max(0, MAX_CHAT_MENTIONS - picked.length));
   const mentions = [...picked, ...typed];
   if (dropped.length) toast("有人已离开大厅，已移除对应的 @", "error");
   const quote = ONLINE.lobbyReply;

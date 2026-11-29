@@ -89,6 +89,16 @@ function makeNode(tag = "div", doc = null) {
       node.isConnected = false;
     },
     getClientRects() { return node.visible ? [{ width: 390, height: 640 }] : []; },
+    contains(other) {
+      if (!other) return false;
+      if (other === node) return true;
+      for (const child of node.children || []) {
+        if (child === other) return true;
+        if (child && typeof child.contains === "function" && child.contains(other)) return true;
+      }
+      return false;
+    },
+
     querySelector(selector) {
       if (selector.startsWith(".")) return byClass(node, selector.slice(1));
       if (selector.startsWith("#")) return byId(node, selector.slice(1));
@@ -215,6 +225,9 @@ function harness({ narrow = true, vvHeight = 640 } = {}) {
     if (selector.startsWith(".")) return byClass(body, selector.slice(1));
     return null;
   };
+  /* document 上注册的监听：Esc / Tab 现在绑在这里（聊天列会被轮询重建，
+   * 绑在节点上时重建后焦点回到 body，按键就收不到了）。 */
+  const docHandlers = new Map();
   const document = {
     hidden: false,
     documentElement: docNode,
@@ -225,8 +238,11 @@ function harness({ narrow = true, vvHeight = 640 } = {}) {
     getElementById: (id) => byIdMap.get(id) || null,
     querySelector: resolve,
     querySelectorAll: () => [],
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type, fn) {
+      if (!docHandlers.has(type)) docHandlers.set(type, new Set());
+      docHandlers.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { docHandlers.get(type)?.delete(fn); },
   };
   for (const id of ["tab-local", "tab-online", "panel-local", "panel-online"]) byIdMap.set(id, makeNode("div"));
 
@@ -248,6 +264,12 @@ function harness({ narrow = true, vvHeight = 640 } = {}) {
     window,
     visualViewport,
     mediaQuery,
+    /* 把事件派发给 document 上的监听（Esc / Tab 走这条路）。 */
+    fireDocument(type, payload = {}) {
+      for (const fn of [...(docHandlers.get(type) || [])]) fn(payload);
+      return payload;
+    },
+    documentListenerCount(type) { return docHandlers.get(type)?.size ?? 0; },
     setColumn(node) { column = node; },
     setNarrow(value) { narrowMode = !!value; },
     column: () => column,
@@ -497,6 +519,7 @@ test("跨断点改宽度：展开态不丢，窄屏才写高度，回到桌面�
 
 test("打开后焦点进输入框，Esc 还原并把焦点还回按钮", () => {
   const h = harness({ narrow: false });
+  h.bindLobbyChatSheet(); // Esc 绑在 document 上：不 bind 就没有这条路径
   h.ONLINE.data = { writable: true, lobby: { roster: [] }, profiles: {} }; // 可写才有能聚焦的输入框
   const column = h.build([line(1, noon(0))]);
   const button = h.button(column);
@@ -506,14 +529,15 @@ test("打开后焦点进输入框，Esc 还原并把焦点还回按钮", () => {
 
   button.fire("click");
   assert.equal(input.focused, true, "桌面开面板后焦点在输入框里");
+  assert.equal(h.document.activeElement, input, "焦点同时在 document.activeElement 上");
   assert.equal(button.focused, undefined);
 
   // 输入框自己拦掉的 Esc（关 @ 候选，已经 preventDefault）不连带关面板。
-  column.fire("keydown", { key: "Escape", defaultPrevented: true, preventDefault() {} });
+  h.fireDocument("keydown", { key: "Escape", defaultPrevented: true, preventDefault() {} });
   assert.equal(h.ONLINE.chatExpanded, true, "被输入框消费掉的 Esc 不该关面板");
 
   const prevented = [];
-  column.fire("keydown", {
+  h.fireDocument("keydown", {
     key: "Escape",
     defaultPrevented: false,
     preventDefault() { prevented.push("esc"); },
@@ -562,6 +586,7 @@ test("遮罩：放大时挂在 body 上，点它还原，收起后不留节点",
 
 test("放大态是对话框：role / aria-modal 随开合加上与摘掉", () => {
   const h = harness({ narrow: false });
+  h.bindLobbyChatSheet(); // Esc 绑在 document 上
   const column = h.build([line(1, noon(0))]);
   h.applyLobbyChatSheet();
   assert.equal(column.attrs.role, undefined, "收起时不是对话框");
@@ -586,16 +611,17 @@ test("放大态是对话框：role / aria-modal 随开合加上与摘掉", () =>
   assert.equal(second.attrs["aria-modal"], undefined);
   assert.equal(second.classList.contains("is-expanded"), false);
 
-  // Esc 关掉也一样摘干净。
+  // Esc 关掉也一样摘干净（Esc 绑在 document 上）。
   h.button(second).fire("click");
   assert.equal(second.attrs["aria-modal"], "true");
-  second.fire("keydown", { key: "Escape", defaultPrevented: false, preventDefault() {} });
+  h.fireDocument("keydown", { key: "Escape", defaultPrevented: false, preventDefault() {} });
   assert.equal(second.attrs.role, undefined);
   assert.equal(second.attrs["aria-modal"], undefined);
 });
 
 test("放大态 Tab 在面板内循环：末尾 Tab 回开头，开头 Shift+Tab 到末尾", () => {
   const h = harness({ narrow: false });
+  h.bindLobbyChatSheet(); // Tab 围栏绑在 document 上
   h.ONLINE.data = { writable: true, lobby: { roster: [] }, profiles: {} }; // 可写才有能聚焦的输入框
   const column = h.build([line(1, noon(0)), line(2, noon(0) + 60)]);
   h.button(column).fire("click");
@@ -610,7 +636,7 @@ test("放大态 Tab 在面板内循环：末尾 Tab 回开头，开头 Shift+Tab
   // 末尾 Tab：拦下来，焦点回开头。
   const forward = [];
   h.document.activeElement = items[items.length - 1];
-  column.fire("keydown", {
+  h.fireDocument("keydown", {
     key: "Tab", shiftKey: false, defaultPrevented: false, preventDefault() { forward.push("tab"); },
   });
   assert.deepEqual(forward, ["tab"], "末尾的 Tab 要被吃掉");
@@ -618,7 +644,7 @@ test("放大态 Tab 在面板内循环：末尾 Tab 回开头，开头 Shift+Tab
 
   // 开头 Shift+Tab：拦下来，焦点跳末尾。
   const backward = [];
-  column.fire("keydown", {
+  h.fireDocument("keydown", {
     key: "Tab", shiftKey: true, defaultPrevented: false, preventDefault() { backward.push("back"); },
   });
   assert.deepEqual(backward, ["back"], "开头的 Shift+Tab 要被吃掉");
@@ -627,7 +653,7 @@ test("放大态 Tab 在面板内循环：末尾 Tab 回开头，开头 Shift+Tab
   // 中间的焦点不拦：浏览器自己往下走。
   const middle = [];
   h.document.activeElement = items[1];
-  column.fire("keydown", {
+  h.fireDocument("keydown", {
     key: "Tab", shiftKey: false, defaultPrevented: false, preventDefault() { middle.push("tab"); },
   });
   assert.deepEqual(middle, [], "中间元素之间的 Tab 不该被拦");
@@ -638,7 +664,7 @@ test("放大态 Tab 在面板内循环：末尾 Tab 回开头，开头 Shift+Tab
   last.visible = false;
   const hiddenEnd = [];
   h.document.activeElement = items[items.length - 2];
-  column.fire("keydown", {
+  h.fireDocument("keydown", {
     key: "Tab", shiftKey: false, defaultPrevented: false, preventDefault() { hiddenEnd.push("tab"); },
   });
   assert.deepEqual(hiddenEnd, ["tab"], "隐藏的发送按钮不算最后一个");
@@ -649,12 +675,52 @@ test("放大态 Tab 在面板内循环：末尾 Tab 回开头，开头 Shift+Tab
   h.button(column).fire("click");
   const closed = [];
   h.document.activeElement = last;
-  column.fire("keydown", {
+  h.fireDocument("keydown", {
     key: "Tab", shiftKey: false, defaultPrevented: false, preventDefault() { closed.push("tab"); },
   });
   assert.deepEqual(closed, [], "没放大时 Tab 不该被拦");
 });
 
+test("重绘后焦点掉到 body：Esc 仍能关，Tab 把焦点拉回面板（监听不跟着节点走）", () => {
+  const h = harness({ narrow: false });
+  h.bindLobbyChatSheet();
+  h.ONLINE.data = { writable: true, lobby: { roster: [] }, profiles: {} };
+  const first = h.build([line(1, noon(0))]);
+  h.button(first).fire("click");
+  assert.equal(first.attrs["aria-modal"], "true");
+  assert.equal(h.documentListenerCount("keydown"), 1, "document 上只该有一份 keydown");
+
+  // 模拟一次轮询重绘：新节点 + 同一次 apply；焦点被甩到 body 上（旧实现就是从这儿开始失效）。
+  const second = h.build([line(1, noon(0)), line(2, noon(0) + 60)]);
+  h.applyLobbyChatSheet();
+  h.document.activeElement = h.body;
+  assert.equal(second.attrs["aria-modal"], "true", "重绘后仍是对话框");
+
+  // 旧聊天列不再持有监听：在它上面按 Esc 什么都不该发生。
+  const stale = [];
+  first.fire("keydown", { key: "Escape", defaultPrevented: false, preventDefault() { stale.push("esc"); } });
+  assert.deepEqual(stale, [], "keydown 不该还挂在聊天列节点上");
+  assert.equal(h.ONLINE.chatExpanded, true);
+
+  // Tab：焦点不在面板里 → 先拉回面板第一个可聚焦元素，而不是掉进背景的按钮。
+  const items = h.focusables(second);
+  const pulled = [];
+  h.fireDocument("keydown", {
+    key: "Tab", shiftKey: false, defaultPrevented: false, preventDefault() { pulled.push("tab"); },
+  });
+  assert.deepEqual(pulled, ["tab"], "焦点在面板外时 Tab 要被吃掉");
+  assert.equal(h.document.activeElement, items[0], "焦点被拉回面板第一个元素");
+
+  // Esc：焦点不在面板里也照样能关（这正是把监听挪到 document 的原因）。
+  const closed = [];
+  h.fireDocument("keydown", {
+    key: "Escape", defaultPrevented: false, preventDefault() { closed.push("esc"); },
+  });
+  assert.deepEqual(closed, ["esc"]);
+  assert.equal(h.ONLINE.chatExpanded, false);
+  assert.equal(second.attrs.role, undefined);
+  assert.equal(h.backdrop(), null);
+});
 
 test("软键盘/旋转：视觉视口变了，展开中的面板高度跟着改", () => {
   const h = harness({ narrow: true, vvHeight: 812 });
