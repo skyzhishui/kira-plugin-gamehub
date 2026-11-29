@@ -147,11 +147,65 @@ test("发送路径确实把 resolveTypedMentions 的并集交给 chatPayload", (
     : "hub.js";
   const src = readFileSync(new URL(`../${controller}`, import.meta.url), "utf8");
   assert.match(src, /const roster = lobbyPeople\(\);/);
+  // 解析输入里先剔掉挑选过的人：名额不会被重复的人占掉（否则后面的 @ 被静默丢弃）。
+  assert.match(src, /const pickedIds = new Set\(picked\.map\(\(m\) => m\.identity_id\)\);/);
+  assert.match(src, /roster\.filter\(\s*\(person\)\s*=>\s*!pickedIds\.has\(person\.identity_id\)\s*\)/);
   // 手打区只能拿剩下的名额：合并后不可能超服务端上限。
-  assert.match(src, /resolveTypedMentions\(\s*text,\s*roster,\s*\{\s*limit:\s*MAX_CHAT_MENTIONS\s*-\s*picked\.length\s*\}\s*\)/);
+  assert.match(src, /\{\s*limit:\s*MAX_CHAT_MENTIONS\s*-\s*picked\.length\s*\}/);
+  assert.match(src, /resolveTypedMentions\(\s*text,\s*roster\.filter\([\s\S]{0,120}?\),\s*\{\s*limit:/);
   assert.match(src, /import \{[^}]*MAX_CHAT_MENTIONS[^}]*\}/);
-  assert.match(src, /const mentions = \[\.\.\.picked, \.\.\.typed\.filter/);
+  // 合并时不再二次过滤：真去重已经在解析输入里做完，事后 filter 会再吃掉名额。
+  assert.match(src, /const mentions = \[\.\.\.picked, \.\.\.typed\];/);
+  assert.doesNotMatch(src, /typed\.filter\(/);
   assert.match(src, /chatPayload\(\{ text, mentions, quote \}\)/);
+});
+
+test("重名的长昵称不退回短昵称：@小林美 不解析，@小林 仍是唯一的那位", () => {
+  // 评审给出的原始场景：一个唯一「小林」，两个同名「小林美」。
+  const people = [
+    { identity_id: "id_uniq_0001", display: "小林" },
+    { identity_id: "id_twin_0002", display: "小林美" },
+    { identity_id: "id_twin_0003", display: "小林美" },
+    { identity_id: "id_agent_7f3a", display: "Nori" },
+  ];
+  // 撞名的长昵称宁可这次不解析，也不能落到更短且唯一的前缀上（@ 到错的人）。
+  assert.deepEqual(resolveTypedMentions("@小林美", people), []);
+  assert.deepEqual(resolveTypedMentions("@小林美 你好", people), []);
+  // 短昵称本身唯一，照旧解析。
+  assert.deepEqual(resolveTypedMentions("@小林", people), [{ identity_id: "id_uniq_0001" }]);
+  assert.deepEqual(resolveTypedMentions("@小林 你好", people), [{ identity_id: "id_uniq_0001" }]);
+  // 撞名吞掉自己那一段，后面的 @ 照常解析。
+  assert.deepEqual(resolveTypedMentions("@小林美@Nori", people), [{ identity_id: "id_agent_7f3a" }]);
+  assert.deepEqual(resolveTypedMentions("@小林美 @Nori", people), [{ identity_id: "id_agent_7f3a" }]);
+});
+
+test("名额在去重之后才分配：挑选过的人不占手打名额，后面的 @ 不会被静默丢掉", () => {
+  // 正文先提到一个已在挑选区的人（Alice），后面才是两个没挑过的人（Gina/Hank）。
+  const people = ["Alice", "Bob", "Carol", "Dave", "Eve", "Fay", "Gina", "Hank"]
+    .map((display, index) => ({ identity_id: `id_${display.toLowerCase()}_${index}`, display }));
+  const idOf = (display) => people.find((person) => person.display === display).identity_id;
+  const picked = ["Alice", "Bob", "Carol", "Dave", "Eve", "Fay"].map((display) => ({ identity_id: idOf(display) }));
+  const pickedIds = new Set(picked.map((item) => item.identity_id));
+  const text = "@Alice @Gina @Hank";
+  const quota = MAX_CHAT_MENTIONS - picked.length;
+
+  // 页面现在的顺序：先剔掉挑选过的人，再按剩余名额解析 → 两个新人都拿到名额。
+  const typed = resolveTypedMentions(
+    text,
+    people.filter((person) => !pickedIds.has(person.identity_id)),
+    { limit: quota },
+  );
+  assert.deepEqual(typed.map((item) => item.identity_id), [idOf("Gina"), idOf("Hank")],
+    "Gina / Hank 都该存活（正文里还带着 @，不能只带一半）");
+  const mentions = [...picked, ...typed];
+  assert.equal(mentions.length, MAX_CHAT_MENTIONS);
+  assert.equal(chatPayload({ text, mentions }).mentions.length, MAX_CHAT_MENTIONS);
+
+  // 对照：先按名额解析再去重（旧顺序）会把名额浪费在已挑选的 Alice 上，Hank 静默消失。
+  const legacy = resolveTypedMentions(text, people, { limit: quota });
+  const legacyMerged = [...picked, ...legacy.filter((item) => !pickedIds.has(item.identity_id))];
+  assert.equal(legacyMerged.length, MAX_CHAT_MENTIONS - 1, "旧顺序少一个人，正是被静默丢掉的那位");
+  assert.ok(!legacyMerged.some((item) => item.identity_id === idOf("Hank")), "对照里丢的确实是 Hank");
 });
 test("大小写映射会改长度的提及之后，后续 @ 仍能解析（消费游标不混用原文下标）", () => {
   const people = [

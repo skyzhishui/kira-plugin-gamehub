@@ -38,7 +38,7 @@ import {
   roomSeatChips,
   roomStatusOverride,
   settledText,
-} from "./online-room.js?v=k4";
+} from "./online-room.js?v=k5";
 import {
   BOARD_KINDS,
   MAX_CHAT_MENTIONS,
@@ -77,7 +77,7 @@ import {
   shortUid,
   stateLabel,
   waitingReadiness,
-} from "./shared/online-core.js?v=k38";
+} from "./shared/online-core.js?v=k39";
 
 const $ = (id) => document.getElementById(id);
 
@@ -887,12 +887,30 @@ function lobbyChatColumn(events) {
   expand.addEventListener("click", toggleLobbyChatSheet);
   head.appendChild(expand);
   col.appendChild(head);
-  // Esc 还原：开面板后焦点就在面板里（输入框或按钮），事件从那里冒泡上来。
+  // 放大态是视觉模态：Esc 还原，Tab 在面板内循环（背景的「加入」等按钮不该被激活）。
   // 输入框自己拦掉的 Esc（关 @ 候选）已经 preventDefault，不再顺手关面板。
   col.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape" || e.defaultPrevented || !ONLINE.chatExpanded) return;
-    e.preventDefault();
-    closeLobbyChatSheet();
+    if (!ONLINE.chatExpanded) return;
+    if (e.key === "Escape") {
+      if (e.defaultPrevented) return;
+      e.preventDefault();
+      closeLobbyChatSheet();
+      return;
+    }
+    if (e.key !== "Tab") return;
+    const items = [...col.querySelectorAll(
+      "button, input, textarea, select, a[href], [tabindex]:not([tabindex='-1'])",
+    )].filter((node) => !node.disabled && node.getClientRects().length);
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
   });
 
   const people = lobbyPeople();
@@ -1053,7 +1071,18 @@ function applyLobbyChatSheet() {
   const on = lobbyChatSheetOn();
   if (ONLINE.chatExpanded && !on) ONLINE.chatExpanded = false; // 离开大厅标签/房间接管时收回
   const col = document.querySelector("#online-lobby .lobby-chat");
-  if (col) col.classList.toggle("is-expanded", on);
+  if (col) {
+    col.classList.toggle("is-expanded", on);
+    // 放大态视觉上就是模态：读屏按对话框播报（名字用原有 aria-label），Tab 由
+    // 列上的 keydown 围栏，背景不会被 Tab 进去按 Enter。
+    if (on) {
+      col.setAttribute("role", "dialog");
+      col.setAttribute("aria-modal", "true");
+    } else {
+      col.removeAttribute("role");
+      col.removeAttribute("aria-modal");
+    }
+  }
   const btn = document.querySelector("#lobby-chat-expand");
   if (btn) {
     const label = on ? "还原聊天窗口" : "放大聊天窗口";
@@ -1522,12 +1551,15 @@ async function sendLobbyChat(input) {
   const online = new Set(roster.map((p) => p.identity_id));
   const dropped = ONLINE.lobbyMentions.filter((m) => !online.has(m.identity_id));
   const picked = ONLINE.lobbyMentions.filter((m) => online.has(m.identity_id));
-  // 手打的 @昵称 / @UID 短尾也在页面解析成结构化提及；正文保持原样。
-  // 只能占「挑选区用剩的名额」：合并后不可能超服务端上限（chatPayload 仍会兜一层，
-  // 这里写明白是为了让上限在发送路径上就是显式的，而不是靠下游截断）。
-  const typed = resolveTypedMentions(text, roster, { limit: MAX_CHAT_MENTIONS - picked.length });
+  // 先剔掉选择器已经点过的人，再按剩余名额解析：否则名额会被重复的人占掉，
+  // 排在后面的手打 @ 拿不到名额、被静默丢弃（正文里还带着 @，对方却收不到）。
   const pickedIds = new Set(picked.map((m) => m.identity_id));
-  const mentions = [...picked, ...typed.filter((m) => !pickedIds.has(m.identity_id))];
+  const typed = resolveTypedMentions(
+    text,
+    roster.filter((person) => !pickedIds.has(person.identity_id)),
+    { limit: MAX_CHAT_MENTIONS - picked.length },
+  );
+  const mentions = [...picked, ...typed];
   if (dropped.length) toast("有人已离开大厅，已移除对应的 @", "error");
   const quote = ONLINE.lobbyReply;
   const payload = chatPayload({ text, mentions, quote });
@@ -2137,6 +2169,9 @@ function renderHall() {
   if (shown) {
     ONLINE.lobbyScroll = { top: 0, atBottom: true };
     ONLINE.lobbyNewCount = 0;
+    // 房间/观战接管时大厅列被清空：放大态和 body 上的遮罩要一起收掉，
+    // 否则房间视图会被半透明遮罩盖住，回大厅还会自动重新展开。
+    closeLobbyChatSheet();
   }
 
   const title = $("hall-title");

@@ -44,7 +44,7 @@ function classListOf(names) {
   };
 }
 
-function makeNode(tag = "div") {
+function makeNode(tag = "div", doc = null) {
   const names = new Set();
   const props = new Map();
   const node = {
@@ -74,7 +74,11 @@ function makeNode(tag = "div") {
     addEventListener(type, fn) { node.handlers.set(type, fn); },
     removeEventListener(type) { node.handlers.delete(type); },
     fire(type, payload = {}) { return node.handlers.get(type)?.(payload); },
-    focus() { node.focused = true; },
+    focus() {
+      node.focused = true;
+      // 真实浏览器里 focus() 会改 document.activeElement：Tab 围栏靠它判断端点。
+      if (doc) doc.activeElement = node;
+    },
     blur() { node.focused = false; },
     remove() {
       const parent = node.parentNode;
@@ -90,6 +94,12 @@ function makeNode(tag = "div") {
       if (selector.startsWith("#")) return byId(node, selector.slice(1));
       const tag = selector.toUpperCase();
       return walk(node, (n) => n.tagName === tag);
+    },
+    querySelectorAll(selector) {
+      const parts = String(selector).split(",").map((part) => part.trim()).filter(Boolean);
+      const out = [];
+      collectChildren(node, parts, out);
+      return out;
     },
   };
   node.classList = classListOf(names);
@@ -115,6 +125,40 @@ function walk(root, visit) {
 const byClass = (root, name) => (root.classList && root.classList.contains(name) ? root
   : walk(root, (n) => !!n.classList && n.classList.contains(name)));
 const byId = (root, id) => (root.id === id ? root : walk(root, (n) => n.id === id));
+
+/** 极简选择器匹配：只认放大态 Tab 围栏用到的那几种写法
+ *  （标签名 / `tag[attr]` / `[tabindex]:not([tabindex='-1'])`）。 */
+function matchesSelector(node, part) {
+  const simple = part.match(
+    /^([a-z0-9]*)(?:\[([a-z-]+)(?:=(['"]?)([^'"\]]*)\3)?\])?(?::not\(\[([a-z-]+)=(['"]?)([^'"\]]*)\6\]\))?$/i,
+  );
+  if (!simple) return false;
+  const [, tag, attr, , attrValue, notAttr, , notValue] = simple;
+  if (tag && node.tagName !== tag.toUpperCase()) return false;
+  const valueOf = (name) => {
+    // 文本节点没有 attrs：一律当「没有这个属性」。
+    if (name === "tabindex") return node.tabIndex ?? node.attrs?.tabindex ?? null;
+    return node.attrs?.[name] ?? (name in node ? node[name] : null);
+  };
+  if (attr) {
+    const actual = valueOf(attr);
+    if (actual == null) return false;
+    if (attrValue) return String(actual) === attrValue;
+  }
+  if (notAttr) {
+    const actual = valueOf(notAttr);
+    if (actual != null && String(actual) === notValue) return false;
+  }
+  return true;
+}
+
+/** 后代里按文档序取匹配项（同一节点只出现一次）。 */
+function collectChildren(root, parts, out) {
+  for (const child of root.children || []) {
+    if (parts.some((part) => matchesSelector(child, part))) out.push(child);
+    collectChildren(child, parts, out);
+  }
+}
 
 function harness({ narrow = true, vvHeight = 640 } = {}) {
   const byIdMap = new Map();
@@ -176,7 +220,7 @@ function harness({ narrow = true, vvHeight = 640 } = {}) {
     documentElement: docNode,
     body,
     activeElement: null,
-    createElement: (tag) => makeNode(tag),
+    createElement: (tag) => makeNode(tag, document),
     createTextNode: (textContent) => ({ textContent }),
     getElementById: (id) => byIdMap.get(id) || null,
     querySelector: resolve,
@@ -222,6 +266,13 @@ function harness({ narrow = true, vvHeight = 640 } = {}) {
     composer(node) { return byClass(node, "compose-input"); },
     backdrop() { return byClass(body, "lobby-chat-backdrop"); },
     backdrops() { return body.children.filter((n) => n.classList.contains("lobby-chat-backdrop")); },
+    /* 放大态 Tab 围栏的可聚焦清单：选择器与实现同款，过滤也同款
+     * （不可用/不可见的不算），测试据此算「第一个/最后一个」。 */
+    focusables(node) {
+      return node.querySelectorAll(
+        "button, input, textarea, select, a[href], [tabindex]:not([tabindex='-1'])",
+      ).filter((item) => !item.disabled && item.getClientRects().length);
+    },
   };
 }
 
@@ -505,6 +556,102 @@ test("遮罩：放大时挂在 body 上，点它还原，收起后不留节点",
   assert.equal(h.backdrop(), null, "resetOnlineChatState 也要收遮罩");
 });
 
+test("放大态是对话框：role / aria-modal 随开合加上与摘掉", () => {
+  const h = harness({ narrow: false });
+  const column = h.build([line(1, noon(0))]);
+  h.applyLobbyChatSheet();
+  assert.equal(column.attrs.role, undefined, "收起时不是对话框");
+  assert.equal(column.attrs["aria-modal"], undefined);
+  assert.equal(column.attrs["aria-label"], "大厅聊天", "名字一直用原有的 aria-label");
+
+  h.button(column).fire("click");
+  assert.equal(column.attrs.role, "dialog", "展开态要被读屏当成对话框");
+  assert.equal(column.attrs["aria-modal"], "true");
+  assert.equal(column.attrs["aria-label"], "大厅聊天", "对话框的名字仍是原来的 aria-label");
+  assert.equal(column.classList.contains("is-expanded"), true);
+
+  // 轮询重建后状态写回，角色也要跟着新节点一起回来。
+  const second = h.build([line(1, noon(0)), line(2, noon(0) + 60)]);
+  h.applyLobbyChatSheet();
+  assert.equal(second.attrs.role, "dialog");
+  assert.equal(second.attrs["aria-modal"], "true");
+
+  // 点按钮还原：两个属性都要摘掉（不能留一个 aria-modal 卡住读屏）。
+  h.button(second).fire("click");
+  assert.equal(second.attrs.role, undefined);
+  assert.equal(second.attrs["aria-modal"], undefined);
+  assert.equal(second.classList.contains("is-expanded"), false);
+
+  // Esc 关掉也一样摘干净。
+  h.button(second).fire("click");
+  assert.equal(second.attrs["aria-modal"], "true");
+  second.fire("keydown", { key: "Escape", defaultPrevented: false, preventDefault() {} });
+  assert.equal(second.attrs.role, undefined);
+  assert.equal(second.attrs["aria-modal"], undefined);
+});
+
+test("放大态 Tab 在面板内循环：末尾 Tab 回开头，开头 Shift+Tab 到末尾", () => {
+  const h = harness({ narrow: false });
+  h.ONLINE.data = { writable: true, lobby: { roster: [] }, profiles: {} }; // 可写才有能聚焦的输入框
+  const column = h.build([line(1, noon(0)), line(2, noon(0) + 60)]);
+  h.button(column).fire("click");
+  assert.equal(column.attrs.role, "dialog");
+
+  const items = h.focusables(column);
+  assert.ok(items.length >= 4, `面板里应该有抬头按钮/消息区/输入框/发送：只有 ${items.length} 个`);
+  assert.equal(items[0].id, "lobby-chat-expand", "第一个可聚焦元素是抬头按钮");
+  assert.equal(items[items.length - 1].tagName, "BUTTON", "最后一个可聚焦元素是发送按钮");
+  assert.equal(h.composer(column), items[items.length - 2], "发送按钮前面是输入框");
+
+  // 末尾 Tab：拦下来，焦点回开头。
+  const forward = [];
+  h.document.activeElement = items[items.length - 1];
+  column.fire("keydown", {
+    key: "Tab", shiftKey: false, defaultPrevented: false, preventDefault() { forward.push("tab"); },
+  });
+  assert.deepEqual(forward, ["tab"], "末尾的 Tab 要被吃掉");
+  assert.equal(h.document.activeElement, items[0], "焦点回到面板第一个元素");
+
+  // 开头 Shift+Tab：拦下来，焦点跳末尾。
+  const backward = [];
+  column.fire("keydown", {
+    key: "Tab", shiftKey: true, defaultPrevented: false, preventDefault() { backward.push("back"); },
+  });
+  assert.deepEqual(backward, ["back"], "开头的 Shift+Tab 要被吃掉");
+  assert.equal(h.document.activeElement, items[items.length - 1], "焦点跳到面板最后一个元素");
+
+  // 中间的焦点不拦：浏览器自己往下走。
+  const middle = [];
+  h.document.activeElement = items[1];
+  column.fire("keydown", {
+    key: "Tab", shiftKey: false, defaultPrevented: false, preventDefault() { middle.push("tab"); },
+  });
+  assert.deepEqual(middle, [], "中间元素之间的 Tab 不该被拦");
+  assert.equal(h.document.activeElement, items[1]);
+
+  // 不可见的不算终点（围栏按 getClientRects() 过滤）。
+  const last = items[items.length - 1];
+  last.visible = false;
+  const hiddenEnd = [];
+  h.document.activeElement = items[items.length - 2];
+  column.fire("keydown", {
+    key: "Tab", shiftKey: false, defaultPrevented: false, preventDefault() { hiddenEnd.push("tab"); },
+  });
+  assert.deepEqual(hiddenEnd, ["tab"], "隐藏的发送按钮不算最后一个");
+  assert.equal(h.document.activeElement, items[0]);
+  last.visible = true;
+
+  // 收起后不再围栏：Tab 交回浏览器。
+  h.button(column).fire("click");
+  const closed = [];
+  h.document.activeElement = last;
+  column.fire("keydown", {
+    key: "Tab", shiftKey: false, defaultPrevented: false, preventDefault() { closed.push("tab"); },
+  });
+  assert.deepEqual(closed, [], "没放大时 Tab 不该被拦");
+});
+
+
 test("软键盘/旋转：视觉视口变了，展开中的面板高度跟着改", () => {
   const h = harness({ narrow: true, vvHeight: 812 });
   h.bindLobbyChatSheet();
@@ -679,4 +826,29 @@ test("renderLobbyBlocks 每次重建都把状态写回，天分隔真的插在�
   const column = source.slice(source.indexOf("function lobbyChatColumn"), source.indexOf("function updateChatJump"));
   assert.match(column, /el\("div", "chat-day", day\.label\)/, "天分隔要插在消息循环里");
   assert.match(column, /prev = null;/, "跨天要断开分组");
+});
+
+/* 房间/观战接管这一条只能读源码钉住：renderHall 要建整个大厅外壳（几十个 $ 节点），
+ * 在单测里驱动它等于把整页 DOM 搬进来，反而更难看出「谁说谎」。行为侧另有两条
+ * 兜底：面板不在时 applyLobbyChatSheet 收回状态、closeLobbyChatSheet 收遮罩与角色。 */
+test("renderHall：房间/观战接管时收起放大态（不然房间会被遮罩盖住）", () => {
+  const hall = source.slice(source.indexOf("function renderHall"));
+  assert.ok(hall, "找不到 renderHall");
+  // 两个仓的分支名不同（Nori：if (room || watching)，Kira：if (shown)），都认。
+  // 上限 600 字：分支正文很短，超过了说明取到的是别的块，宁可红。
+  const branch = hall.match(/if \((?:room \|\| watching|shown)\) \{([\s\S]{0,600}?)\n {2}\}/);
+  assert.ok(branch, "找不到「进房间/观战」那个分支，先确认分支写法");
+  assert.match(branch[1], /ONLINE\.lobbyNewCount = 0;/, "取到的应该就是接管分支（复位阅读锚点那段）");
+  assert.match(branch[1], /closeLobbyChatSheet\(\);/, "接管时要收放大态和 body 遮罩");
+
+  // 行为侧兜底：面板还在时 closeLobbyChatSheet 会把角色、遮罩、状态一起收干净。
+  const h = harness({ narrow: false });
+  const column = h.build([line(1, noon(0))]);
+  h.button(column).fire("click");
+  assert.equal(column.attrs["aria-modal"], "true");
+  assert.ok(h.backdrop());
+  h.closeLobbyChatSheet();
+  assert.equal(h.ONLINE.chatExpanded, false);
+  assert.equal(column.attrs["aria-modal"], undefined);
+  assert.equal(h.backdrop(), null);
 });

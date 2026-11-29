@@ -577,7 +577,11 @@ export function resolveTypedMentions(text, people, { limit = TYPED_MENTION_LIMIT
     String(p.display == null ? "" : p.display).trim().toLowerCase()
   );
   const tails = uniqueMentionIndex(roster, (p) => shortUid(p.identity_id).toLowerCase());
-  const names = [...displays.keys()].sort((a, b) => b.length - a.length);
+  // 匹配用的名字表必须包含**重名**：只拿唯一名当表时，重名的长昵称会被整个丢掉，
+  // 于是 `@小林美`（两个同名）会退回去命中更短且唯一的 `小林`，@ 落到错误的人。
+  const names = [...new Set(
+    roster.map((p) => String(p.display == null ? "" : p.display).trim().toLowerCase()).filter(Boolean)
+  )].sort((a, b) => b.length - a.length);
   const out = [];
   const seen = new Set();
   const at = /(^|[^A-Za-z0-9_@/\\])@/g;
@@ -593,16 +597,20 @@ export function resolveTypedMentions(text, people, { limit = TYPED_MENTION_LIMIT
     const rest = src.slice(start).toLowerCase();
     let matched = "";
     let identityId = "";
+    let nameMatched = false;
     for (const name of names) {
       // 最长优先：名字后面必须已经是词边界，避免把 "@Anna" 截成 "Ann"。
       // 边界字符从**小写切片**里取：name 是 lower 过的，而大小写映射会改长度
       // （"İ".toLowerCase() 是两个码元），拿 src 的下标会读错位。
       if (!rest.startsWith(name) || isMentionNameChar(rest.charAt(name.length))) continue;
+      // 命中的是已知最长名就到此为止：重名时 displays 里没有它，宁可这次不解析，
+      // 也不能退回去匹配更短的前缀（否则 `@小林美` 会落到 `小林`）。
+      nameMatched = true;
       matched = name;
-      identityId = displays.get(name);
+      identityId = displays.get(name) || "";
       break;
     }
-    if (!identityId) {
+    if (!identityId && !nameMatched) {
       // 昵称对不上时再看 UID 末 4 位；同样要求唯一且后面是词边界。
       const tail = rest.slice(0, 4);
       if (tail.length === 4 && !isMentionNameChar(rest.charAt(4))) {
