@@ -19,7 +19,12 @@ async function setup(t) {
   const element = () => {
     const listeners = new Map();
     const classes = new Set();
-    return { children: [], dataset: {}, style: {}, setAttribute() {}, focus() {},
+    return { children: [], dataset: {}, style: {}, attributes: {},
+      setAttribute(name, value) { this.attributes[name] = String(value); },
+      getAttribute(name) { return this.attributes[name] ?? null; },
+      hasAttribute(name) { return this.attributes[name] != null; },
+      removeAttribute(name) { delete this.attributes[name]; },
+      focus() {},
       classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c),
         contains: (c) => classes.has(c), toggle: (c, on = !classes.has(c)) => (on ? classes.add(c) : classes.delete(c)) },
       getBoundingClientRect: () => ({ width: 0, height: 0 }),
@@ -62,7 +67,7 @@ async function setup(t) {
   const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Unexpected fetch"); });
   // Exercise the real controller without exposing its internals in the browser module.
   const code = `${source}\nexport { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, pickMention, closeChatMenu,
-    lobbyComposer, mentionFromRoster, openChatMenu, publishAgentAvatar, resignButton, sendChat, renderRoom };\n// ${t.name}`;
+    lobbyComposer, mentionFromRoster, openChatMenu, publishAgentAvatar, resignButton, renderRoom };\n// ${t.name}`;
   const hub = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
   const toasts = () => document.body.children.find((node) => node.className === "toast-root")?.children ?? [];
   return { ...hub, fetch, nodes, timers, toasts };
@@ -410,68 +415,30 @@ const roomState = (status, version, seq) => ({
   room: { room_id: room, kind: "gomoku", status, version, seq, chat: [], seat: null, host_identity: "id_host" },
 });
 
-test("a failed room chat keeps a newer draft and never rereads the rebuilt input", async (t) => {
-  const { ONLINE, loadOnline, sendChat, fetch } = await setup(t);
-  fetch.mock.mockImplementationOnce(async () => reply(roomState("waiting", 3, 5)));
-  await loadOnline();
-  ONLINE.data.writable = true; // 房间命令的入口闸门；回执本身仍走 mock fetch
-  ONLINE.historyTried.add(room); // 跳过首帧的自动回填，让 mock fetch 只服务聊天回执
-  const deferred = () => {
-    const gate = Promise.withResolvers();
-    fetch.mock.mockImplementationOnce(() => gate.promise);
-    return gate.resolve;
-  };
-  const settle = deferred();
-  const pending = sendChat({ value: "", trim: () => "" }, "room.chat", room);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(ONLINE.roomDraft, "");
-  ONLINE.roomDraft = "newer text"; // 请求在途时用户在新输入框里继续打字
-  settle(declined());
-  assert.equal(await pending, undefined);
-  assert.equal(ONLINE.roomDraft, "newer text", "失败回执不覆盖更新的草稿");
-
-  const untouched = deferred();
-  const retry = sendChat({ value: "lost words", trim: () => "lost words" }, "room.chat", room);
-  await new Promise((resolve) => setImmediate(resolve));
-  untouched(declined());
-  await retry;
-  assert.equal(ONLINE.roomDraft, "lost words", "失败后把没发出去的话放回会话草稿");
-});
-
-test("waiting-room chat redraws keep the draft and scroll of the live room body", async (t) => {
+test("房间壳跨轮询复用：聊天面板与输入框不被重绘，新消息只追加", async (t) => {
   const { ONLINE, renderRoom } = await setup(t);
   ONLINE.historyTried.add(room); // 跳过首帧自动回填（否则会去拉聊天历史）
   const roomView = { id: room, kind: "gomoku", status: "waiting", version: 3, seq: 5,
-    seats: [], participants: [], chat: [], chatSeq: 0, chatTruncated: false, seat: null,
+    seats: [], occupants: [], participants: [], chat: [], chatSeq: 0, chatTruncated: false, seat: null,
     viewerRole: "spectator", host: "id_host", delegated: false, chairEpoch: null, turn: null, outcome: null, notice: null };
   const lobby = { roster: [], rooms: [{ id: room, kind: "gomoku", status: "waiting", title: "" }], events: [] };
   ONLINE.data = { configured: true, connected: true, writable: true, profiles: { human: null, agent: null },
     lobby, room: roomView, spectatorRoom: null, agentRoom: null, installationSeatedRooms: [] };
-  ONLINE.chatRoomId = room; // 已在这间房：不要按「换房」清掉草稿
   const slot = globalThis.document.createElement("div");
-  const body = globalThis.document.createElement("div");
-  body.className = "online-room-body";
-  slot.appendChild(body);
-  const compose = globalThis.document.createElement("div");
-  compose.className = "online-compose";
-  const input = globalThis.document.createElement("input");
-  input.value = "half typed";
-  compose.appendChild(input);
-  compose.querySelector = (selector) => (selector === "input" ? input : null);
-  const chat = globalThis.document.createElement("div");
-  chat.className = "online-chat";
-  chat.scrollTop = 40; chat.scrollHeight = 400; chat.clientHeight = 300;
-  body.appendChild(compose);
-  body.appendChild(chat);
-  // 首帧：槽里已有的旧 body 被替换，替换前先量草稿/滚动
   renderRoom(slot, roomView);
-  assert.equal(ONLINE.roomDraft, "half typed", "首帧重绘前先量旧 body 的草稿");
-  assert.deepEqual(ONLINE.roomScroll.get(room), { top: 40, atBottom: false });
+  const shell = ONLINE.roomShell;
+  assert.ok(shell && shell.chat, "房间壳建出舞台与聊天面板");
+  const panel = shell.chat;
+  const chatRoot = panel.root;
 
-  // 等待房又收到一条聊天：帧签名变化触发重绘，草稿/滚动来自上一帧的 DOM
-  const next = { ...roomView, chatSeq: 1, chat: [{ seq: 1, kind: "human", display: "A", text: "hi" }] };
+  // 下一帧：多了一条聊天。壳与面板都不该换新的（输入框/滚动/焦点才有地方留住）。
+  const next = { ...roomView, chatSeq: 1, chat: [{ key: "1", seq: 1, kind: "human", display: "A", text: "hi" }] };
   renderRoom(slot, next);
-  assert.equal(ONLINE.roomDraft, "half typed", "后续重绘也不丢草稿");
+  assert.equal(ONLINE.roomShell, shell, "同一间房复用同一个壳");
+  assert.equal(shell.chat, panel, "聊天面板不被重建");
+  assert.equal(shell.chat.root, chatRoot);
+  assert.equal(panel.state().list.length, 1, "新消息进到同一个面板里");
+  assert.equal(panel.state().list[0].text, "hi");
 });
 
 test("a restart that rewinds the room version is accepted when the durable seq moves forward", async (t) => {
@@ -492,39 +459,31 @@ test("a restart that rewinds the room version is accepted when the durable seq m
   assert.deepEqual(ONLINE.lastApplied, { roomId: room, version: 3, seq: 41 });
 });
 
-test("settled keeps the reading anchor measured while the playing body was still mounted", async (t) => {
-  const { ONLINE, renderRoom, setRoomShellForTest } = await setup(t);
+test("终局帧不重建房间壳；换房才换壳且不串上一间的消息", async (t) => {
+  const { ONLINE, renderRoom } = await setup(t);
   const slot = globalThis.document.createElement("div");
-  const shellBody = globalThis.document.createElement("div");
-  shellBody.className = "online-room-body";
-  slot.appendChild(shellBody);
-  const compose = globalThis.document.createElement("div");
-  compose.className = "online-compose";
-  const input = globalThis.document.createElement("input");
-  input.value = "half typed";
-  compose.appendChild(input);
-  compose.querySelector = (selector) => (selector === "input" ? input : null);
-  const chat = globalThis.document.createElement("div");
-  chat.className = "online-chat";
-  chat.scrollTop = 120; chat.scrollHeight = 600; chat.clientHeight = 300; // 正在翻历史
-  shellBody.appendChild(compose);
-  shellBody.appendChild(chat);
-  setRoomShellForTest({ key: `${room}:gomoku:play`, slot, body: shellBody });
   ONLINE.data = { configured: true, connected: true, writable: true,
     profiles: { human: null, agent: null }, lobby: null, spectatorRoom: null, agentRoom: null,
-    room: { id: room, kind: "gomoku", status: "settled", version: 4, seq: 30,
-      seats: [], participants: [], chat: [], seat: null, viewerRole: "spectator" } };
+    room: { id: room, kind: "gomoku", status: "playing", version: 4, seq: 30,
+      seats: [], occupants: [], participants: [], chat: [], seat: 0, viewerRole: "player",
+      chatSeq: 0, chatTruncated: false, turn: null, outcome: null, notice: null } };
   renderRoom(slot, ONLINE.data.room);
-  assert.deepEqual(ONLINE.roomScroll.get(room), { top: 120, atBottom: false },
-    "终局那一帧不能把「正在翻历史」误判成贴底");
-  assert.equal(ONLINE.roomDraft, "half typed");
+  const shell = ONLINE.roomShell;
+  assert.ok(shell, "playing 帧建出房间壳");
 
-  // 同槽位切到另一间房时，不能把上一间房壳里的草稿/滚动串到新房间名下
-  const nextRoom = "c".repeat(16);
-  setRoomShellForTest({ key: `${room}:gomoku:play`, slot, body: shellBody });
-  ONLINE.data.room = { id: nextRoom, kind: "gomoku", status: "waiting", version: 1, seq: 1,
-    seats: [], participants: [], chat: [], seat: null, viewerRole: "spectator" };
+  // 终局那一帧：同一间房、同一种视角 → 壳不重建（阅读位置/输入框都在原来的面板里）。
+  ONLINE.data.room = { ...ONLINE.data.room, status: "settled", version: 5, seq: 31, outcome: { winners: [0] } };
   renderRoom(slot, ONLINE.data.room);
-  assert.equal(ONLINE.roomDraft, "");
-  assert.equal(ONLINE.roomScroll.has(nextRoom), false);
+  assert.equal(ONLINE.roomShell, shell, "终局帧复用同一个壳");
+  assert.equal(shell.chat.state().list.length, 0, "没有新消息就不重绘列表");
+
+  // 同槽位切到另一间房：壳必须换新，上一间的面板与消息不能跟过来。
+  const nextRoom = "c".repeat(16);
+  ONLINE.data.room = { id: nextRoom, kind: "gomoku", status: "waiting", version: 1, seq: 1,
+    seats: [], occupants: [], participants: [], chat: [], seat: null, viewerRole: "spectator",
+    chatSeq: 0, chatTruncated: false, turn: null, outcome: null, notice: null };
+  renderRoom(slot, ONLINE.data.room);
+  assert.notEqual(ONLINE.roomShell, shell, "换房必须换壳");
+  assert.equal(shell.chat.state().list.length, 0, "旧壳的面板不再收新消息");
+  assert.equal(ONLINE.roomShell.chat.state().list.length, 0);
 });

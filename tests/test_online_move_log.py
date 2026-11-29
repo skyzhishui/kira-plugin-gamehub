@@ -1,0 +1,172 @@
+"""room.move.history：走子日志回补的翻译层（假传输，不打真实服务端）。
+
+浏览器只说 `{since}`；插件把它翻成 `GET /v1/rooms/{id}/moves?since=`，
+与 room.chat.history 同一套公开命令先例。读操作在终局之后仍然开放
+（settled/archived/abandoned 回放是重点），鉴权与状态由服务端裁决、错误透传。
+"""
+
+from types import SimpleNamespace
+
+import pytest
+
+from online import OnlineError, OnlineLink, _Role
+
+ROOM = "abcdefghijklmnop"
+OTHER_ROOM = "ponmlkjihgfedcba"
+HUMAN, AGENT = ("id_" + letter * 22 for letter in "ha")
+
+PAGE = {
+    "moves": [
+        {"seq": 2, "seat": 0, "action": "move", "move": "H8", "t": 103},
+        {"seq": 3, "seat": 0, "action": "move", "move": "S7 H7 C7 D7", "cards": ["S7", "H7", "C7", "D7"], "t": 104},
+        {"seq": 4, "seat": 1, "action": "resign", "move": None, "t": 105},
+    ],
+    "truncated": False,
+    "next": 4,
+}
+
+
+def make_link(tmp_path):
+    link = OnlineLink(tmp_path)
+    human = _Role("human", HUMAN, socket=SimpleNamespace(closed=False))
+    agent = _Role("agent", AGENT, socket=SimpleNamespace(closed=False))
+    for role in (human, agent):
+        role.ready.set()
+    link._roles = {role.kind: role for role in (human, agent)}
+    return link, human, agent
+
+
+def seat_room(human, *, status="playing", room=ROOM):
+    human.room_id = room
+    human.room = {"room_id": room, "status": status, "viewer_role": "player", "seat": 0, "chair_epoch": 1}
+
+
+def capture(link, page=None):
+    """假传输：只记录读请求，绝不落到 HTTP。"""
+    seen = []
+
+    async def request(role, path, *, body=None, rid=None, query=None, before_send=None, raw_body=None):
+        seen.append((role.kind, path, body, query))
+        return dict(page if page is not None else PAGE)
+
+    link._request = request
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_history_translates_to_the_public_moves_endpoint(tmp_path):
+    link, human, _ = make_link(tmp_path)
+    seat_room(human)
+    seen = capture(link)
+    page = await link.command("room.move.history", room=ROOM, payload={"since": 3})
+    assert seen == [("human", f"/v1/rooms/{ROOM}/moves", None, {"since": 3})]
+    assert page == PAGE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["waiting", "starting", "playing", "settled", "archived", "abandoned"])
+async def test_any_known_room_status_may_be_replayed(tmp_path, status):
+    """终局后仍要能看记录：门禁只要求「这间房还在本会话里」。"""
+    link, human, _ = make_link(tmp_path)
+    seat_room(human, status=status)
+    seen = capture(link)
+    assert (await link.command("room.move.history", room=ROOM, payload={}))["next"] == 4
+    assert seen and seen[0][3] == {"since": 0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [
+    {"since": -1}, {"since": 1.5}, {"since": "3"}, {"since": True}, {"since": 1 << 63},
+    {"since": 2, "seat": 0}, {"since": 2, "extra": "x"},
+])
+async def test_bad_since_is_rejected_before_any_request(tmp_path, payload):
+    link, human, _ = make_link(tmp_path)
+    seat_room(human)
+    seen = capture(link)
+    with pytest.raises(OnlineError, match="invalid_request"):
+        await link.command("room.move.history", room=ROOM, payload=payload)
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_largest_legal_cursor_is_translated(tmp_path):
+    link, human, _ = make_link(tmp_path)
+    seat_room(human)
+    seen = capture(link)
+    await link.command("room.move.history", room=ROOM, payload={"since": (1 << 63) - 1})
+    assert seen and seen[0][3] == {"since": (1 << 63) - 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["other_room", "no_room", "unknown_status"])
+async def test_rooms_this_link_does_not_hold_are_refused(tmp_path, where):
+    link, human, _ = make_link(tmp_path)
+    if where == "other_room":
+        seat_room(human, room=OTHER_ROOM)
+    elif where == "no_room":
+        human.room_id, human.room = None, None
+    else:
+        seat_room(human, status="")
+    seen = capture(link)
+    with pytest.raises(OnlineError, match="not_in_room"):
+        await link.command("room.move.history", room=ROOM, payload={"since": 0})
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_spectators_stay_read_only(tmp_path):
+    link, human, _ = make_link(tmp_path)
+    seat_room(human)
+    human.spectator_id = ROOM
+    human.spectator = {"room_id": ROOM}
+    seen = capture(link)
+    with pytest.raises(OnlineError, match="spectator_readonly"):
+        await link.command("room.move.history", room=ROOM, payload={"since": 0})
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_authority_errors_pass_through_untouched(tmp_path):
+    link, human, _ = make_link(tmp_path)
+    seat_room(human, status="archived")
+
+    async def request(*args, **kwargs):
+        raise OnlineError("room_not_found", 404)
+
+    link._request = request
+    with pytest.raises(OnlineError, match="room_not_found") as raised:
+        await link.command("room.move.history", room=ROOM, payload={"since": 0})
+    assert raised.value.status == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page", [
+    [], {"moves": "nope"}, {"moves": [], "next": -1}, {"moves": [], "next": True}, {"moves": [], "next": 1.5},
+])
+async def test_malformed_pages_are_remote_protocol(tmp_path, page):
+    link, human, _ = make_link(tmp_path)
+    seat_room(human)
+    capture(link, page=page)
+    with pytest.raises(OnlineError, match="remote_protocol"):
+        await link.command("room.move.history", room=ROOM, payload={"since": 0})
+
+
+@pytest.mark.asyncio
+async def test_empty_first_page_keeps_the_null_cursor(tmp_path):
+    link, human, _ = make_link(tmp_path)
+    seat_room(human, status="settled")
+    capture(link, page={"moves": [], "truncated": False, "next": None})
+    assert await link.command("room.move.history", room=ROOM, payload={"since": 0}) == {
+        "moves": [], "truncated": False, "next": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_chat_history_keeps_its_live_only_gate(tmp_path):
+    """放宽只属于走子日志：聊天回补仍然只在进行中的房间里开放。"""
+    link, human, _ = make_link(tmp_path)
+    seat_room(human, status="settled")
+    seen = capture(link)
+    with pytest.raises(OnlineError, match="not_in_room"):
+        await link.command("room.chat.history", room=ROOM, payload={"since": 0})
+    assert seen == []

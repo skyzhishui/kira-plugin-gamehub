@@ -4,6 +4,7 @@ KiraAI game center plugin: gomoku (五子棋), reversi (黑白棋), chess (国�
 
 - Chat-side: play against the host AI, ask for the board, resign.
 - WebUI: lobby and live match pages for all supported games.
+- Online lobby: Kira replies can include one public image or voice message (up to 2 MiB) when the GameHub server supports attachments. Images appear inline and voice plays on click. Player messages and both local and online match-room chat remain text-only. See [Online lobby](docs/ONLINE.md).
 - Aeroplane chess: one human at a two-, three-, or four-seat table. The default table adds the host AI, `game_agent`, and the rule bot. In a duel against `game_agent`, the host AI can play on the human's behalf. Roll, then choose a plane to launch or move. Spectator invitations do not grant a player seat.
 - Chess: white moves first; play on the board or use UCI (`e2e4`, `e7e8n`) or SAN (`Nf3`, `O-O`) with the game tools. The host and sparring agent receive text board state and use the same three assistance levels.
 - Invite-only spectators can watch an active match and, if match chat is enabled,
@@ -111,6 +112,7 @@ through `localStorage["language"]`; the same setting localizes spectator join pr
 ```bash
 python -m pytest tests -q     # engine + host integration tests
 cd web && node --test         # front-end unit tests (POSIX & Windows)
+node tests/chrome-lobby-media.mjs  # from web/: real Chrome image/voice playback
 ```
 
 `tests/conftest.py` creates the plugin's untracked `data/` scratch directory
@@ -143,6 +145,9 @@ boundary between shared snapshots and KiraAI's database.
   request-scoped tools, REST/WS routes and spectator access.
 - [Online lobby](docs/ONLINE.md): fixed-token enrollment, network policy, the
   separate lobby session, browser capabilities and how to run the online tests.
+  The same page also documents the shared room renderer (`web/shared/match-render.js`,
+  the one the local match page uses), the move-log paging/failure semantics
+  (`room.move.history`) and the room chat media vocabularies.
 - [Doudizhu rules and porting notes](engine/games/doudizhu/README.md).
 - [UNO rules and sources](engine/games/uno/README.md).
 

@@ -4,6 +4,8 @@
  * - 连接：MatchConnection（先 GET 快照再连 WS，退避心跳，hidden 暂停）
  * - 状态以服务端 MatchView 为唯一真相：本地不做乐观落子；409 → 重拉快照 + toast
  * - 所有服务端文本一律 textContent 渲染
+ * - 座位卡片 / 棋盘外壳 / 状态行 / 对局记录由 shared/match-render.js 统一渲染
+ *   （在线房间 online-hub.js 用的是同一个渲染器，所以两处布局与文案只有一份）
  * - Seat bubbles use Match.chat deltas and explicit coach replies from the match
  *   conversation, not its mirrors of Match.chat says.
  * - Seat bubbles are text-only (match.chat carries text); the image/voice rich
@@ -16,8 +18,7 @@ import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k18";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
 import { confettiBurst } from "./shared/confetti.js";
-import { loadGameModule } from "./games/registry.js?v=k18";
-import { createChatPanel } from "./chat-panel.js?v=k18";
+import { createChatPanel } from "./chat-panel.js?v=k20";
 import {
   fetchUiConfig,
   isChatReadOnly,
@@ -25,7 +26,6 @@ import {
   noticeTargetFromConfig,
   chatStatusText,
   createSpeechBubbleFeed,
-  COACH_SEAT,
   CHAT_READ_ONLY_HINT,
 } from "./shared/chat.js?v=k18";
 import {
@@ -34,68 +34,36 @@ import {
   BUBBLE_MAX_SHOW_MS,
 } from "./shared/bubble-queue.js";
 import {
-  isPractice,
-  isCoachMatch,
-  isThreeSeatMatch,
-  noriSeatOf,
-  noriRoleOf,
-  turnSeatOf,
-  seatIdentity,
-  seatIdentityLabel,
-  delegatedOf,
   canDelegate,
-  delegatedTurnStatus,
+  delegatedOf,
   delegateAction,
   restartPayload,
   restartLabel,
-  seatDisplay,
   seatLabelOf,
-  seatColorName,
-  seatStoneClass,
-  seatMarkClass,
-  seatKindLabel,
   levelOf,
   levelVisible,
   supportsLevels,
   LEVEL_VALUES,
   LEVEL_LABELS,
   LEVEL_HINTS,
-  MATE_NOTE_TEXT,
   setPersonaName,
   setHostAgentName,
   getHostAgentName,
   setAgentAvatar,
   setHostAvatar,
-  getAgentAvatar,
-  getHostAvatar,
-} from "./shared/mode.js?v=k18";
-import {
-  moveText as doudizhuMoveText,
-  parseCard as doudizhuParseCard,
-  seatRoleLabel as doudizhuRoleLabel,
-  seatRoleClass as doudizhuRoleClass,
-} from "./games/doudizhu/logic.js";
-import { cardChip as doudizhuCardChip } from "./games/doudizhu/table.js?v=k18";
-// Aeroplane's colour vocabulary comes from the game module itself (pink/blue/gold/
-// purple). Keeping the same ?v=3 query as games/aeroplane/index.js reuses the one
-// module instance instead of pulling a second, potentially stale copy.
-import {
-  COLOUR_LABELS as aeroColourLabels,
-  COLOUR_THEME as aeroColourTheme,
-} from "./games/aeroplane/logic.js?v=3";
-// UNO 的日志/牌面口径单独一套：不复用 doudizhuParseCard / doudizhuMoveText，
-// 否则 play/draw/end/challenge 会被翻成斗地主的「过」或原样英文。
-import { logTextOf as unoLogText } from "./games/uno/logic.js?v=2";
+} from "./shared/mode.js?v=k19";
 import { GAME_NAMES } from "./shared/matches.js?v=k18";
 import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
+import {
+  createMatchRender,
+  isOver,
+  isCardGame,
+  delegateWord,
+  waitingOnSeat,
+} from "./shared/match-render.js?v=k19";
 import "./shared/atmo.js";
 
 const $ = (id) => document.getElementById(id);
-
-/** 牌类棋种：共用「张数/出牌/记录」这层壳；斗地主专属的叫分、地主农民、
- * 局数倍数等分支必须继续用 isDoudizhu 判定，不能顺手按牌类放开。 */
-const CARD_KINDS = new Set(["doudizhu", "uno"]);
-const LOG_SHOW = 12;
 
 /* ---------------- 状态 ---------------- */
 
@@ -110,8 +78,6 @@ let conn = null;
 let pageDisposed = false;
 let view = null; // 最新 MatchView（服务端唯一真相）
 let busy = false; // 动作在途：禁用落子与按钮
-let gameCtl = null; // 游戏模块控制器
-let moduleReady = null;
 let resignArmed = false;
 let resignTimer = 0;
 let chatWin = null; // 对局聊天窗口（chat-panel.js；座位气泡仍由下方 chat 对象负责）
@@ -139,148 +105,34 @@ function shortId(id) {
 
 /* ---------------- 派生状态 ---------------- */
 
-function isOver(match) {
-  if (!match) return false;
-  const st = match.status || {};
-  if (st.outcome != null && st.outcome !== "") return true;
-  const v = match.view;
-  // 终局信号按棋种取：五子棋 winLine/full；黑白棋 over（吃光/双停/满盘）；
-  // 斗地主 phase=over（打满局数）。缺字段安全降级为「未结束」。
-  return !!(v && (v.winLine || v.full || v.over || v.phase === "over"));
-}
-
 function canAct(match) {
   return !!(match && typeof match.me === "number" && match.me >= 0 && !isOver(match) && !busy);
 }
 
-/* Current-turn seat: single source is turnSeatOf in shared/mode.js (the lobby and
- * the match page share one three-seat rule), so this file keeps no second copy. */
-function waitingOnSeat(match) {
-  const seat = turnSeatOf(match);
-  if (seat) return seat;
-  // UNO 的 view 用 current（不是 turn）：服务端缺 waitingOn 的旧帧按它兜底。
-  // 单一真相仍是 turnSeatOf；这里只是它的缺字段回退，不引入第二套三席规则。
-  const v = match && match.view;
-  const seats = Array.isArray(match && match.seats) ? match.seats : [];
-  const cur = v && v.current != null ? Number(v.current) : NaN;
-  if (Number.isInteger(cur) && cur >= 0 && seats[cur]) return { index: cur, seat: seats[cur] };
-  return null;
-}
+/* ---------------- 渲染核心（shared/match-render.js） ---------------- */
 
-function isCardGame(match) {
-  return CARD_KINDS.has(String((match && match.kind) || ""));
-}
-
-function isDoudizhu(match) {
-  return String((match && match.kind) || "") === "doudizhu";
-}
-
-function isUno(match) {
-  return String((match && match.kind) || "") === "uno";
-}
-
-/** 牌类「出牌中」的措辞：斗地主分叫分/出牌，UNO 的 +4 阶段叫应手。 */
-function cardThinkingVerb(match) {
-  const phase = String((match && match.view && match.view.phase) || "");
-  if (isDoudizhu(match)) return phase === "bid" ? "叫分中…" : "出牌中…";
-  return phase === "challenge" ? "应手中…" : "出牌中…";
-}
-
-/** 代下/代打的措辞：斗地主是代打，UNO 是代出，棋盘是代下。 */
-function delegateWord(match) {
-  if (isDoudizhu(match)) return "代打";
-  if (isUno(match)) return "代出";
-  return "代下";
-}
-
-function isAeroplane(match) {
-  return String((match && match.kind) || "") === "aeroplane";
-}
-
-/* Aeroplane colour for a log seat: read view.players[].colour, never the seat index
- * (a two-player table is seat 0 pink / seat 1 gold, so seat-as-colour would paint the
- * second seat blue). Missing seat or colour returns null so callers keep a neutral
- * dot instead of guessing. */
-function aeroColourOf(match, seatIndex) {
-  if (!Number.isInteger(seatIndex)) return null;
-  const players = match && match.view && Array.isArray(match.view.players) ? match.view.players : [];
-  // Current views carry seat; older snapshots fall back to array order, still by colour.
-  const indexed = players[seatIndex];
-  const player =
-    players.find((p) => p && p.seat === seatIndex) || (indexed && indexed.seat == null ? indexed : null);
-  const colour = player ? player.colour : null;
-  return Number.isInteger(colour) && colour >= 0 && colour < aeroColourTheme.length ? colour : null;
-}
-
-/** 座位卡上是否显示「剩余张数」：牌类公开信息（counts）。 */
-function seatCountOf(match, index) {
-  if (!isCardGame(match)) return null;
-  const counts = match.view && Array.isArray(match.view.counts) ? match.view.counts : [];
-  const n = Number(counts[index]);
-  return Number.isInteger(n) && n >= 0 ? n : null;
-}
-
-function turnVerb(match) {
-  const v = match && match.view;
-  if (isCardGame(match)) {
-    if (isDoudizhu(match)) return String(v && v.phase) === "bid" ? "叫分" : "出牌";
-    return String(v && v.phase) === "challenge" ? "应手" : "出牌";
-  }
-  if (match && match.kind === "chess") return "走棋";
-  if (match && match.kind === "aeroplane") return String(v && v.phase) === "choose" ? "选飞机" : "掷骰";
-  return "落子";
-}
-
-function statusInfo(match) {
-  const st = match.status || {};
-  if (isOver(match)) return { kind: "over", text: st.resultText || "对局结束" };
-  const w = waitingOnSeat(match);
-  const mine = typeof match.me === "number" && match.me >= 0;
-  const practice = isPractice(match);
-  // S3/S4 代下状态行：持久展示（开 → 本方回合「人设代下中…」/ 对方回合「等待接手」）
-  const delegated = mine && delegatedOf(match);
-  const delInfo = delegatedTurnStatus({
-    mine,
-    delegated,
-    myTurn: !!(w && w.index === match.me),
-    act: delegateWord(match),
-  });
-  if (delInfo) return delInfo;
-  if (w) {
-    const { index, seat } = w;
-    if (match.me === index) return { kind: "your-turn", text: `轮到你${turnVerb(match)}` };
-    if (seat.kind === "human" && !seat.joined) return { kind: "wait", text: "等待对手入座…" };
-    const identity = seatIdentity(match, seat, index);
-    if (isCardGame(match)) {
-      const verb = cardThinkingVerb(match);
-      if (identity === "nori") return { kind: "thinking", text: `${getHostAgentName()}${verb}` };
-      return { kind: "thinking", text: `${seatDisplay(seat, index, practice, match.labels)} ${verb}` };
-    }
-    if (identity === "nori") return { kind: "thinking", text: `${getHostAgentName()}思考中…` };
-    return { kind: "thinking", text: `${seatDisplay(seat, index, practice, match.labels)} 思考中…` };
-  }
-  return { kind: "wait", text: "等待开局…" };
-}
-
-/* ---------------- 时间格式 ---------------- */
-
-function asDate(t) {
-  if (t == null || t === "") return null;
-  const d = new Date(t);
-  return Number.isNaN(d.getTime()) ? null : d;
-}
-
-function fmtClock(t) {
-  const d = asDate(t);
-  if (!d) return "";
-  const pad = (n) => String(n).padStart(2, "0");
-  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  const now = new Date();
-  if (d.toDateString() === now.toDateString()) return hm;
-  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
-}
-
-/* ---------------- 渲染 ---------------- */
+const render = createMatchRender({
+  seatsHost: $("seats"),
+  mateHost: $("mate-zone"),
+  boardShell: $("board-shell"),
+  boardMeta: $("board-meta"),
+  boardSkeleton: $("board-skel"),
+  logList: $("log-list"),
+  statusLine: $("status-line"),
+  onPlace: (p) => place(p),
+  // 座位气泡是本页的单例（speechFeed 驱动），渲染器只负责把它挂到座位上。
+  bubbleOf: (seatIndex) => seatBubbleEl(seatIndex),
+  delegateName: getHostAgentName,
+  boardOpts: (match) => ({
+    // 代下中棋盘不归人手：人设接手本方回合，落子输入关闭（状态行有说明）
+    canAct: canAct(match) && !delegatedOf(match),
+    busy,
+    over: isOver(match),
+    delegated: delegatedOf(match),
+    // 模块状态行（如飞行棋「代下中」）用当前宿主名，不写死任何身份词。
+    hostName: getHostAgentName(),
+  }),
+});
 
 const CONN_TEXT = {
   loading: "连接中…",
@@ -327,332 +179,22 @@ function applyView(match) {
   $("spectate-chip").classList.toggle("hidden", mine);
   $("spectate-chip").textContent = "观战中";
 
-  renderSeats(match);
-  renderMateZone(match);
+  render.seats(match);
+  render.mate(match);
   speechFeed.applyMatch(match);
-  renderStatus(match);
+  render.status(match);
   showResultSticker(match);
   maybeConfetti(match);
-  renderLog(match);
+  render.log(match);
   renderActions(match);
 
   if (first) document.title = `${gameName(match.kind)} · 游戏中心`;
-  ensureModule(match).then(() => refreshBoard());
+  render.board(match);
 }
 
 function refreshBoard() {
-  if (pageDisposed || !gameCtl || !view) return;
-  // 代下中棋盘不归人手：人设接手本方回合，落子输入关闭（状态行有说明）
-  const humanPlays = canAct(view) && !delegatedOf(view);
-  gameCtl.update(view, {
-    canAct: humanPlays,
-    busy,
-    over: isOver(view),
-    delegated: delegatedOf(view),
-    // 模块状态行（如飞行棋「代下中」）用当前宿主名，不写死任何身份词。
-    hostName: getHostAgentName(),
-  });
-}
-
-/* Seat avatar: on load failure fall back to the name's first character while
- * keeping a same-size slot, so card height and bubble anchoring
- * does not collapse on a 404. The bundled agent-avatar.png already has an alpha
- * channel, so no runtime colour-keying is needed.
- * 已失败的 src → 重试期限（TTL Map）：座位卡随 WS 帧重建，若每次都再建
- * <img> 会重复发起 404 并闪一帧破图——期限内直接给占位，不再请求。
- * 错误事件无法区分 404 与网络抖动，故不永久定格：过期后下一帧自动重试
- * （插件缺席的真 404 每个 TTL 最多多一次请求，可忽略；弱网恢复后无需整页刷新）。 */
-const AVATAR_FAIL_TTL_MS = 5 * 60 * 1000;
-const failedAvatarSrcs = new Map();
-
-function avatarKnownFailed(src) {
-  const until = failedAvatarSrcs.get(src);
-  if (until == null) return false;
-  if (Date.now() >= until) {
-    failedAvatarSrcs.delete(src);
-    return false;
-  }
-  return true;
-}
-
-function seatAvatarFallback(name, thinking, agent) {
-  const fb = el(
-    "span",
-    "seat-avatar avatar-fallback" + (agent ? " agent-avatar" : "") + (thinking ? " wiggle" : "")
-  );
-  fb.setAttribute("aria-hidden", "true");
-  fb.textContent = Array.from(String(name || "?").trim())[0] || "?";
-  return fb;
-}
-
-function seatAvatarEl(src, name, thinking, { agent = false } = {}) {
-  if (avatarKnownFailed(src)) return seatAvatarFallback(name, thinking, agent);
-  const av = document.createElement("img");
-  av.className = "seat-avatar" + (agent ? " agent-avatar" : "") + (thinking ? " wiggle" : "");
-  av.src = src;
-  av.alt = "";
-  av.addEventListener("error", () => {
-    failedAvatarSrcs.set(src, Date.now() + AVATAR_FAIL_TTL_MS);
-    if (!av.isConnected) return; // 已被重渲染换下：换新节点自己走占位分支
-    av.replaceWith(seatAvatarFallback(name, thinking, agent));
-  });
-  return av;
-}
-
-/* 状态行 pill：文字包一层 .pill-text——320px 窄屏双 pill（如「人设代下」+
- * 「行棋中」）收缩时文字走省略号，而不是整枚被 .seat-chips 的 overflow
- * 裁掉。固定两行高度不变，完整状态仍在文字与语义里。 */
-function chipsPill(cls, text) {
-  const p = el("span", cls);
-  p.appendChild(el("span", "pill-text", text));
-  return p;
-}
-
-function renderSeats(match) {
-  const box = $("seats");
-  box.textContent = "";
-  const seats = Array.isArray(match.seats) ? match.seats : [];
-  // Three-seat detection shares one rule with the lobby and the turn-seat helper
-  // (shared/mode.js); this file keeps no local seat-count copy.
-  const three = isThreeSeatMatch(match);
-  // 四席（飞行棋四人局）单独一档：桌面四列、窄屏 2×2；三席（斗地主）CSS 原样保留。
-  const four = seats.length === 4;
-  box.classList.toggle("seats-3", three && !four);
-  box.classList.toggle("seats-4", four);
-  const over = isOver(match);
-  const w = waitingOnSeat(match);
-  // 陪练局（人设是队友）：对手座位是陪练/进阶对手，绝不挂人设头像冒充对手；
-  // 但对手自己的名字照常展示，仅名字缺席时兜底「陪练」。
-  const practice = isPractice(match);
-  // 三人桌（斗地主）：座位身份一律按 seat_drivers 判定，不按名字猜；
-  // 人设参战局里人设本人座位按「对手位」语义处理（气泡/头像只挂他自己的座位）。
-  const noriSeat = three ? noriSeatOf(match) : null;
-  const noriSeatStyle = noriSeat != null && noriRoleOf(match) === "player";
-  const seatPractice = (i) => practice || (noriSeatStyle && i !== noriSeat);
-  const cardGame = isCardGame(match);
-  // 牌类两人局（UNO 1v1）：座位卡用「头像 + 剩余张数角标」，与三人桌斗地主
-  // 同一显示模式；牌桌没有黑白子语义，也不再留纯色小标。
-  box.classList.toggle("seats-card", cardGame && !three);
-
-  seats.forEach((seat, i) => {
-    const tile = el("div", "seat");
-    if (!over && w && w.index === i) tile.classList.add("active");
-    if (three) tile.classList.add("seat-compact");
-
-    const identity = seatIdentity(match, seat, i);
-    const name = seatDisplay(seat, i, seatPractice(i), match.labels);
-    const thinking = !over && !!(w && w.index === i);
-    const isMine = typeof match.me === "number" && match.me === i;
-    tile.dataset.seat = String(i);
-    tile.dataset.identity = identity;
-
-    // 头像口径：
-    // - game_agent 座位（进阶对手/教练席）→ 插件自有 agent-avatar（默认 nori，可上传替换）；
-    // - 宿主主 agent 座位 → 当前人设的自拍参考图（宿主下发 host_avatar）；
-    //   宿主没配参考图时用名字首字占位，绝不借用 game_agent 的头像；
-    // - 陪练/人类座位 → 名字首字占位，不冒充任何人设。
-    let avatar = null;
-    if (identity === "agent") {
-      avatar = seatAvatarEl(getAgentAvatar(), name, thinking, { agent: true });
-    } else if (identity === "nori" && getHostAvatar()) {
-      avatar = seatAvatarEl(getHostAvatar(), name, thinking, { agent: true });
-    } else if ((three || cardGame) && (identity === "human" || identity === "bot" || identity === "nori")) {
-      avatar = seatAvatarFallback(name, thinking, false);
-    }
-    // 牌类两人局：宿主人设没配自拍参考图时也要有头像（首字占位），不留空槽。
-    if (!avatar && cardGame) avatar = seatAvatarFallback(name, thinking, false);
-
-    // 牌桌（斗地主三席 / UNO 两人局）：头像在左并带「剩余张数」角标
-    // （公开信息），头像/身份/思考/气泡仍按座位一比一归属，绝不串台。
-    if (three || cardGame) {
-      const wrap = el("span", "seat-av-wrap");
-      if (avatar) wrap.appendChild(avatar);
-      const count = seatCountOf(match, i);
-      if (count != null) {
-        const badge = el("span", "dz-count-badge", String(count));
-        badge.title = `还剩 ${count} 张牌`;
-        badge.setAttribute("aria-label", `还剩 ${count} 张牌`);
-        wrap.appendChild(badge);
-      }
-      tile.appendChild(wrap);
-    } else {
-      tile.appendChild(el("span", seatMarkClass(match, i)));
-    }
-
-    const main = el("div", "seat-main");
-    // 身份行：名字单行省略（完整名字进 title），身份小片紧随其后；
-    // 状态行（思考中/代下中/等待加入）单独一行且高度固定——思考态切换不撑高卡片。
-    const idRow = el("div", "seat-name-row");
-    const nameEl = el("span", "seat-name", name);
-    nameEl.title = name;
-    idRow.appendChild(nameEl);
-    if (isMine) idRow.appendChild(el("span", "pill you", "你"));
-    // 三人桌：身份由名字承担（人设名/进阶对手名/陪练名），不再叠「陪练」小片；
-    // 阵营片移到状态行，名字获得完整一行（375px 不挤成「阿…」）。
-    // 教练/预设局同样按驱动判定：两席 coach 局的 agent 座位绝不能挂宿主名。
-    const kindLabel = three || isCoachMatch(match)
-      ? cardGame ? "" : seatIdentityLabel(match, seat, i)
-      : seatKindLabel(seat, seatPractice(i));
-    if (kindLabel && kindLabel !== name) idRow.appendChild(el("span", "pill", kindLabel));
-    main.appendChild(idRow);
-
-    const chips = el("div", "seat-chips");
-    if (cardGame && three) {
-      // 窄屏隐藏头像后，张数改由状态行左侧的紧凑数字承担（桌面端用头像角标，此处 CSS 隐藏）
-      const count = seatCountOf(match, i);
-      if (count != null) chips.appendChild(el("span", "dz-seat-count", `${count} 张`));
-    }
-    // 自家回合是「轮到你」而不是思考中：阵营片照常显示；别家思考中让位给状态
-    // 地主/农民只有斗地主有，UNO 的座位卡只写公开张数与「你」。
-    if (isDoudizhu(match) && three && !(thinking && !isMine)) {
-      const role = doudizhuRoleLabel(match.view, i);
-      if (role) chips.appendChild(el("span", `pill dz-role ${doudizhuRoleClass(match.view, i)}`, role));
-    }
-    if (seat.kind === "human" && !seat.joined) chips.appendChild(chipsPill("pill warn", "等待加入"));
-    // S3 代下 pill：所有视角可见（观战也知道这手由人设代下），只读不可切换
-    if (!over && delegatedOf(match) && seat.kind === "human") {
-      const who = getHostAgentName();
-      chips.appendChild(chipsPill("pill accent delegate-pill", `${who}${delegateWord(match)}`));
-    }
-    if (thinking && !isMine) {
-      if (seat.kind === "ai" || seat.kind === "bot") {
-        const tp = el("span", "pill think");
-        const who = (three ? seatIdentityLabel(match, seat, i) : seatKindLabel(seat, seatPractice(i))) || "思考中";
-        const verb = cardGame ? cardThinkingVerb(match).replace(/…$/, "") : "思考中";
-        tp.setAttribute("aria-label", `${who}${verb}`);
-        tp.appendChild(document.createTextNode(verb));
-        if (!cardGame) for (let k = 0; k < 3; k++) tp.appendChild(el("i", "tdot"));
-        chips.appendChild(tp);
-      } else if (!(seat.kind === "human" && !seat.joined)) {
-        chips.appendChild(chipsPill("pill", "行棋中"));
-      }
-    }
-    main.appendChild(chips);
-    tile.appendChild(main);
-
-    // 人设/进阶对手座位都挂公共头像 + 各自的 say 气泡（per-seat 单例，
-    // 座位每次重渲染时重新挂载，不重建、不打断计时）。
-    // 牌类两人局的头像已进左上角头像槽（带张数角标），这里不能再挂一次。
-    if (!three && !cardGame && identity === "nori") {
-      tile.appendChild(
-        getHostAvatar()
-          ? seatAvatarEl(getHostAvatar(), name, thinking, { agent: true })
-          : seatAvatarFallback(name, thinking, false)
-      );
-      const bubble = seatBubbleEl(i);
-      bubble.classList.remove("bubble-top");
-      tile.appendChild(bubble);
-    } else if (!three && !cardGame && identity === "agent") {
-      tile.appendChild(seatAvatarEl(getAgentAvatar(), name, thinking, { agent: true }));
-      tile.appendChild(seatBubbleEl(i));
-    } else if (!three && !cardGame && practice && seat.kind !== "human") {
-      // 陪练局：对手座位 say 气泡挂对手座位（独立单例）。
-      tile.appendChild(seatBubbleEl(i));
-    }
-
-    // 牌桌（三人桌斗地主 / 两人局 UNO）：人设/对手 say 气泡都钉在各自座位卡上
-    // （per-seat 单例），几何由 .seats-3 / .seats-card 收敛。
-    if ((three || cardGame) && seat.kind !== "human") {
-      const bubble = seatBubbleEl(i);
-      bubble.classList.add("bubble-top");
-      tile.appendChild(bubble);
-    }
-
-    box.appendChild(tile);
-  });
-
-  // 2 座位旧局保持原虚位补位；三人桌座位由服务端下发，不补。
-  if (!three) {
-    for (let i = seats.length; i < 2; i++) {
-      box.appendChild(el("div", "seat ghost-seat", `${seatColorName(seatLabelOf(match.labels, i))}虚位以待`));
-    }
-  }
-}
-
-function renderStatus(match) {
-  const line = $("status-line");
-  const info = statusInfo(match);
-  const aeroplane = String((match && match.kind) || "") === "aeroplane";
-  // 飞行棋有模块内的单一 live region（.aero-status，含「掷骰中」与真实结果）；
-  // 全局状态行只做视觉提示，避免同一回合被两处 live region 重复朗读。
-  // 其它棋种保持原来的 aria-live="polite" 行为。
-  if (aeroplane) line.removeAttribute("aria-live");
-  else if (!line.hasAttribute("aria-live")) line.setAttribute("aria-live", "polite");
-  line.className = `status-line k-${info.kind}`;
-  const participant = typeof match.me === "number" && match.me >= 0;
-  const spectating = !participant;
-  const text = spectating && !isOver(match) ? `观战中 · ${info.text}` : info.text;
-  // aria-live="polite": assigning the same string again re-announces it. Only
-  // touch the DOM when the text actually changes.
-  if (line.textContent !== text) line.textContent = text;
-  // 飞行棋参与者有模块自己的状态区：对局中不再重复同一条回合文案。
-  // 观战仍保留「观战中 · …」，终局仍沿用原有结果行逻辑（含和棋文字）。
-  const aeroDuplicate = aeroplane && participant && !isOver(match);
-  // 终局时结果已由玻璃胶囊（贴纸+结果词）呈现，状态行不再重复同一句
-  const rt = String((match.status && match.status.resultText) || "");
-  const draw = rt.includes("和") || rt.includes("平");
-  line.classList.toggle("hidden", aeroDuplicate || (isOver(match) && participant && !draw));
-}
-
-/* S3 队友区：陪练局里人设是我方队友——头像/身份/代下状态/发言气泡都在这条
- * 专属区域，绝不占用对手座位。人设参战局（对手位）不渲染本区域。
- * 元素常驻（match.html），每次 applyView 重绘内容；观战同样可见（只读）。
- * 人设不占座（教练阵容）时没有座位号：气泡挂在队友区头像旁，按「教练座位」
- * （-1）的单例队列展示。 */
-function renderMateZone(match) {
-  const zone = $("mate-zone");
-  if (!zone) return;
-  const show = !!match && isCoachMatch(match);
-  zone.classList.toggle("hidden", !show);
-  if (!show) {
-    const old = chat.seatBubbles.get(COACH_SEAT);
-    if (old && old.parentElement === zone) old.classList.remove("bubble-top");
-    return;
-  }
-  zone.textContent = "";
-
-  const over = isOver(match);
-  const mine = typeof match.me === "number" && match.me >= 0;
-  const delegated = delegatedOf(match);
-  const w = waitingOnSeat(match);
-  const noriActing = delegated && !over && mine && !!(w && w.index === match.me);
-  // The teammate/coach seat is the host agent (it does the delegating).
-  const persona = getHostAgentName();
-
-  // 教练/队友席是宿主主 agent：优先用当前人设的自拍参考图；宿主没配时
-  // 用名字首字占位。绝不套 game_agent 的头像。
-  const avWrap = el("span", "mate-avatar-wrap");
-  const hostSrc = getHostAvatar();
-  let av;
-  if (hostSrc) {
-    av = seatAvatarEl(hostSrc, persona, noriActing, { agent: true });
-    av.className = "mate-avatar" + (noriActing ? " wiggle" : "");
-  } else {
-    av = seatAvatarFallback(persona, noriActing, false);
-    av.className = "mate-avatar mate-avatar-fallback" + (noriActing ? " wiggle" : "");
-  }
-  avWrap.appendChild(av);
-  // 人设发言气泡挂头像包裹层内（侧向气泡，尾巴指向头像）。只挂一次：
-  // 之前的重复 append 会把气泡移到 zone，导致脱离头像锚点。
-  const bubble = seatBubbleEl(COACH_SEAT);
-  bubble.classList.remove("bubble-top");
-  avWrap.appendChild(bubble);
-  zone.appendChild(avWrap);
-
-  const nameBox = el("span", "mate-name-box");
-  nameBox.appendChild(el("span", "mate-name", persona));
-  nameBox.appendChild(el("span", "pill accent", "队友"));
-  zone.appendChild(nameBox);
-
-  const word = delegateWord(match);
-  if (!over && delegated) zone.appendChild(el("span", "pill accent mate-pill", `${word}中`));
-  else if (!over && canDelegate(match)) zone.appendChild(el("span", "pill mate-standby", `可${word}`));
-
-  // 说明文字单独成块（宽屏与身份/状态同排；窄屏按剩余宽度省略），
-  // 绝不把身份行挤换行，队友区高度恒定。
-  zone.appendChild(
-    el("span", "mate-text", isCardGame(match) ? "聊天里给你支招，也能替你出牌" : MATE_NOTE_TEXT)
-  );
+  if (pageDisposed || !view) return;
+  render.refresh(view);
 }
 
 /* 结果层：半透明毛玻璃胶囊（贴纸 + 结果词）。
@@ -709,101 +251,6 @@ function maybeConfetti(match) {
   if (key === confettiKey) return;
   confettiKey = key;
   confettiBurst($("board-shell"));
-}
-
-/* Empty-log copy: each game says its own thing — aeroplane opens with a roll, not a
- * stone on a board. */
-function emptyLogText(match) {
-  if (isCardGame(match)) return "还没有出牌，牌桌等第一手。";
-  if (isAeroplane(match)) return "还没有掷骰，等待第一位玩家。";
-  return "还没有落子，棋盘等第一手。";
-}
-
-/* Log row marker: card games keep the play icon, aeroplane gets a colour dot from the
- * same pink/blue/gold/purple theme as the board and info bar, other board games keep
- * the black/white stone. */
-function logMarkEl(match, seatIndex) {
-  if (isUno(match)) return el("span", "uno-log-ic");
-  if (isCardGame(match)) return el("span", "dz-log-ic");
-  if (!isAeroplane(match)) {
-    return el("span", `stone-ic sm ${seatStoneClass(match, seatIndex ?? 0)}`);
-  }
-  const dot = el("span", "aero-dot");
-  const colour = aeroColourOf(match, seatIndex);
-  if (colour == null) return dot; // no colour: neutral dot, no colour claim
-  dot.style.background = aeroColourTheme[colour].mid;
-  const label = `${aeroColourLabels[colour]}方`;
-  dot.title = label;
-  dot.setAttribute("role", "img");
-  dot.setAttribute("aria-label", label);
-  return dot;
-}
-
-function renderLog(match) {
-  const list = $("log-list");
-  list.textContent = "";
-  const log = Array.isArray(match.log) ? match.log : [];
-  const recent = log.slice(-LOG_SHOW).reverse();
-  if (!recent.length) {
-    list.appendChild(el("li", "log-empty", emptyLogText(match)));
-    return;
-  }
-  const seats = Array.isArray(match.seats) ? match.seats : [];
-  const practice = isPractice(match);
-  recent.forEach((entry, idx) => {
-    const li = el("li", "log-row" + (idx === 0 ? " latest" : ""));
-    const si = typeof entry.seat === "number" ? entry.seat : null;
-    const seat = si != null ? seats[si] : null;
-    li.appendChild(logMarkEl(match, si));
-    li.appendChild(
-      el(
-        "span",
-        "log-who",
-        seat
-          ? seatDisplay(seat, si, practice, match.labels)
-          : si != null
-            ? seatColorName(seatLabelOf(match.labels, si))
-            : "—"
-      )
-    );
-    const rawMove = entry.move != null ? String(entry.move) : "?";
-    // UNO：独立的中文日志口径。线上 log 条目只有 {seat, move, t}，move 是规范形式，
-    // 中文一律由 games/uno/logic.js 自己翻译；不经过 doudizhuParseCard /
-    // doudizhuMoveText，否则 play/draw/end/challenge 会被误翻成「过」或原样英文。
-    if (isUno(match)) {
-      li.appendChild(el("span", "mv", unoLogText(entry) || "?"));
-      const ut = fmtClock(entry.t);
-      if (ut) li.appendChild(el("time", "log-t", ut));
-      list.appendChild(li);
-      return;
-    }
-    // 牌类：出牌记录也渲染真实牌面（花牌/王只显示点数花色角标），叫分/过牌/认输仍用文字。
-    // 服务端 log.cards 优先；旧记录/测试 fixture 若只有牌 ID 文本则就地解析。
-    const rawCards = Array.isArray(entry.cards) ? entry.cards.filter(Boolean) : [];
-    const tokens =
-      rawCards.length > 0
-        ? rawCards
-        : isCardGame(match) && rawMove !== "resign"
-          ? rawMove.split(/[\s,，、]+/).filter(Boolean)
-          : [];
-    const parsed = tokens.map(doudizhuParseCard);
-    if (parsed.length && parsed.every(Boolean)) {
-      const row = el("span", "dz-log-cards");
-      tokens.forEach((token) => row.appendChild(doudizhuCardChip(token)));
-      li.appendChild(row);
-    } else {
-      const shown =
-        isCardGame(match) && rawMove !== "resign"
-          ? doudizhuMoveText(rawMove)
-          : rawMove === "resign"
-            ? "认输"
-            : rawMove;
-      li.appendChild(el("span", "mv", shown || "?"));
-    }
-    const t = fmtClock(entry.t);
-    if (t) li.appendChild(el("time", "log-t", t));
-    list.appendChild(li);
-  });
 }
 
 function actionBtn({ label, cls = "", disabled = false, act = "", onClick }) {
@@ -1104,39 +551,6 @@ function legacyCopy(text) {
   return ok;
 }
 
-
-/* ---------------- 游戏模块 ---------------- */
-
-function ensureModule(match) {
-  if (moduleReady) return moduleReady;
-  const shell = $("board-shell");
-  // 棋种专属信息条槽位（黑白棋计数/pass；五子棋保持 hidden，不加高页面）
-  const meta = $("board-meta");
-  if (meta) {
-    meta.textContent = "";
-    meta.className = "board-meta hidden";
-  }
-  const kind = /^[a-z][a-z0-9_]*$/.test(String(match.kind || "")) ? match.kind : "gomoku";
-  moduleReady = loadGameModule(kind)
-    .then((mod) => {
-      if (pageDisposed) return;
-      const skel = $("board-skel");
-      if (skel) skel.remove();
-      if (mod && mod.default && typeof mod.default.mount === "function") {
-        gameCtl = mod.default.mount(shell, { onPlace: place, meta });
-      } else {
-        shell.appendChild(el("p", "board-missing", "该游戏的棋盘组件尚未实现，观战与记录不受影响。"));
-      }
-    })
-    .catch(() => {
-      if (pageDisposed) return;
-      const skel = $("board-skel");
-      if (skel) skel.remove();
-      shell.appendChild(el("p", "board-missing", "棋盘加载失败，请刷新重试。"));
-    });
-  return moduleReady;
-}
-
 /* ---------------- Seat bubble rendering and per-seat queues ---------------- */
 
 const chat = {
@@ -1275,9 +689,9 @@ async function initUiConfig() {
   if (chatWin) chatWin.applyUiConfig(cfg);
   // 人设名可能晚于首帧到达：重绘一次座位/状态文案
   if (view) {
-    renderSeats(view);
-    renderMateZone(view);
-    renderStatus(view);
+    render.seats(view);
+    render.mate(view);
+    render.status(view);
   }
 }
 
@@ -1324,6 +738,7 @@ function disposeChat() {
   pageDisposed = true;
   conn?.destroy();
   speechFeed.dispose();
+  render.destroy();
   if (chatWin) {
     chatWin.destroy();
     chatWin = null;

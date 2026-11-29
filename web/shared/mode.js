@@ -406,11 +406,13 @@ export function seatIdentity(match, seat, index) {
   return seat.kind === "bot" ? "bot" : "";
 }
 
-/** 身份小片（3 座位紧凑版）：驱动方决定归属，不误挂人设名。 */
-export function seatIdentityLabel(match, seat, index) {
+/** 身份小片（3 座位紧凑版）：驱动方决定归属，不误挂人设名。
+ * `name` 可覆盖「人设名」这一格：在线房间的 AI 座位用的是在线昵称，
+ * 不是本机人设；缺省仍是宿主主 agent 名。 */
+export function seatIdentityLabel(match, seat, index, name = null) {
   if (!seat || seat.kind === "human") return "";
   const identity = seatIdentity(match, seat, index);
-  if (identity === "nori") return getHostAgentName();
+  if (identity === "nori") return name != null ? String(name) : getHostAgentName();
   if (identity === "agent") return "对手";
   if (identity === "bot") return "陪练";
   return "";
@@ -727,11 +729,12 @@ export function seatDisplay(seat, index, practice, labels) {
 }
 
 /** 座位上的身份小片：人设本人局 ai 座位=人设名；陪练局进阶对手座位=「对手」、
- * 陪练座位=「陪练」（名字本身已展示，不写死任何人设名）。 */
-export function seatKindLabel(seat, practice) {
+ * 陪练座位=「陪练」（名字本身已展示，不写死任何人设名）。
+ * `name` 可覆盖人设名（在线房间 = 在线 AI 昵称），缺省仍是宿主主 agent 名。 */
+export function seatKindLabel(seat, practice, name = null) {
   const kind = seat && seat.kind;
   // turn-driven ai seat = the host AI itself, not the plugin persona.
-  if (kind === "ai") return practice ? "对手" : getHostAgentName();
+  if (kind === "ai") return practice ? "对手" : name != null ? String(name) : getHostAgentName();
   if (kind === "bot") return "陪练";
   return "";
 }
@@ -740,12 +743,13 @@ export function seatKindLabel(seat, practice) {
 
 /** 代下时的状态行文案：本方回合 = 代下中；对方回合 = 已开启等待接手。
  * 不可代下（非本人/未开启）返回 null，由调用方走原状态逻辑。
- * act 可选「代打」（牌类用词），默认「代下」保持棋类文案不变。 */
-export function delegatedTurnStatus({ mine, delegated, myTurn, act } = {}) {
+ * act 可选「代打」（牌类用词），默认「代下」保持棋类文案不变。
+ * name 可覆盖执行代下的名字（在线房间 = 在线 AI 昵称），缺省沿用宿主主 agent 名。 */
+export function delegatedTurnStatus({ mine, delegated, myTurn, act, name = null } = {}) {
   if (!mine || !delegated) return null;
   const word = String(act || "") === "代打" ? "代打" : "代下";
   // Delegation is done by the host agent (it drives the notice turn).
-  const who = getHostAgentName();
+  const who = name != null ? String(name) : getHostAgentName();
   return myTurn
     ? { kind: "delegated", text: `${who}${word}中…` }
     : { kind: "wait", text: `${word}已开启：轮到你时${who}接手` };

@@ -17,8 +17,10 @@ import importlib.util
 import logging
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 from typing import Any
 
 from . import games
@@ -1121,6 +1123,280 @@ def _merged_recent_lines(
     return lines[-GROUP_VIEW_LIMIT:]
 
 
+def _view_fields(view: dict, fields: str) -> dict:
+    return {key: deepcopy(view[key]) for key in fields.split()}
+
+
+def _same_view_value(a: Any, b: Any) -> bool:
+    # Ordinary Python equality accepts True as 1, including in nested fields.
+    if type(a) is not type(b):
+        return False
+    if type(a) is list:
+        return len(a) == len(b) and all(_same_view_value(x, y) for x, y in zip(a, b))
+    if type(a) is dict:
+        return a.keys() == b.keys() and all(_same_view_value(a[k], b[k]) for k in a)
+    return a == b
+
+
+def _check_view_fields(view: dict, derived: dict, fields: str) -> None:
+    if any(not _same_view_value(view[key], derived[key]) for key in fields.split()):
+        raise ValueError("inconsistent game view")
+
+
+def _card_counts(view: dict, total: int, maximum: int) -> list[int]:
+    counts = view["counts"]
+    if (type(counts) is not list or len(counts) != total
+            or any(type(n) is not int or not 0 <= n <= maximum for n in counts)):
+        raise ValueError("invalid card counts")
+    return counts
+
+
+def _uno_view_state(view: dict, seat: Seat) -> dict:
+    from .games.uno.cards import COLORS, is_card, matches
+    from .games.uno.rules import _valid_discard
+
+    state = _view_fields(view, "phase players current direction top pendingDraw winner challenge lastMove drawn")
+    players = state["players"]
+    if (type(players) is not int or not 2 <= players <= 4 or seat >= players
+            or not _seats_in_range([state["current"]], players)
+            or state["phase"] not in ("play", "challenge", "over")
+            or type(state["direction"]) is not int or state["direction"] not in (-1, 1)
+            or (players == 2 and state["direction"] != 1)
+            or type(state["pendingDraw"]) is not int or state["pendingDraw"] != 0
+            or (state["lastMove"] is not None and type(state["lastMove"]) is not str)):
+        raise ValueError("invalid UNO view")
+    counts = _card_counts(view, players, 108)
+    hand, discard = deepcopy(view["hand"]), deepcopy(view["discardTop"])
+    if (type(hand) is not list or not all(is_card(card) for card in hand)
+            or type(discard) is not list or not 1 <= len(discard) <= 8
+            or not all(_valid_discard(card) for card in discard)
+            or not _valid_discard(state["top"]) or discard[-1] != state["top"]
+            or sum(counts) + len(discard) > 108):
+        raise ValueError("invalid UNO cards")
+    drawn, challenge, winner = state["drawn"], state["challenge"], state["winner"]
+    if drawn is not None and (
+        state["phase"] != "play" or state["current"] != seat or type(drawn) is not dict
+        or not _same_view_value(drawn.get("seat"), seat) or not is_card(drawn["card"])
+        or not matches(drawn["card"], state["top"]) or drawn.keys() != {"seat", "card"}
+    ):
+        raise ValueError("invalid UNO draw")
+    if state["phase"] == "challenge":
+        if (type(challenge) is not dict or challenge.keys() != {"by", "of", "card", "prevColor"}
+                or not _seats_in_range([challenge["by"], challenge["of"]], players)
+                or challenge["by"] != state["current"]
+                or (challenge["of"] + state["direction"]) % players != challenge["by"]
+                or challenge["card"] != "WD4" or state["top"]["card"] != "WD4"
+                or challenge["prevColor"] not in COLORS or len(discard) < 2
+                or challenge["prevColor"] != discard[-2]["color"]):
+            raise ValueError("invalid UNO challenge")
+    elif challenge is not None:
+        raise ValueError("unexpected UNO challenge")
+    if (winner is not None and (state["phase"] != "over" or not _seats_in_range([winner], players)
+                                or winner != state["current"])):
+        raise ValueError("invalid UNO winner")
+    if [i for i, count in enumerate(counts) if count == 0] != ([] if winner is None else [winner]):
+        raise ValueError("invalid UNO winner counts")
+    hands = [[None] * n for n in counts]
+    hands[seat] = hand
+    state.update(_view_seat=seat, seed=None, rng=None, deck=None, discard=discard, hands=hands)
+    return state
+
+
+def _doudizhu_view_state(view: dict, seat: Seat, mod: GameModule) -> dict:
+    from .games.doudizhu import is_card
+    from .games.doudizhu.cards import combo_name, interpretations
+
+    def play(raw: dict) -> dict:
+        item = _view_fields(raw, "seat cards combo n")
+        cards, combo = item["cards"], item["combo"]
+        if cards is None and combo is None:
+            item["name"] = "不要"
+        elif (type(cards) is list and 1 <= len(cards) <= 20 and all(is_card(c) for c in cards)
+              and len(set(cards)) == len(cards)
+              and any(_same_view_value(combo, c) for c in interpretations(cards))):
+            # The authority strips the presentation name, even for the trick.
+            item["name"] = combo_name(combo)
+        else:
+            raise ValueError("invalid public play")
+        return item
+
+    state = _view_fields(view, "phase handNo hands firstBidder redeals bid bidder bids landlord bombs scores results")
+    if type(state["bids"]) is not list or type(state["results"]) is not list:
+        raise ValueError("invalid Dou Dizhu round history")
+    # Bids are rendered verbatim by describe(). Keep only the public fields.
+    state["bids"] = [_view_fields(bid, "seat bid") for bid in state["bids"]]
+    state["results"] = [
+        _view_fields(result, "hand landlord winner landlordWon bid bombs spring antiSpring score deltas")
+        for result in state["results"]
+    ]
+    counts = _card_counts(view, 3, 20)
+    hand, bottom = deepcopy(view["hand"]), deepcopy(view["bottom"])
+    recent, trick = view["recent"], view["trick"]
+    if (type(hand) is not list or len(hand) != counts[seat] or not all(is_card(c) for c in hand)
+            or len(set(hand)) != len(hand)
+            or type(recent) is not list or len(recent) > 8 or any(type(p) is not dict for p in recent)
+            or type(state["bombs"]) is not int or not 0 <= state["bombs"] <= 14):
+        raise ValueError("invalid Dou Dizhu cards/history")
+    if state["phase"] == "bid":
+        if bottom is not None or trick is not None or recent:
+            raise ValueError("unexpected Dou Dizhu play in bidding")
+    elif (type(bottom) is not list or len(bottom) != 3 or not all(is_card(c) for c in bottom)
+          or len(set(bottom)) != len(bottom)):
+        raise ValueError("invalid Dou Dizhu bottom")
+    turn = view["turn"]
+    if (state["phase"] == "over") != (turn is None):
+        raise ValueError("invalid Dou Dizhu turn")
+    plays = [play(p) for p in recent]
+    state.update(turn=turn, bottom=bottom, trick=None if trick is None else play(trick), plays=plays)
+    cards = [[None] * n for n in counts]
+    cards[seat] = hand
+    # Check the existing state vocabulary without substituting fake card IDs.
+    if mod.validate_state(dict(state, turn=0 if turn is None else turn,
+                               bottom=bottom or [], cards=[hand, [], []], rng=0,
+                               passes=0, playsBy=[0, 0, 0])):
+        raise ValueError("invalid Dou Dizhu state")
+    if (state["hands"] not in (1, 3, 6) or not 1 <= state["handNo"] <= state["hands"]
+            or any(p["n"] < 0 for p in plays)):
+        raise ValueError("invalid Dou Dizhu history")
+    for result in state["results"]:
+        if (not _seats_in_range([result["landlord"], result["winner"]], 3)
+                or any(type(result[key]) is not int for key in ("hand", "bid", "bombs", "score"))
+                or any(type(result[key]) is not bool for key in ("landlordWon", "spring", "antiSpring"))
+                or type(result["deltas"]) is not list or len(result["deltas"]) != 3
+                or any(type(delta) is not int for delta in result["deltas"])):
+            raise ValueError("invalid Dou Dizhu result")
+    state.update(cards=cards, rng=None, _view_seat=seat)
+    return state
+
+
+def _chess_view_state(view: dict, mod: GameModule) -> dict:
+    from .games.chess.rules import chess_from_fen, fen_of, legal_moves, rep_key, to_pos
+
+    board = view["board"]
+    if type(board) is not str:
+        raise ValueError("invalid chess board")
+    state = _view_fields(view, "turn castling ep halfmove plies captured")
+    state.update(fullmove=view["moveNumber"], history=[""])
+    if len(board) == 64 and "/" not in board:
+        # The current authority's board field is the flat 64-square board;
+        # a FEN-valued board is also accepted when its metadata agrees.
+        state["board"] = board
+    else:
+        fen_state = chess_from_fen(board)
+        state["board"] = fen_state["board"]
+        if board != fen_of(state):
+            raise ValueError("inconsistent FEN")
+    for key in ("last", "result"):
+        if key in view:
+            state[key] = _view_fields(view[key], "uci san from to" if key == "last" else "winner text")
+    if (not _same_view_value(view["over"], "result" in state)
+            or (state["plies"] > 0 and "last" not in state)
+            or mod.validate_state(state)):
+        raise ValueError("invalid chess position")
+    pos = to_pos(state)
+    # Prior repetitions are never sent; retain the authoritative result if
+    # already over, and only the current repetition key for move validation.
+    state["history"] = [rep_key(pos, legal_moves(pos))]
+    return state
+
+
+def state_from_public_view(kind_or_module: str | GameModule, view: dict, seat: int) -> Any | None:
+    """Rebuild a detached, seat-scoped position from an authoritative game view.
+
+    This is not a resumable match snapshot. UNO and Dou Dizhu reserve ``None``
+    slots for unknown cards and validate (but do not enact) moves. Aeroplane
+    likewise accepts a legal roll without rolling unknown RNG. Chess has no
+    historical repetition keys. Callers must submit moves to the authority.
+    """
+    try:
+        kind = kind_or_module if isinstance(kind_or_module, str) else kind_or_module.kind
+        mod = games.get(kind)
+        if (type(view) is not dict or view.get("kind", kind) != kind
+                or type(seat) is not int or not 0 <= seat < mod.players.max):
+            return None
+        you = seat + 1 if kind in ("gomoku", "reversi") else ("wb"[seat] if kind == "chess" else seat)
+        if not _same_view_value(view["you"], you):
+            return None
+        if kind in ("gomoku", "reversi"):
+            state = _view_fields(view, "size cells toPlay moves")
+            if "last" in view and view["last"] is not None:
+                state["last"] = view["last"]
+            if state["moves"] and "last" not in state:
+                return None
+            if kind == "gomoku":
+                if view.get("winLine") is not None:
+                    state["winLine"] = deepcopy(view["winLine"])
+                if "full" in view:
+                    state["full"] = view["full"]
+                checks = ""
+            else:
+                state.update(_view_fields(view, "flipped over"))
+                if "passed" in view:
+                    state["passed"] = view["passed"]
+                if any(type(n) is not int or not 0 <= n < 64 for n in state["flipped"]):
+                    return None
+                checks = "legal" if seat in mod.waiting_on(state) or not _same_view_value(view["legal"], {}) else ""
+            if mod.validate_state(state):
+                return None
+            if kind == "gomoku":
+                from .games.gomoku import _five_through
+
+                last = state.get("last")
+                cells = state["cells"]
+                if last is not None and cells[last] != 3 - state["toPlay"]:
+                    return None
+                line = _five_through(cells, state["size"], last, cells[last]) if last is not None else None
+                if line != state.get("winLine") or bool(state.get("full")) != (line is None and all(cells)):
+                    return None
+        elif kind == "chess":
+            state = _chess_view_state(view, mod)
+            checks = "check checkSquare material legal"
+        elif kind == "aeroplane":
+            state = _view_fields(view, "takeoff colours toMove phase roll rollBy sixes turn winner events prev last")
+            state["planes"] = [[p["progress"] for p in player["planes"]] for player in view["players"]]
+            if (seat >= len(state["colours"]) or mod.validate_state(dict(state, rng=0))
+                    or (state["phase"] == "choose"
+                        and (state["roll"] is None or state["rollBy"] != state["toMove"]))):
+                return None
+            state["rng"] = None
+            checks = "players"
+            if ((state["phase"] == "choose" and seat == state["toMove"])
+                    or not _same_view_value(view["choices"], [])):
+                checks += " choices"
+        elif kind == "doudizhu":
+            state = _doudizhu_view_state(view, seat, mod)
+            checks = "counts legalBids canPass myTurn multiplier"
+            # Compare projected plays without their engine-only presentation names.
+            derived = mod.view(state, seat)
+            if type(view["latest"]) is not list or len(view["latest"]) != 3:
+                return None
+            for supplied, expected in zip(view["latest"], derived["latest"]):
+                if supplied is not None:
+                    supplied = _view_fields(supplied, "seat cards combo n")
+                if expected is not None:
+                    expected = _view_fields(expected, "seat cards combo n")
+                if not _same_view_value(supplied, expected):
+                    return None
+            if type(view["hints"]) is not list or len(view["hints"]) != len(derived["hints"]):
+                return None
+            for supplied, expected in zip(view["hints"], derived["hints"]):
+                fields = "move cards combo"
+                if not _same_view_value(_view_fields(supplied, fields), _view_fields(expected, fields)):
+                    return None
+            _check_view_fields(view, derived, checks)
+            return state
+        elif kind == "uno":
+            state = _uno_view_state(view, seat)
+            checks = "counts legal myTurn"
+        else:
+            return None
+        if checks:
+            _check_view_fields(view, mod.view(state, seat), checks)
+        return state
+    except Exception:  # Untrusted/malformed payloads use the caller's fallback.
+        return None
+
+
 def agent_view_text(
     match: Match,
     seat: Seat,
@@ -1175,6 +1451,40 @@ def agent_view_text(
             for i, s in enumerate(match.seats)
         )
     )
+    assistance = None
+
+    def analysis_allowed() -> bool:
+        nonlocal assistance
+        assistance = _host_module("assistance")
+        analysis_enabled = getattr(assistance, "analysis_enabled", None)
+        return threat_analysis and (not getattr(mod, "supports_levels", False)
+                                    or not callable(analysis_enabled) or analysis_enabled(match, seat))
+
+    def recommendation() -> str:
+        recommendation_text = getattr(assistance, "recommendation_text", None)
+        if seat in status.waiting_on and callable(recommendation_text):
+            try:
+                return recommendation_text(match, seat)
+            except Exception:  # Optional assistance must not prevent rendering a position.
+                logger.debug("对局 %s 候选招法渲染失败", match.id, exc_info=True)
+        return ""
+
+    return _render_agent_view(
+        out, mod, match.state, seat, names, status, kind=match.kind,
+        describe=lambda: _safe_describe(mod, match, seat, names),
+        recent=lambda: _merged_recent_lines(match, names, seat, chat_limit, group_messages),
+        plan_text=plan_text, plan_review=plan_review,
+        analysis_allowed=analysis_allowed, recommendation=recommendation,
+        include_rules=include_rules, include_move_syntax=include_move_syntax,
+        include_instructions=include_instructions,
+    )
+
+
+def _render_agent_view(
+    out, mod, state, seat, names, status, *, kind: str, describe, recent, plan_text, plan_review,
+    analysis_allowed, recommendation, include_rules, include_move_syntax, include_instructions,
+    status_text=None,
+) -> str:
     rules = str(getattr(mod, "rules", "") or "").strip()
     if rules and include_rules:
         out.append("")
@@ -1185,7 +1495,10 @@ def agent_view_text(
         out.append(f"Move syntax: {move_help}.")
     out.append("")
     out.append("Current position:")
-    if status.result_text:
+    if status_text is not None:
+        if status_text:
+            out.append(status_text)
+    elif status.result_text:
         out.append(f"GAME OVER: {status.result_text}.")
     elif seat in status.waiting_on:
         if include_instructions:
@@ -1200,13 +1513,11 @@ def agent_view_text(
         out.append(
             f"Status: waiting for {', '.join(names[s] for s in status.waiting_on)}."
         )
-    # 与 describe_match 同口径：坏局面（快照缺键/结构不符或内存态被污染）
-    # 只降级为占位文本，不把渲染异常漏进 game_agent 的每轮决策。
-    description = _safe_describe(mod, match, seat, names)
+    description = describe()
     if not include_instructions:
         description = description.replace(" (do not repeat in table speech)", "")
     out.append(description)
-    if games.hides_private_hand(match.kind) and include_instructions:
+    if include_instructions and games.hides_private_hand(kind):
         # 牌类有隐藏信息：规则里“只能聊公开动作/张数”容易被读成“不要
         # 说话”。这里给一条正向许可，配合系统 prompt 的同轮短话要求，
         # 让模型知道可以聊公开信息与气氛，只是不能报私牌。
@@ -1216,11 +1527,11 @@ def agent_view_text(
             "the mood in one or two short lines; never reveal your private "
             "hand or strategy."
         )
-    recent = _merged_recent_lines(match, names, seat, chat_limit, group_messages)
-    if recent:
+    recent_lines = recent()
+    if recent_lines:
         out.append("")
         out.append("Recent messages:")
-        out.extend(recent)
+        out.extend(recent_lines)
     plan_lines: list[str] = []
     if plan_text:
         review = "（局面可能已变化，必要时可调整，但仍优先执行计划）" if plan_review else ""
@@ -1232,7 +1543,7 @@ def agent_view_text(
     plan_fn = getattr(mod, "plan_prompt", None)
     if callable(plan_fn):
         try:
-            strategy = str(plan_fn(match.state, seat) or "").strip()
+            strategy = str(plan_fn(state, seat) or "").strip()
         except Exception:
             strategy = ""
         if strategy:
@@ -1240,17 +1551,12 @@ def agent_view_text(
     if plan_lines:
         out.append("")
         out.extend(plan_lines)
-    assistance = _host_module("assistance")
-    analysis_enabled = getattr(assistance, "analysis_enabled", None)
-    recommendation_text = getattr(assistance, "recommendation_text", None)
-    if threat_analysis and getattr(mod, "supports_levels", False) and callable(analysis_enabled):
-        threat_analysis = analysis_enabled(match, seat)
-    if threat_analysis:
+    if analysis_allowed():
         summary_fn = getattr(mod, "threat_summary", None)
         threat_text = ""
         if callable(summary_fn):
             try:
-                threat_text = str(summary_fn(match.state, seat) or "").strip()
+                threat_text = str(summary_fn(state, seat) or "").strip()
             except Exception:
                 threat_text = ""
         if threat_text:
@@ -1260,12 +1566,99 @@ def agent_view_text(
                 "informational, it cannot override the plan):"
             )
             out.append(threat_text)
-    recommendation = ""
-    if seat in status.waiting_on and callable(recommendation_text):
-        try:
-            recommendation = recommendation_text(match, seat)
-        except Exception:  # Optional assistance must not prevent rendering a position.
-            logger.debug("对局 %s 候选招法渲染失败", match.id, exc_info=True)
-    if recommendation:
-        out.extend(["", recommendation])
+    candidate_text = recommendation()
+    if candidate_text:
+        out.extend(["", candidate_text])
     return "\n".join(out)
+
+
+def agent_view_text_from_view(
+    kind_or_module: str | GameModule,
+    view: dict,
+    seat: int,
+    *,
+    names: list[str],
+    labels: list[str] | None = None,
+    status_text: str | None = None,
+    plan_text: str = "",
+    chat_lines: Sequence[str] | None = None,
+    chat_limit: int = 3,
+    assistance_text: str | None = None,
+    threat_analysis: bool = True,
+    include_rules: bool = True,
+    include_move_syntax: bool = True,
+    include_instructions: bool = True,
+) -> str | None:
+    """Render a trusted seat projection; malformed inputs return ``None``.
+
+    ``names`` and optional ``labels`` are in seat order. ``chat_lines`` are
+    already formatted, public, oldest first; default is no chat. A non-None
+    ``status_text`` replaces the derived status line verbatim. For out-of-band
+    results such as resignation, pass a line starting with ``GAME OVER:``.
+    ``assistance_text=None`` computes the same top-three candidates as local
+    delegation for this seat; ``""`` disables candidates. Candidates are only
+    shown on this seat's active turn. No reconstructed state is persisted.
+    """
+    try:
+        state = state_from_public_view(kind_or_module, view, seat)
+        if state is None:
+            return None
+        kind = kind_or_module if isinstance(kind_or_module, str) else kind_or_module.kind
+        mod = games.get(kind)
+        game_labels = mod.seat_labels(state)
+        total = len(game_labels)
+        if len(names) != total or not all(type(name) is str for name in names):
+            return None
+        if labels is None:
+            labels = game_labels
+        if len(labels) != total or not all(type(label) is str for label in labels):
+            return None
+        waiting, result = mod.waiting_on(state), mod.outcome(state)
+        result_text = None
+        if result is not None:
+            who = f"{'、'.join(names[i] for i in result.winners)} 胜" if result.winners else "和局"
+            result_text = f"{who} · {result.text}"
+        terminal = result is not None or (status_text is not None and status_text.startswith("GAME OVER:"))
+        status = MatchStatus(waiting_on=[] if terminal else waiting, outcome=result, result_text=result_text)
+
+        def recommendation() -> str:
+            if seat not in status.waiting_on:
+                return ""
+            if assistance_text is not None:
+                return assistance_text
+            if not mod.supports_levels:
+                return ""
+            # Feed the existing policy a minimal in-memory match interface. The
+            # human is the delegate's seat, not necessarily seat zero.
+            try:
+                assistance = _host_module("assistance")
+                recommend = getattr(assistance, "recommendation_text", None)
+                if callable(recommend):
+                    delegated = SimpleNamespace(
+                        kind=kind, state=state,
+                        seats=[SimpleNamespace(kind="human" if i == seat else "bot") for i in range(total)],
+                        mode_options={"mode": "bot", "delegation": True},
+                    )
+                    return recommend(delegated, seat)
+            except Exception:
+                pass  # Optional advice must not block the position or log private payloads.
+            return ""
+
+        out = [f"Game online · {mod.name['en']} ({mod.name['zh']}) · {total} players"]
+        if include_instructions:
+            out.append(f"You are {names[seat]} in seat {seat} ({labels[seat]}).")
+        out.append("Seats: " + " · ".join(
+            f"{i} {name}" + (f" ({labels[i]})" if labels[i] else "") for i, name in enumerate(names)
+        ))
+        return _render_agent_view(
+            out, mod, state, seat, names, status, kind=kind,
+            describe=lambda: mod.describe(state, seat, names),
+            recent=lambda: chat_lines[-chat_limit:] if chat_lines is not None and chat_limit > 0 else (),
+            plan_text=plan_text, plan_review=False,
+            analysis_allowed=lambda: threat_analysis and not terminal,
+            recommendation=recommendation, status_text=status_text,
+            include_rules=include_rules, include_move_syntax=include_move_syntax,
+            include_instructions=include_instructions,
+        )
+    except Exception:  # No payload logging: the view may hold private cards.
+        return None

@@ -109,8 +109,9 @@ function onlineState(kind) {
   };
 }
 
+let servedKind = "uno";
 const server = createServer(async (req, res) => {
-  const { pathname } = new URL(req.url, "http://localhost");
+  const { pathname, searchParams } = new URL(req.url, "http://localhost");
   const json = (data) => {
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({ ok: true, data }));
@@ -119,8 +120,9 @@ const server = createServer(async (req, res) => {
     if (pathname.startsWith(`${API}/`)) {
       const endpoint = pathname.slice(API.length);
       if (endpoint === "/online") {
-        const kind = new URL(req.headers.referer || "http://localhost/", "http://localhost").searchParams.get("kind");
-        return json(onlineState(kind === "doudizhu" ? "doudizhu" : "uno"));
+        // index.html 带了 referrer=no-referrer，不能靠 referer 判棋种；
+        // 用最近一次页面请求的 ?kind= 决定这一局服务哪个房间。
+        return json(onlineState(servedKind));
       }
       if (endpoint === "/ui-config") return json({ chat_enabled: false, host_agent_name: "搭档", agent_name: "搭档" });
       if (endpoint === "/games") return json({ host_agent_name: "搭档", games: [], current: null, active_matches: [] });
@@ -133,6 +135,7 @@ const server = createServer(async (req, res) => {
     }
     if (!pathname.startsWith(`${PAGE}/`)) throw new Error("not found");
     const relative = pathname.slice(PAGE.length + 1) || "index.html";
+    if (relative === "index.html") servedKind = searchParams.get("kind") === "doudizhu" ? "doudizhu" : "uno";
     const file = path.join(WEB, relative);
     const type = MIME[extname(file)];
     if (type) res.setHeader("content-type", type);
@@ -336,8 +339,20 @@ try {
             + ` || [...document.querySelectorAll("#actions button")].some((b) => /认输/.test((b.textContent || "").trim())))`
           : `!!document.querySelector("#online-room:not(.hidden)") && !!document.querySelector(".${cls}-table")`
             + ` && !!document.querySelector("#online-resign")`;
+        // 在线面板要等 hub 绑定 tab 之后才切得过去：重复点几次，避免抢在
+        // 模块加载完成前点空（否则面板一直 hidden，房间根本不会渲染）。
         const setup = surface === "online"
-          ? `document.getElementById("tab-online")?.click()`
+          ? `(() => {
+              const switchToOnline = () => {
+                const panel = document.getElementById("panel-online");
+                const tab = document.getElementById("tab-online");
+                if (tab && panel && panel.classList.contains("hidden")) tab.click();
+              };
+              switchToOnline();
+              setTimeout(switchToOnline, 250);
+              setTimeout(switchToOnline, 900);
+              return true;
+            })()`
           : "";
         let result;
         try {

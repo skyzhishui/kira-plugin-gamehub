@@ -15,7 +15,8 @@ import { fileURLToPath } from "node:url";
 import { seatMarkClass } from "../shared/mode.js";
 
 const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const matchSrc = fs.readFileSync(path.resolve(WEB_ROOT, "match.js"), "utf8");
+// 座位卡片渲染核心已抽到 shared/match-render.js（本地对局与在线房间共用）。
+const matchSrc = fs.readFileSync(path.resolve(WEB_ROOT, "shared/match-render.js"), "utf8");
 
 /** 取 [startMarker, endMarker) 之间的源码片段（endMarker 必须出现在其后）。 */
 function sliceBetween(src, startMarker, endMarker) {
@@ -50,7 +51,7 @@ test("未知/缺省棋种保留旧兜底（按座位序号黑白）", () => {
 });
 
 test("牌类座位卡：两人局 UNO 与斗地主同款头像 + 剩余张数角标", () => {
-  const seats = sliceBetween(matchSrc, "function renderSeats(match) {", "function renderStatus(match) {");
+  const seats = sliceBetween(matchSrc, "function seats(match) {", "function status(match) {");
   // 头像槽 + 张数角标必须对牌类两人局同样生效（不只三人桌）。
   assert.match(seats, /if \(three \|\| cardGame\) \{\s*\n\s*const wrap = el\("span", "seat-av-wrap"\)/);
   assert.match(seats, /const count = seatCountOf\(match, i\)/, "必须取公开张数");

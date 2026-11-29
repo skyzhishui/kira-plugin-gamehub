@@ -78,6 +78,8 @@ class Uno(GameModule):
         return rules.validate_state(state)
 
     def view(self, state: UnoState, viewer: Seat | None) -> dict[str, Any]:
+        if "_view_seat" in state and viewer != state["_view_seat"]:
+            viewer = None
         you = viewer if type(viewer) is int and 0 <= viewer < state["players"] else None
         drawn, challenge = state["drawn"], state["challenge"]
         return {

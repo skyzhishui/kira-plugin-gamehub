@@ -30,6 +30,37 @@ test("视图切换是 tab + 两个整页面板，本地入口保持在本地面�
   assert.ok(localGames > localStart && localGames < onlineStart, "本地棋桌入口必须留在本地面板");
 });
 
+test("视图切换并入页头同一行：状态 / 玩家身份 / 在线大厅 / 视图切换", () => {
+  // 旧结构是 header 下面的独立 <nav>；现在 tab 必须留在 .hero-bar 里，
+  // 一行放完并省掉整行高度。
+  const barStart = html.indexOf('<div class="hero-bar">');
+  const navAt = html.indexOf('<nav class="hub-tabs"');
+  const headerEnd = html.indexOf("</header>");
+  assert.ok(barStart > 0 && navAt > barStart, "tab 导航要落在 hero-bar 之后");
+  assert.ok(navAt < headerEnd, "tab 导航要留在 </header> 之内，不再另起一行");
+  assert.doesNotMatch(html, /<\/header>\s*<nav class="hub-tabs"/, "页头之后不能再有独立 tab 导航行");
+
+  // 直接子节点判定：从 hero-bar 开标签扫到 nav，div/details 必须仍未闭合（深度 1）。
+  const slice = html.slice(barStart, navAt);
+  const depth = (slice.match(/<(div|details)\b/g) || []).length
+    - (slice.match(/<\/(div|details)>/g) || []).length;
+  assert.equal(depth, 1, "tab 导航要是 .hero-bar 的直接子节点");
+
+  // 同一行里其它三样仍在：连接状态、玩家身份、在线大厅。
+  for (const id of ['id="hub-conn"', 'id="identity"', 'id="online"']) {
+    const at = html.indexOf(id);
+    assert.ok(at > barStart && at < navAt, `${id} 要排在 tab 导航之前`);
+  }
+
+  const css = read("app.css");
+  // 窄屏：tab 整行落到第二行并铺满，仍是同一条导航。
+  assert.match(css, /@media \(max-width: 720px\) \{\s*\.hero-bar \.hub-tabs \{ flex: 1 1 100%; \}/,
+    "窄屏要让 tab 独占第二行");
+  assert.match(css, /\.hero-bar:has\(\.identity\[open\]\) \{ align-items: flex-start; \}/,
+    "折叠卡展开时整行顶部对齐，弹层不被撑到中间");
+  assert.doesNotMatch(css, /\.hub-tabs \{[^}]*align-self: flex-start/, "tab 不再作为独立块对齐");
+});
+
 test("在线面板占用整页宽度，未连接时有独立落地卡", () => {
   assert.match(html, /id="online-hall"/);
   assert.match(html, /id="online-connect-prompt"/);

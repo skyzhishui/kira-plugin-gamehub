@@ -4,8 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>游戏中心</title>
+  <meta name="referrer" content="no-referrer">
   <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20100%20100'%3E%3Ctext%20y='.9em'%20font-size='90'%3E%E2%99%9F%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="./app.css?v=k23">
+  <link rel="stylesheet" href="./app.css?v=k28">
   <script>
     /* 主题跟随 KiraAI WebUI（本页不提供独立切换），与宿主 stores/app.ts 同一口径：
        localStorage["theme"]（"light"|"dark"）→ documentElement 上的 dark 类；
@@ -47,7 +48,7 @@
             <p class="hero-sub">与<span id="hero-agent">AI</span>对坐一局，或让陪练陪你练手</p>
           </div>
         </div>
-        <!-- 横幅下方一条细导航：连接状态 / 玩家身份 -->
+        <!-- 横幅下方一条细导航：连接状态 / 玩家身份 / 在线大厅 / 视图切换，桌面同一行放完 -->
         <div class="hero-bar">
           <span id="hub-conn" class="conn-chip loading"><i class="dot"></i><span id="hub-conn-label">加载中</span></span>
           <details id="identity" class="identity">
@@ -129,18 +130,18 @@
               </div>
             </div>
           </details>
+          <!-- 视图切换：本地棋桌 / 在线大厅。两个面板互斥，各自占满页面宽度。
+               并入 hero-bar 同一行，省掉单独一条 tab 导航带来的整行高度。 -->
+          <nav class="hub-tabs" role="tablist" aria-label="游戏中心视图">
+            <button id="tab-local" class="hub-tab is-active" type="button" role="tab"
+                    aria-selected="true" aria-controls="panel-local">本地棋桌</button>
+            <button id="tab-online" class="hub-tab" type="button" role="tab"
+                    aria-selected="false" aria-controls="panel-online" tabindex="-1">
+              在线大厅<span id="tab-online-count" class="chip tab-count hidden"></span>
+            </button>
+          </nav>
         </div>
       </header>
-
-      <!-- 视图切换：本地棋桌 / 在线大厅。两个面板互斥，各自占满页面宽度。 -->
-      <nav class="hub-tabs" role="tablist" aria-label="游戏中心视图">
-        <button id="tab-local" class="hub-tab is-active" type="button" role="tab"
-                aria-selected="true" aria-controls="panel-local">本地棋桌</button>
-        <button id="tab-online" class="hub-tab" type="button" role="tab"
-                aria-selected="false" aria-controls="panel-online" tabindex="-1">
-          在线大厅<span id="tab-online-count" class="chip tab-count hidden"></span>
-        </button>
-      </nav>
 
       <div id="panel-local" class="hub-panel" role="tabpanel" aria-labelledby="tab-local">
 
@@ -238,6 +239,6 @@
     </form>
   </dialog>
 
-  <script type="module" src="./hub.js?v=k41"></script>
+  <script type="module" src="./hub.js?v=k47"></script>
 </body>
 </html>

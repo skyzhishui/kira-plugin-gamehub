@@ -11,6 +11,8 @@ import test from "node:test";
 
 const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
 const hub = read("online-hub.js");
+const roomView = read("online-room.js");
+const render = read("shared/match-render.js");
 const uno = read("games/uno/table.js");
 const unoCss = read("games/uno/table.css");
 const dz = read("games/doudizhu/table.js");
@@ -31,15 +33,17 @@ test("座位顺序从本人座位起环绕：两端结构对称，只有座号�
   // 观战/无座位保持服务端顺序
   assert.deepEqual(seatsFromViewer({ ...room, seat: null }).map((s) => s.seat), [0, 1]);
   assert.equal(seatLayout(room).length, 2);
-  assert.match(hub, /seatsFromViewer\(/);
-  assert.match(hub, /seat-card is-turn|classList\.add\("is-turn"\)/);
+  // 在线房间用同一套座位卡片：顺序由适配层给出，渲染器只按座位号铺，
+  // 回合高亮由共享渲染核心（.seat.active）承担。
+  assert.match(roomView, /seatOrderFromViewer\(/);
+  assert.match(render, /tile\.classList\.add\("active"\)/);
 });
 
 test("当前回合：房间座位 + 牌桌都有明确指示，不只靠颜色", () => {
-  // 房间：座位卡 is-turn + 状态位「轮到你/出牌中」
-  assert.match(hub, /classList\.add\("is-turn"\)/);
-  assert.match(hub, /"轮到你"/);
-  assert.match(hub, /"出牌中"/);
+  // 房间：与本地对局同一套座位卡（active + 状态片），状态行写「轮到你/思考中」。
+  assert.match(render, /tile\.classList\.add\("active"\)/);
+  assert.match(render, /轮到你\$\{turnVerb\(match\)\}/);
+  assert.match(render, /cardThinkingVerb\(match\)/);
   // UNO：顶部回合胶囊 + 座位芯片 active
   assert.match(uno, /uno-turn/);
   assert.match(uno, /is-mine/);
@@ -61,18 +65,18 @@ test("可见的弃牌/出牌记录随版本更新，不只在日志里", () => {
   assert.match(dzCss, /\.dz-recent/);
 });
 
-test("房间聊天：自身滚动 + 可见滚动条 + 发送区在滚动容器外", () => {
-  assert.match(hub, /scroller\.id = "room-chat"/);
-  assert.match(hub, /role", "log"/);
-  assert.match(hub, /roomDraft/);
-  assert.match(hub, /roomScroll/);
-  assert.match(css, /\.online-room-body \.online-chat/);
+test("房间聊天：复用对局聊天面板（自身滚动 + 发送区在滚动容器外）", () => {
+  // 房间聊天不再自己拼一套列表：直接用 chat-panel.js（与本地对局同一实现）。
+  assert.match(hub, /createChatPanel\(\{/);
+  assert.match(hub, /title: "房间聊天"/);
+  assert.match(hub, /panel\.sync\(chatMessages\(/);
+  assert.match(read("chat-panel.js"), /scroller\.setAttribute\("role", "log"\)/);
+  assert.match(css, /\.chat-win-list-wrap/);
   assert.match(css, /scrollbar-gutter:\s*stable/);
-  assert.match(css, /\.online-room .*::-webkit-scrollbar/);
-  // 聊天块不把发送区包进滚动容器
-  const roomChat = hub.slice(hub.indexOf("function roomChat("), hub.indexOf("function delegateButton("));
-  assert.doesNotMatch(roomChat, /online-chat[\s\S]{0,200}composeRow/,
-    "composeRow 要在滚动容器之外");
+  // 滚动容器只包消息列表：发送表单在 .chat-win-list-wrap 之外。
+  const panel = read("chat-panel.js");
+  assert.match(panel, /listWrap\.appendChild\(scroller\)/);
+  assert.match(panel, /body\.appendChild\(listWrap\);[\s\S]{0,900}body\.appendChild\(form\)/);
 });
 
 test("认输：playing + 玩家有席才出现，载荷只有 seat/expected_chair_epoch", () => {
@@ -86,12 +90,12 @@ test("认输：playing + 玩家有席才出现，载荷只有 seat/expected_chai
   assert.match(hub, /ONLINE\.resignArmed/);
   assert.match(hub, /再点一次确认认输/);
   // 与代打/接管同一操作行、离开之前
-  const resignAt = hub.indexOf("actions.appendChild(resignButton(room))");
-  const roomLeaveAt = hub.indexOf('leave.id = "online-room-leave"');
+  const resignAt = hub.indexOf("row.appendChild(resignButton(room))");
+  const roomLeaveAt = hub.indexOf('id: "online-room-leave"');
   assert.ok(resignAt > 0 && roomLeaveAt > resignAt, "认输按钮要在「离开房间」之前");
   // 只有真正的「服务端没这个命令」才收入口：载荷/瞬时错误不能把按钮藏一整个会话
   const resignRoomFn = hub.slice(hub.indexOf("async function resignRoom("),
-    hub.indexOf("/** 房间 UI 签名"));
+    hub.indexOf("/** 这把椅子是不是本机 AI 坐着"));
   assert.match(resignRoomFn, /unsupported_command/);
   assert.match(resignRoomFn, /\[404, 405, 501\]/);
   assert.doesNotMatch(resignRoomFn, /invalid_request|not_found/);
@@ -116,7 +120,7 @@ test("轮询稳定：房间帧签名 + 单调守卫 + 未变化不重画", async
   assert.equal(norm.seq, 7);
   // hub 里有未变化短路与命令后忽略旧 GET
   assert.match(hub, /roomFrameKey\(room\)/);
-  assert.match(hub, /if \(ONLINE\.roomFrame === uiKey/);
+  assert.match(hub, /if \(shell && ONLINE\.roomFrame === uiKey && slot\.firstChild\)/);
   assert.match(hub, /reqSeq < onlineLastCmdSeq/);
   assert.match(hub, /onlineLastCmdSeq = \+\+onlineReqSeq/);
 });
@@ -164,6 +168,7 @@ test("评审修复：tab/弹窗/头部/Enter/断点/同名/隐藏挂载", () => 
   // W-M7：胶囊用同一套消歧标签
   assert.match(hub, /const label = personLabel\(\{ display: m\.display, identity_id: m\.identity_id \}, collisionNames\)/);
   // W-M8：隐藏宿主（宽度 0）不挂棋盘，等到可见再挂
-  assert.match(hub, /if \(!host\.clientWidth\) return false;/);
-  assert.match(hub, /new ResizeObserver/);
+  // W-M8：隐藏宿主（宽度 0）不挂棋盘，等它可见再挂（下一帧重试）。
+  assert.match(hub, /if \(shell\.boardShell\.clientWidth \|\| shell\.boardTries > 0 \|\| typeof requestAnimationFrame !== "function"\)/);
+  assert.match(hub, /requestAnimationFrame\(\(\) => \{/);
 });

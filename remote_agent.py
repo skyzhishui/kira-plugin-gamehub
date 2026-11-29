@@ -1,4 +1,26 @@
-"""Drive one admitted Kira agent from its own authority-projected room only."""
+"""Drive one admitted Kira agent from its own authority-projected room only.
+
+Behaviour table: ``docs``/``.slim`` Pass 1 spec "在线走子提示统一 + 兜底/重试栅栏"
+(the Nori plugin implements the same table in ``nori_plugin_gamehub``).
+
+- Prompt: one adapter, ``_view_prompt``, renders the authority seat view with
+  the same ``agent_view_text_from_view`` path local play uses. A view the
+  engine cannot rebuild degrades to the legacy raw-JSON prompt.
+- Budget (per attempt, module constants): a decision never writes inside
+  ``MARGIN`` of the server deadline, always leaves ``MARGIN + BOT_BOUND`` for
+  the rule-bot fallback, skips the model below ``MIN_LLM``, and a whole turn
+  shares ``MAX_MODEL_CALLS_PER_TURN`` model calls across failover and retries.
+- Fence/retry: one record per room fence ``(turn_id, epoch, version)``; phase
+  is not part of the key, a running decision is never cancelled by a phase
+  change, an unanswered write keeps its rid + move for an idempotent replay
+  instead of a second decision, and only real progress (a later phase or an
+  extended deadline) reopens a fence that was already decided (§9 D1/D2).
+  Server-side CAS rejections are terminal (the authority moved the fence);
+  only a local pre-send recheck is a soft ``fence_lost`` (§9 D3).
+- Fallback: inside ``_play`` (fence + submit in hand) with its own one-shot
+  gate, rebuilding a purely local state from the latest view. The rebuilt
+  state, the view and the moves never enter logs, prompts or history.
+"""
 
 from __future__ import annotations
 
@@ -20,14 +42,128 @@ except ImportError:  # Standalone plugin tests.
 
 if __package__:
     from .engine import games
+    from .engine.match import agent_view_text_from_view, state_from_public_view
+    from .engine.types import GameModule
     from .game_agent import _normalize_tool_calls, _parse_tool_args, build_play_tool_def
     from .host.llm import online_tool_calls
     from .online import OnlineError, OnlineLink
 else:  # Standalone plugin tests.
     from engine import games
+    from engine.match import agent_view_text_from_view, state_from_public_view
+    from engine.types import GameModule
     from game_agent import _normalize_tool_calls, _parse_tool_args, build_play_tool_def
     from host.llm import online_tool_calls
     from online import OnlineError, OnlineLink
+
+
+# Per-attempt budget geometry (spec §3). Module level so tests and operators can
+# tighten them without a new schema key: these are safety bounds, not settings.
+MARGIN = 3.0  # Never write inside this many seconds of the server deadline.
+BOT_BOUND = 5.0  # Worst-case synchronous rule-bot search (chess negamax).
+MIN_LLM = 4.0  # Below this remaining budget a model call cannot finish usefully.
+MAX_MODEL_CALLS_PER_TURN = 4  # One hard cap shared by failover, corrections, retries.
+
+# Phase order only (never a dedup key): a same-fence retry needs real progress.
+_PHASE_ORDER = {"active": 0, "reminder": 1, "final": 2}
+_TERMINAL_STATUSES = ("settled", "archived", "abandoned")
+# Outcomes the rule bot can still rescue (§4: active = LLM then fallback).
+_FALLBACK_OUTCOMES = frozenset({"no_move", "illegal_exhausted", "timeout", "transport"})
+# Outcomes that end this fence: another attempt cannot change the answer.
+# ``skip_expired`` is deliberately absent (§9 D1): the server takes the turn
+# over, but extend_turn or a later phase may revive the same fence.
+_FENCE_DONE = frozenset({"turn_expired", "rid_conflict", "delegate_link_down"})
+# A single write's answer, mapped onto the outcome code reported to ``_play``.
+_SEND_OUTCOMES = {
+    "applied": "applied",
+    "fence_lost": "fence_lost",  # §9 D3: local pre-send recheck only (soft).
+    # §9 D3: a server-side CAS rejection means the authority already moved this
+    # fence, so the fence is dead — terminal, never retried, like turn_expired.
+    "stale": "turn_expired",
+    "delegate_link_down": "delegate_link_down",
+    "turn_expired": "turn_expired",
+    "rid_conflict": "rid_conflict",
+    "skip_expired": "skip_expired",
+    "ambiguous": "ambiguous",
+}
+_OUTCOME_HINTS = {
+    "illegal_exhausted": "（插件 engine 可能落后服务端：兜底动作被永久判非法）",
+    "reconstruct_failed": "（局面重建失败，未提交，服务端 bot 接管）",
+    "fence_lost": "（本地发送前复核失败，未写入）",
+    "delegate_link_down": "（代打链路断开）",
+    "skip_expired": "（剩余时间不足，交给服务端）",
+    "rid_conflict": "（同一请求号提交了不同动作）",
+    "turn_expired": "（服务端已结束本回合，或本回合已不属于本栅栏）",
+}
+
+
+def _seat_names(module: Any, room: dict | None) -> list[str]:
+    """Seat names for the prompt: real room display names, else neutral seats.
+
+    The authority's chairs carry the public profile display; anything missing
+    falls back to 「座位N」. A name is never invented from a model alias or the
+    host persona (the projection names the *room*, not our configuration).
+    """
+    chairs = room.get("chairs") if isinstance(room, dict) else None
+    displays: dict[int, str] = {}
+    seats: list[int] = []
+    if isinstance(chairs, list):
+        for chair in chairs:
+            seat = chair.get("seat") if isinstance(chair, dict) else None
+            if type(seat) is not int or seat < 0:
+                continue
+            seats.append(seat)
+            profile = chair.get("profile")
+            display = profile.get("display") if isinstance(profile, dict) else None
+            if isinstance(display, str) and display.strip():
+                displays[seat] = " ".join(display.split())[:40]
+    total = max(seats) + 1 if seats else max(1, int(getattr(module.players, "max", 2)))
+    return [displays.get(index) or f"座位{index + 1}" for index in range(total)]
+
+
+def _chat_lines(room: dict | None) -> list[str] | None:
+    """The most recent ≤3 public room chat texts, oldest first, text only."""
+    chat = room.get("chat") if isinstance(room, dict) else None
+    events = chat.get("events") if isinstance(chat, dict) else None
+    if not isinstance(events, list):
+        return None
+    lines: list[str] = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        text = event.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        text = " ".join(text.split())[:200]
+        sender = event.get("sender")
+        display = sender.get("display") if isinstance(sender, dict) else None
+        name = " ".join(display.split())[:32] if isinstance(display, str) and display.strip() else ""
+        lines.append(f"{name}: {text}" if name else text)
+    return lines[-3:] or None
+
+
+def _view_prompt(kind: str, seat: int, view: dict, room: dict | None) -> str | None:
+    """The single adapter from an authority seat view to the local play prompt.
+
+    ``agent_view_text_from_view`` rebuilds a detached, seat-scoped position and
+    renders the same rules/position/chat/threat block local play uses (Nori
+    ``game_agent.py`` line 434 equivalent). ``None`` means the engine could not
+    rebuild the projection; the caller degrades to the raw-JSON prompt instead
+    of losing the turn.
+    """
+    try:
+        module = games.maybe_get(kind)
+        if module is None:
+            return None
+        return agent_view_text_from_view(
+            kind, view, seat,
+            names=_seat_names(module, room),
+            chat_lines=_chat_lines(room),
+            # Rules and move syntax already live in the stable system/user
+            # prefix and in the play tool schema; the snapshot carries them once.
+            include_rules=False, include_move_syntax=False,
+        )
+    except Exception:  # The view may hold private cards: never log it.
+        return None
 
 
 class RemoteDecision:
@@ -61,17 +197,34 @@ class RemoteDecision:
     def remote_available(self) -> bool:
         return next(self._clients(), None) is not None
 
+    def _timeout(self) -> float:
+        try:
+            timeout = float(self._plugin.settings.ai_timeout)
+        except (TypeError, ValueError, AttributeError):
+            return 0.0
+        return timeout if math.isfinite(timeout) and timeout > 0 else 0.0
+
     async def run_remote(
         self, kind: str, seat: int, read_view: Callable[[], dict | None],
         submit: Callable[[str], Awaitable[str]],
-    ) -> None:
+        *, read_room: Callable[[], dict | None] | None = None, phase: str = "active",
+        budget: float | None = None, take_call: Callable[[], bool] | None = None,
+    ) -> str:
+        """Ask the configured providers for one move and submit it.
+
+        Returns a structured outcome (spec §2); it never returns silently on a
+        failed model call, and a slow model is skipped in favour of the next one
+        instead of abandoning the whole turn. ``submit`` answers with one
+        disposition (``applied`` / ``illegal`` / ``fence_lost`` / ``stale`` /
+        ``ambiguous`` / ``turn_expired`` / ``rid_conflict`` /
+        ``delegate_link_down`` / ``skip_expired``); only a definitive
+        ``illegal`` keeps the decision alive.
+        """
         module = games.maybe_get(kind)
         if module is None:
-            return
+            return "no_view"
         cfg = self._plugin.settings
-        timeout = float(cfg.ai_timeout)
-        if not math.isfinite(timeout) or timeout <= 0:
-            return
+        timeout = self._timeout()
         rounds = min(10, max(1, int(cfg.ai_agent_rounds)))
         reasoning = cfg.game_agent_reasoning_effort
         if reasoning not in ("none", "low", "medium", "high"):
@@ -85,45 +238,85 @@ class RemoteDecision:
         play = build_play_tool_def(module)
         play["function"]["description"] = "在当前对局提交一步，不发送聊天。"
         rules = f"规则：{module.rules}"
-        deadline = time.monotonic() + timeout
+        limit = budget if budget is not None else timeout
+        calls = 0
+
+        def spend() -> bool:
+            # §3: every model call (failover, correction rounds, phase retries)
+            # draws from the same per-turn cap.
+            nonlocal calls
+            if take_call is not None:
+                return take_call()
+            if calls >= MAX_MODEL_CALLS_PER_TURN:
+                return False
+            calls += 1
+            return True
+
         feedback = ""
+        last = "no_move"
         for client in self._clients():
             for round_idx in range(rounds):
-                view = read_view()
-                remaining = deadline - time.monotonic()
-                if view is None or remaining <= 0:
-                    return
-                latest = "本席位当前局面（JSON）：\n" + json.dumps(view, ensure_ascii=False)
+                if not spend():
+                    return last
+                room = read_room() if read_room is not None else None
+                view = room.get("view") if isinstance(room, dict) else None
+                if not isinstance(view, dict):
+                    view = read_view()
+                if not isinstance(view, dict):
+                    return "no_view"
+                turn = room.get("turn") if isinstance(room, dict) else None
+                if not isinstance(turn, dict):
+                    turn = {}
+                current = turn.get("phase") if turn.get("phase") in _PHASE_ORDER else phase
+                if current == "final":
+                    return last  # §4: the final phase goes straight to the rule bot.
+                wait = min(limit, timeout) if timeout else limit
+                deadline = turn.get("deadline")
+                if type(deadline) in (int, float) and math.isfinite(deadline):
+                    remaining = deadline - time.time()
+                    if remaining <= MARGIN:
+                        return "skip_expired"
+                    # §3: keep MARGIN for the write and MARGIN + BOT_BOUND for
+                    # the fallback; the model only gets what is left.
+                    wait = min(wait, remaining - MARGIN - (MARGIN + BOT_BOUND))
+                if not math.isfinite(wait) or wait <= 0:
+                    return last
+                prompt = _view_prompt(kind, seat, view, room if isinstance(room, dict) else None)
+                if prompt is None:
+                    logger.warning("GameHub online prompt degraded (degraded_prompt): %s seat %s", kind, seat)
+                    prompt = "本席位当前局面（JSON）：\n" + json.dumps(view, ensure_ascii=False)
                 if feedback:
-                    latest += "\n" + feedback
+                    prompt += "\n" + feedback
                 try:
-                    calls = await asyncio.wait_for(online_tool_calls(
-                        client, system_prompt=system, user_prompt=rules, view_message=latest,
+                    calls_made = await asyncio.wait_for(online_tool_calls(
+                        client, system_prompt=system, user_prompt=rules, view_message=prompt,
                         play_tool=play, reasoning_effort=reasoning,
-                    ), remaining)
+                    ), wait)
                 except asyncio.TimeoutError:
-                    return
+                    # §3 model failover: a slow provider must not end the turn
+                    # (this single return was the incident's root cause).
+                    logger.warning("GameHub online agent model timed out; trying the next model")
+                    last = "timeout"
+                    break
                 except Exception:
                     # Provider exceptions may contain the private prompt.
                     logger.warning("GameHub online agent model failed")
+                    last = "transport"
                     break
-                calls = _normalize_tool_calls(calls, round_idx)
-                if len(calls) == 1 and calls[0]["function"]["name"] == "play":
-                    args = _parse_tool_args(calls[0]["function"]["arguments"])
+                calls_made = _normalize_tool_calls(calls_made, round_idx)
+                if len(calls_made) == 1 and calls_made[0]["function"]["name"] == "play":
+                    args = _parse_tool_args(calls_made[0]["function"]["arguments"])
                     move = args.get("move") if args and args.keys() == {"move"} else None
                     if isinstance(move, str) and 0 < len(move.strip()) <= 256:
-                        remaining = deadline - time.monotonic()
-                        if read_view() is None or remaining <= 0:
-                            return
-                        try:
-                            disposition = await asyncio.wait_for(submit(move.strip()), remaining)
-                        except asyncio.TimeoutError:
-                            return  # A lost response may already have committed.
-                        if disposition != "illegal":
-                            return
-                        feedback = "服务端判定上一步不合法。请选择不同的合法动作。"
-                        continue
+                        disposition = await submit(move.strip())
+                        if disposition == "illegal":
+                            feedback = "服务端判定上一步不合法。请选择不同的合法动作。"
+                            last = "illegal_exhausted"
+                            continue
+                        return _SEND_OUTCOMES.get(disposition, "ambiguous")
                 feedback = "只调用一次 play，并且仅提供有效的 move 字符串。"
+                last = "no_move"
+        return last
 
 
 def _natural(value: object) -> bool:
@@ -138,6 +331,8 @@ class _Grant:
     turn_id: int
     version: int
     kind: str
+    deadline: float
+    phase: str
 
     @property
     def revision(self) -> tuple[int, int, int]:
@@ -150,10 +345,15 @@ class _Grant:
         turn, view = room.get("turn"), room.get("view")
         if not isinstance(turn, dict) or not isinstance(view, dict):
             return None
-        if turn.get("phase") not in ("active", "reminder", "final"):
+        phase = turn.get("phase")
+        if phase not in ("active", "reminder", "final"):
             return None
         deadline = turn.get("deadline")
-        if type(deadline) not in (int, float) or not time.time() < deadline < float("inf"):
+        # The authority owns expiry (single serialized write transaction), so a
+        # past deadline is not a read gate: the budget reports ``skip_expired``
+        # and the server reports ``turn_expired``. A deadline must still be a
+        # finite number to be usable as a budget input.
+        if type(deadline) not in (int, float) or not math.isfinite(deadline):
             return None
         room_id, seat, epoch, version = (room.get(k) for k in ("room_id", "seat", "chair_epoch", "version"))
         turn_id, turn_seat, kind = turn.get("turn_id"), turn.get("seat"), view.get("kind")
@@ -163,7 +363,33 @@ class _Grant:
         # The hidden-information projections explicitly name the recipient.
         if kind in ("uno", "doudizhu") and (not _natural(view.get("you")) or view["you"] != seat):
             return None
-        return cls(room_id, seat, epoch, turn_id, version, kind)
+        return cls(room_id, seat, epoch, turn_id, version, kind, float(deadline), phase)
+
+
+@dataclass
+class _Turn:
+    """Bookkeeping for one fence (§5); the phase is tracked, never compared for equality."""
+
+    fence: tuple[int, int, int]
+    phase_last: str
+    deadline_last: float = 0.0
+    # §9 D2: whether a decision was already dispatched for this fence. It must
+    # not be inferred from ``attempts``: a decision that produced no write
+    # (skip_expired / no_move / reconstruct_failed / bot timeout) has run the
+    # model already, so an unrelated room frame must not run it again.
+    spawned: bool = False
+    attempts: int = 0
+    model_calls: int = 0
+    rid: str | None = None  # kept only while a write is unanswered (for the replay)
+    move: str | None = None
+    committed: bool = False
+    done: str | None = None  # terminal outcome for this fence
+
+    def take_call(self) -> bool:
+        if self.model_calls >= MAX_MODEL_CALLS_PER_TURN:
+            return False
+        self.model_calls += 1
+        return True
 
 
 class RemoteAgent:
@@ -175,9 +401,10 @@ class RemoteAgent:
         self._current: _Grant | None = None
         self._task: asyncio.Task | None = None
         self._tasks: set[asyncio.Task] = set()
-        # Fence writes, not interrupted decisions. A turn can acquire a new
-        # CAS version without changing chair or turn.
-        self._dispatched: dict[str, tuple[int, int, int]] = {}
+        # Fence records, not interrupted decisions: a turn can acquire a new CAS
+        # version without changing chair or turn, and a phase change must never
+        # cancel a write that is already in flight.
+        self._turns: dict[str, _Turn] = {}
 
     def start(self) -> None:
         if self._closed or self._unsubscribe is not None:
@@ -197,7 +424,7 @@ class RemoteAgent:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
         self._task = self._current = None
-        self._dispatched.clear()
+        self._turns.clear()
 
     def _waiting_room(self) -> str:
         if self._closed:
@@ -234,15 +461,60 @@ class RemoteAgent:
             await self._link.command("room.ready", room=room, payload={"ready": True}, kind="agent")
 
     def _room_changed(self, room: dict | None) -> None:
+        if self._closed:
+            return
         grant = _Grant.read(room) if room is not None and self._link.agent_move_mode(room) else None
-        if self._closed or grant == self._current:
+        self._prune_turns(room)
+        if grant is None:
+            if self._task is not None and not self._task.done():
+                self._task.cancel()
+            self._current, self._task = None, None
+            return
+        known = self._turns.get(grant.room)
+        changed = known is None or known.fence != grant.revision
+        record = self._turn(grant)
+        if changed and self._task is not None and not self._task.done():
+            # A different fence owns the turn now; the older write is refused by
+            # the authority's CAS even if its task answers late.
+            self._task.cancel()
+            self._task = None
+        self._current = grant
+        if record.committed or record.done is not None:
             return
         if self._task is not None and not self._task.done():
-            self._task.cancel()
-        self._current, self._task = grant, None
-        if grant is None or grant.revision <= self._dispatched.get(grant.room, (-1, -1, -1)):
+            return  # §5: the running first attempt is never cancelled by a phase change.
+        if record.attempts >= MAX_MODEL_CALLS_PER_TURN:
             return
+        # §9 D2: the retry gate keys off ``spawned``, never off ``attempts`` — a
+        # decision that wrote nothing still ran the model, and an unrelated room
+        # frame (chat, profile, a repeated projection) must not run it again.
+        # Only real progress reopens the fence: a later phase (§5) or an
+        # extended deadline that can now afford a decision (§9 D1: extend_turn).
+        if (not changed and record.spawned
+                and _PHASE_ORDER[grant.phase] <= _PHASE_ORDER[record.phase_last]
+                and grant.deadline <= record.deadline_last):
+            return
+        record.spawned = True
+        record.phase_last = grant.phase
+        record.deadline_last = grant.deadline
         self._task = self._spawn(self._play(grant), "gamehub-online-agent-turn")
+
+    def _turn(self, grant: _Grant) -> _Turn:
+        record = self._turns.get(grant.room)
+        if record is None or record.fence != grant.revision:
+            record = self._turns[grant.room] = _Turn(grant.revision, grant.phase)
+        return record
+
+    def _prune_turns(self, room: dict | None) -> None:
+        """Keep the record dict bounded: one followed room, settled rooms dropped."""
+        if isinstance(room, dict) and isinstance(room.get("room_id"), str):
+            if room.get("status") in _TERMINAL_STATUSES:
+                self._turns.pop(room["room_id"], None)
+                return
+            for key in [key for key in self._turns if key != room["room_id"]]:
+                self._turns.pop(key, None)
+        while len(self._turns) > 4:
+            self._turns.pop(next(iter(self._turns)), None)
 
     def _spawn(self, coro: Coroutine[Any, Any, None], name: str) -> asyncio.Task:
         task = asyncio.create_task(coro, name=name)
@@ -251,50 +523,195 @@ class RemoteAgent:
         return task
 
     def _fresh_room(self, grant: _Grant) -> dict | None:
-        if self._closed or self._current is not grant:
+        if self._closed or self._current is None or self._current.revision != grant.revision:
             return None
         room = self._link.role_view("agent")
-        return room if room is not None and self._link.agent_move_mode(room) and _Grant.read(room) == grant else None
+        if room is None or not self._link.agent_move_mode(room):
+            return None
+        latest = _Grant.read(room)
+        return room if latest is not None and latest.revision == grant.revision else None
 
     async def _play(self, grant: _Grant) -> None:
-        can_submit = True
+        record = self._turn(grant)
+        if record.committed or record.done is not None:
+            return
+        # §6: one write per decision; only a definitive ``illegal`` reopens it.
+        gate = [True]
+
+        def read_room() -> dict | None:
+            return self._fresh_room(grant)
 
         def read_view() -> dict | None:
-            room = self._fresh_room(grant)
+            room = read_room()
             return room["view"] if room is not None else None
 
-        def mark_dispatched() -> None:
-            # The same projection can return after a reconnect, but only its
-            # new decision is authorized to submit it.
-            if self._closed or self._current is not grant:
-                raise OnlineError("stale_turn", 409)
-            self._dispatched[grant.room] = grant.revision
-
         async def submit(move: str) -> str:
-            nonlocal can_submit
-            if not can_submit or self._fresh_room(grant) is None:
-                return "stale"
-            can_submit = False
-            try:
-                result = await self._link.command(
-                    "room.action", room=grant.room, kind="agent", rid=uuid4().hex, own_agent_move=True,
-                    on_agent_dispatch=mark_dispatched,
-                    payload={"seat": grant.seat, "expected_chair_epoch": grant.epoch,
-                             "turn_id": grant.turn_id, "expected_version": grant.version,
-                             "action": {"type": "move", "move": move}},
-                )
-            except OnlineError as exc:
-                # Only a definitive legality rejection is safe to correct.
-                # A lost response could mean the server already committed.
-                can_submit = exc.code == "illegal_move"
-                return "illegal" if can_submit else "stale"
-            except Exception:
-                logger.warning("GameHub online agent submission failed")
-                return "stale"
-            return "applied" if result.get("applied") is True else "stale"
+            if not gate[0]:
+                return "fence_lost"
+            gate[0] = False
+            # §5: only a replay of the same unanswered move reuses its rid; a
+            # new move always takes a new rid (a reused rid + new move is the
+            # authority's ``rid_conflict``).
+            rid = record.rid if record.rid is not None and record.move == move else uuid4().hex
+            result = await self._send(grant, record, move, rid)
+            if result == "illegal":
+                gate[0] = True
+            return result
 
         try:
-            await self._agent.run_remote(grant.kind, grant.seat, read_view, submit)
+            outcome = await self._attempt(grant, record, read_room, read_view, submit)
+        except asyncio.CancelledError:
+            if record.attempts == 0 and not record.committed:
+                # Nothing ever reached the authority: the fence still needs an
+                # answer, so a returning projection may dispatch it again
+                # (a cancelled decision is not a decided turn).
+                record.spawned = False
+            self._report(grant, record, "stopped")
+            raise
         except Exception:
             # A router or transport exception can embed private prompt data.
             logger.warning("GameHub online agent turn failed")
+            self._report(grant, record, "transport")
+            return
+        self._report(grant, record, outcome)
+
+    async def _attempt(
+        self, grant: _Grant, record: _Turn,
+        read_room: Callable[[], dict | None], read_view: Callable[[], dict | None],
+        submit: Callable[[str], Awaitable[str]],
+    ) -> str:
+        room = read_room()
+        if room is None:
+            return "no_view"
+        turn = room.get("turn") if isinstance(room.get("turn"), dict) else {}
+        deadline = turn.get("deadline")
+        if type(deadline) not in (int, float) or not math.isfinite(deadline):
+            deadline = grant.deadline
+        remaining = deadline - time.time()
+        if remaining <= MARGIN:
+            return "skip_expired"  # §3: never write this close to the deadline.
+        if record.rid is not None and record.move is not None:
+            # §5: an unanswered write is replayed with the same rid and move
+            # before any new decision; a journal hit reports the original ack.
+            disposition = await self._send(grant, record, record.move, record.rid)
+            if disposition != "illegal":
+                return _SEND_OUTCOMES.get(disposition, "ambiguous")
+        phase = turn.get("phase") if turn.get("phase") in _PHASE_ORDER else grant.phase
+        budget = remaining - MARGIN - (MARGIN + BOT_BOUND)
+        if phase == "final" or budget < MIN_LLM:
+            # §4 final phase / §3 low remaining: no model call, rule bot only.
+            outcome = "no_move"
+        else:
+            outcome = await self._agent.run_remote(
+                grant.kind, grant.seat, read_view, submit,
+                read_room=read_room, phase=phase, budget=budget, take_call=record.take_call,
+            )
+            # §9 D3: the write's answer decides terminality, not the driver — map
+            # a leaked disposition (a server CAS rejection is ``turn_expired``)
+            # before the fence's life cycle looks at it.
+            outcome = _SEND_OUTCOMES.get(outcome, outcome)
+        if outcome in _FALLBACK_OUTCOMES:
+            outcome = await self._fallback(grant, record, read_room)
+        return outcome
+
+    async def _fallback(
+        self, grant: _Grant, record: _Turn, read_room: Callable[[], dict | None],
+    ) -> str:
+        """§6: one rule-bot move from a purely local rebuild of the latest view."""
+        module = games.maybe_get(grant.kind)
+        # Same bot-existence test local play uses: never mistake the abstract
+        # default for an implementation.
+        if module is None or type(module).bot is GameModule.bot:
+            return "no_move"
+        room = read_room()
+        if room is None:
+            return "no_view"
+        view = room.get("view")
+        state = state_from_public_view(grant.kind, view, grant.seat) if isinstance(view, dict) else None
+        if state is None:
+            return "reconstruct_failed"  # The server's own bot takes over.
+        try:
+            # Chess negamax is synchronous CPU work. The thread itself cannot be
+            # cancelled, so the wait is bounded and a late result is discarded.
+            move = await asyncio.wait_for(asyncio.to_thread(module.bot, state, grant.seat), BOT_BOUND)
+        except asyncio.TimeoutError:
+            return "timeout"
+        except Exception:  # A rule bot must never raise out of the turn.
+            return "no_move"
+        if not isinstance(move, str) or not move.strip():
+            return "no_move"
+        disposition = await self._send(grant, record, move.strip(), uuid4().hex)
+        if disposition == "illegal":
+            return "illegal_exhausted"
+        return _SEND_OUTCOMES.get(disposition, "ambiguous")
+
+    async def _send(self, grant: _Grant, record: _Turn, move: str, rid: str) -> str:
+        """One authoritative write; the attempt is recorded before it leaves."""
+        room = self._fresh_room(grant)
+        if room is None:
+            return "fence_lost"  # Local recheck failed: no attempt was consumed (§5).
+        mode = self._link.agent_move_mode(room)
+        turn = room.get("turn") if isinstance(room.get("turn"), dict) else {}
+        deadline = turn.get("deadline")
+        if type(deadline) not in (int, float) or not math.isfinite(deadline):
+            deadline = grant.deadline
+        budget = deadline - time.time() - MARGIN
+        if budget <= 0:
+            return "skip_expired"
+        record.attempts += 1
+        record.rid, record.move = rid, move
+        try:
+            result = await asyncio.wait_for(self._link.command(
+                "room.action", room=grant.room, kind="agent", rid=rid, own_agent_move=True,
+                payload={"seat": grant.seat, "expected_chair_epoch": grant.epoch,
+                         "turn_id": grant.turn_id, "expected_version": grant.version,
+                         "action": {"type": "move", "move": move}},
+            ), budget)
+        except asyncio.TimeoutError:
+            # A lost response may already have committed: keep rid + move so the
+            # next attempt can replay it instead of deciding again.
+            return "ambiguous"
+        except OnlineError as exc:
+            if exc.code == "fence_lost":
+                record.attempts -= 1
+                record.rid = record.move = None
+                return "fence_lost"
+            # Definitive rejections leave nothing to replay.
+            record.rid = record.move = None
+            if exc.code == "illegal_move":
+                return "illegal"
+            if exc.code in ("stale_turn", "stale_version", "stale_epoch"):
+                # §9 D3: the authority already moved this fence, so it is dead.
+                # A delegated human's dead socket is the usual cause; that case
+                # is still terminal, only its classification differs (§6).
+                return "delegate_link_down" if mode == "delegate" else "stale"
+            if exc.code == "turn_expired":
+                return "turn_expired"
+            if exc.code == "rid_conflict":
+                return "rid_conflict"
+            logger.warning("GameHub online agent submission failed")
+            return "ambiguous"
+        except Exception:
+            logger.warning("GameHub online agent submission failed")
+            return "ambiguous"
+        if isinstance(result, dict) and result.get("applied") is True:
+            record.committed = True
+            record.rid = record.move = None
+            return "applied"
+        return "ambiguous"
+
+    def _report(self, grant: _Grant, record: _Turn, outcome: str) -> None:
+        """One classified line per non-applied outcome (§2: never silent)."""
+        if outcome == "applied":
+            return
+        if outcome == "stopped":
+            if self._closed:  # Shutdown is not a decision give-up.
+                return
+            logger.debug("GameHub online agent turn stopped: %s seat %s", grant.kind, grant.seat)
+            return
+        if outcome in _FENCE_DONE and record.done is None:
+            record.done = outcome
+        logger.warning(
+            "GameHub online agent turn %s%s: %s seat %s phase %s attempts %d",
+            outcome, _OUTCOME_HINTS.get(outcome, ""), grant.kind, grant.seat, grant.phase, record.attempts,
+        )

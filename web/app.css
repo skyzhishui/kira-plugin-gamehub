@@ -736,25 +736,26 @@ a.btn:hover { color: var(--ink); }
   min-height: 100%;
 }
 
-/* 在线视图用整页宽度；本地视图保持原阅读宽度。 */
-.hub-inner.is-online { max-width: min(1440px, 100%); }
+/* 在线视图用整页宽度；本地视图保持原阅读宽度。视图切换并入页头后，
+ * 在线视图的块间距也一并收一点，把省下的高度让给大厅三块。 */
+.hub-inner.is-online { max-width: min(1440px, 100%); gap: 14px; }
 
 .hub-tabs {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px;
+  gap: 4px;
+  padding: 3px;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--chip-bg);
   box-shadow: var(--inset);
-  align-self: flex-start;
+  margin-left: auto;
 }
 .hub-tab {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 18px;
+  padding: 6px 16px;
   border: 1px solid transparent;
   border-radius: 999px;
   background: transparent;
@@ -938,7 +939,9 @@ html.dark .hero-banner::after {
   letter-spacing: 0.02em;
 }
 
-/* 横幅下方细导航条：连接状态 / 玩家身份 / 全屏，一行放完 */
+/* 横幅下方细导航条：连接状态 / 玩家身份 / 在线大厅 / 视图切换，桌面一行放完。
+ * 视图切换（.hub-tabs）跟在行尾：省掉单独一条 tab 导航占掉的整行高度，
+ * 在线大厅能多拿回一截垂直空间。 */
 .hero-bar {
   display: flex;
   align-items: center;
@@ -946,7 +949,27 @@ html.dark .hero-banner::after {
   flex-wrap: wrap;
   padding: 0 2px;
 }
-.hero-bar .identity { margin-left: auto; }
+/* 任何一张折叠卡展开时整条改顶部对齐：状态片与视图切换留在横幅下方，
+ * 不被撑高的卡片拉到中间，卡片本体也不会被行容器裁掉（容器不设 overflow）。 */
+.hero-bar:has(.identity[open]) { align-items: flex-start; }
+
+/* 窄屏：状态 + 身份 + 在线大厅 先占第一行，视图切换整行落到第二行并铺满；
+ * 仍是同一条导航，不另起一块 nav 区，也不留整行高度。720 也是「一行放不下
+ * 四样东西」的实际分界，避免 tab 单独折到第二行右侧的半吊子状态。 */
+@media (max-width: 720px) {
+  .hero-bar .hub-tabs { flex: 1 1 100%; }
+  .hero-bar .hub-tab { flex: 1 1 0; justify-content: center; padding: 6px 10px; }
+}
+@media (max-width: 400px) {
+  /* 手机上四样东西要挤在一行：收紧内边距与字号，身份卡只留 ▸ 和文字，
+   * 让状态点（在线/离线配色）继续占位。放不下的超长昵称会自然折行，不会溢出。 */
+  .hero-bar { gap: 5px; }
+  .hero-bar .conn-chip { padding: 4px 7px; gap: 5px; font-size: 10.5px; }
+  .hero-bar .identity summary { padding: 6px 8px; gap: 4px; font-size: 11px; }
+  .hero-bar .identity summary::before { font-size: 10px; }
+  .hero-bar #identity .id-dot { display: none; }
+  .hero-bar .online-state { margin-left: 2px; font-size: 10px; }
+}
 
 @media (max-width: 640px) {
   .hero-banner {
@@ -2081,6 +2104,31 @@ a.go:hover::after { transform: translateX(2px); }
   border: 1px solid var(--pink);
   border-top-right-radius: 4px;
 }
+
+/* 消息附件（表情包/图片/语音）：沿用大厅的软拟物语言；语音是原生控件，
+ * 手动播放，不自动出声。媒体-only 行没有气泡，附件直接跟在署名下方。 */
+.chat-win-media {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  margin-top: 4px;
+  max-width: 100%;
+}
+.chat-win-msg.mine .chat-win-media { align-items: flex-end; }
+.chat-win-media-item { max-width: 100%; line-height: 0; }
+.chat-win-media-item .msg-media-img { max-width: min(100%, 176px); max-height: 120px; }
+.chat-win-media-item.is-sticker .msg-media-img { max-height: 96px; }
+.chat-win-media .msg-media-loading { width: min(100%, 168px); height: 84px; }
+.chat-win-media .msg-media-ph { line-height: 1.3; }
+.chat-win-audio {
+  display: block;
+  width: min(100%, 216px);
+  height: 32px;
+  margin: 2px 0;
+}
+.chat-win-media-item.is-record.is-error .chat-win-audio { outline: 1px solid var(--pink); border-radius: 12px; }
+.chat-win-media-note { line-height: 1.4; font-size: 10.5px; color: var(--faint); }
 
 @keyframes chat-line-in {
   from { opacity: 0; transform: translateY(4px); }
@@ -4163,9 +4211,8 @@ html.dark .aero-frost rect { opacity: .12; }
 .online-eye:focus-visible,
 .online-name-input:focus-visible { outline: 2px solid var(--sky-dark); outline-offset: 2px; }
 .online-eye[aria-pressed="true"] { color: var(--sky-dark); border-color: var(--sky-light); background: var(--sky-pale); }
+/* 抽屉展开时这一行改顶部对齐（JS 仍会挂 .online-open，保留以兼容旧行为） */
 .hero-bar.online-open { align-items: flex-start; }
-/* 身份 + 在线卡作为右侧一簇：auto 外边距只留给身份卡，在线卡紧跟其后 */
-.hero-bar .online { margin-left: 0; }
 
 .online-profiles { display: flex; flex-direction: column; gap: 6px; }
 .online-person {
@@ -4199,10 +4246,8 @@ html.dark .aero-frost rect { opacity: .12; }
   box-shadow: var(--btn-shadow);
 }
 .online-avatar img { display: block; width: 100%; height: 100%; object-fit: cover; }
-.online-person.is-agent .online-avatar,
-.seat-card.is-agent .online-avatar { border-color: var(--pink); }
-.online-person.is-human .online-avatar,
-.seat-card.is-human .online-avatar { border-color: var(--sky-light); }
+.online-person.is-agent .online-avatar { border-color: var(--pink); }
+.online-person.is-human .online-avatar { border-color: var(--sky-light); }
 .online-avatar.is-me { outline: 2px solid var(--sky-soft); outline-offset: 1px; }
 
 .online-role {
@@ -4562,6 +4607,101 @@ html.dark .lobby-chat .online-chat::-webkit-scrollbar-thumb:hover { background: 
 .line-you { font-size: 9.5px; color: var(--sky-dark); border: 1px solid var(--sky-light); border-radius: 999px; padding: 0 6px; line-height: 15px; }
 .line-time { margin-left: auto; font: 400 10px/1.4 var(--font-mono); color: var(--faint); flex: none; }
 .line-body { min-width: 0; white-space: pre-wrap; }
+/* 大厅附件：媒体在上、正文（caption）在下；正文单独成层，@ 胶囊保持行内。 */
+.line-body.has-media { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
+.line-body.has-media .line-text { display: block; max-width: 100%; white-space: pre-wrap; }
+.lobby-media-image { position: relative; display: inline-block; max-width: 100%; line-height: 0; }
+.lobby-media-image .msg-media-img { margin: 2px 0; }
+/* 载入前先挂进 DOM 的隐藏 img：会真的发请求，但不参与布局、不闪 alt。 */
+.lobby-media-image .lobby-media-img.is-pending {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+.lobby-media-ph { max-width: 100%; }
+.lobby-voice-chip.playing { border-color: var(--sky); background: var(--sky-soft); color: var(--sky-dark); }
+.lobby-voice-chip.is-error { border-color: var(--pink); color: var(--pink-deep); background: var(--pink-soft); }
+
+/* 公开大厅附件与对局聊天附件共用：加载骨架 / 就绪淡入 / 失败与语音芯片的可读占位。
+ * 沿用宿主的软拟物语言；大厅用 lobby-media.js，对局聊天用 shared/kira-media.js。 */
+.msg-media-img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: min(100%, 190px);
+  max-height: 128px;
+  object-fit: contain;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  margin: 3px 0;
+  background: var(--sky-pale);
+}
+.msg-media-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: min(100%, 190px);
+  height: 92px;
+  margin: 3px 0;
+  border-radius: 10px; /* 与 .msg-media-img 同形，换入时不跳 */
+  color: var(--sky);
+}
+.msg-media-loading .ph-ic {
+  display: inline-flex;
+  width: 22px;
+  height: 22px;
+  opacity: 0.5;
+  animation: breathe 2.4s ease infinite;
+}
+.msg-media-loading .ph-ic svg { width: 100%; height: 100%; }
+.msg-media-img.is-ready { animation: media-in 0.22s ease; }
+@keyframes media-in {
+  from { opacity: 0; transform: translateY(2px); }
+}
+.msg-media-ph {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  margin: 3px 0;
+  padding: 5px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  color: var(--ink-soft);
+  font-size: 11px;
+}
+.msg-media-ph .ph-ic { display: inline-flex; width: 14px; height: 14px; flex: none; }
+.msg-media-ph .ph-ic svg { width: 100%; height: 100%; }
+.msg-media-ph small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lobby-voice-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  margin: 2px 0;
+  padding: 7px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--sky-pale);
+  color: var(--sky-dark);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+}
+.lobby-voice-chip:hover { border-color: var(--line-hover); transform: translateY(-1px); }
+.lobby-voice-chip:active { transform: translateY(0); }
 .lobby-line.is-grouped { padding-top: 1px; }
 .lobby-line.is-grouped .line-head { display: none; }
 
@@ -4733,6 +4873,8 @@ html.dark .lobby-chat .online-chat::-webkit-scrollbar-thumb:hover { background: 
 }
 @media (prefers-reduced-motion: reduce) {
   .lobby-line.is-new .line-body { animation: none !important; }
+  .msg-media-img.is-ready { animation: none !important; }
+  .msg-media-loading .ph-ic { animation: none !important; }
 }
 
 .online-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -4742,26 +4884,6 @@ html.dark .lobby-chat .online-chat::-webkit-scrollbar-thumb:hover { background: 
 
 .online-room { display: flex; flex-direction: column; gap: 12px; }
 
-.online-board-block {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  max-width: 700px;
-  margin: 0 auto;
-  padding: 10px;
-  border-radius: 16px;
-  border: 1px solid var(--line);
-  background:
-    radial-gradient(circle at 80% 0%, var(--pink-soft), transparent 58%),
-    radial-gradient(circle at 10% 100%, var(--sky-soft), transparent 60%),
-    var(--sky-pale);
-}
-.online-turn { min-height: 20px; margin: 0; text-align: center; font-size: 12.5px; font-weight: 600; color: var(--ink-soft); }
-.online-turn.is-mine { color: var(--pink-deep); }
-.online-turn.is-mine::before { content: "● "; color: var(--ok); }
-.online-board { position: relative; display: flex; align-items: center; justify-content: center; width: min(100%, 560px); aspect-ratio: 1; }
 .online-result {
   position: absolute;
   left: 50%;
@@ -4785,64 +4907,6 @@ html.dark .lobby-chat .online-chat::-webkit-scrollbar-thumb:hover { background: 
 html.dark .online-result { background: rgba(20, 32, 58, 0.6); border-color: rgba(130, 190, 255, 0.3); }
 .online-result .result-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 700; color: var(--ink); }
 .online-result .result-sticker { width: 58px; height: auto; flex: none; }
-
-.seat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 8px; }
-/* 座位数按棋种定列：2 人一排、斗地主三人一排、飞行棋四人 2×2；
- * 还没绑椅子的「你」独占一行，别把空位挤成落单的第二排。 */
-.seat-grid.seats-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.seat-grid.seats-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.seat-grid.seats-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.seat-card.is-pending { grid-column: 1 / -1; border-style: dashed; border-color: var(--sky-light); background: var(--sky-pale); }
-.seat-card {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-  padding: 8px 10px;
-  border-radius: 12px;
-  border: 1px solid var(--line);
-  background: var(--chip-bg);
-}
-.seat-card.is-empty { border-style: dashed; background: transparent; }
-.seat-avatar {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  flex: none;
-  border-radius: 50%;
-  border: 2px solid var(--line);
-  background: var(--sky-pale);
-  color: var(--faint);
-  font-size: 12px;
-  font-weight: 700;
-}
-.seat-who { display: flex; flex: 1; flex-direction: column; gap: 1px; min-width: 0; }
-.seat-name-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
-.seat-name { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.seat-role { font-size: 10.5px; color: var(--faint); }
-.seat-where { font-size: 10.5px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.seat-state { flex: none; font-size: 10.5px; color: var(--faint); white-space: nowrap; }
-.seat-state.is-ready { color: var(--ok); font-weight: 600; }
-.seat-card.is-agent .seat-state.is-ready { color: var(--pink-deep); }
-
-/* 六个棋种共用同一块宿主：棋类是正方形画布，牌桌是宽面板。
- * 牌桌按自身内容展开（斗地主手牌+操作行不能被裁），页面滚动而不是内部硬裁。 */
-.online-board.is-table {
-  width: 100%;
-  max-width: 900px;
-  aspect-ratio: auto;
-  height: auto;
-  min-height: 0;
-  max-height: none;
-  align-items: stretch;
-  justify-content: stretch;
-}
-.online-board.is-table .dz-table,
-.online-board.is-table .uno-table { max-width: 100%; max-height: none; }
-.online-board-meta { width: 100%; }
-.online-board-block.is-table { max-width: 960px; }
 
 .online-notice {
   margin: 0;
@@ -4903,12 +4967,6 @@ html.dark .online-result { background: rgba(20, 32, 58, 0.6); border-color: rgba
   .hall-actions { width: 100%; }
   .hall-actions .btn { flex: 1 1 auto; }
   .online { max-width: 100%; }
-  .online { max-width: 100%; }
-  .online-board { width: 100%; }
-  .online-board.is-table { height: auto; min-height: 0; max-height: none; }
-  .seat-grid.seats-2,
-  .seat-grid.seats-3,
-  .seat-grid.seats-4 { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 380px) {
@@ -4925,44 +4983,6 @@ html.dark .online-result { background: rgba(20, 32, 58, 0.6); border-color: rgba
   .online[data-state="busy"] .id-dot,
   .hall-eyebrow .live-dot { animation: none !important; }
   .online-result { animation: none !important; }
-}
-
-/* ---------------- 房间：座位回合 / 聊天滚动（阶段 1） ---------------- */
-.seat-card.is-me { border-style: dashed; }
-.seat-card.is-turn { border-color: var(--pink); box-shadow: 0 0 0 2px var(--pink-soft); }
-.seat-card.is-turn .seat-state.is-turn { color: var(--pink-deep); font-weight: 700; }
-.seat-state.is-turn { color: var(--pink-deep); font-weight: 700; }
-.seat-card .seat-where { max-width: 100%; }
-
-.online-room .online-chat,
-.online-room-body .online-chat {
-  max-height: clamp(160px, 32vh, 300px);
-  overflow-y: auto;
-  scrollbar-gutter: stable;
-  padding-right: 2px;
-}
-.online-room .online-chat::-webkit-scrollbar,
-.online-room-body .online-chat::-webkit-scrollbar { width: 8px; height: 8px; }
-.online-room .online-chat::-webkit-scrollbar-track,
-.online-room-body .online-chat::-webkit-scrollbar-track { background: transparent; }
-.online-room .online-chat::-webkit-scrollbar-thumb,
-.online-room-body .online-chat::-webkit-scrollbar-thumb {
-  background: rgba(120, 160, 195, 0.45);
-  border-radius: 999px;
-  border: 2px solid transparent;
-  background-clip: content-box;
-}
-.online-room .online-chat:focus-visible,
-.online-room-body .online-chat:focus-visible { outline: 2px solid var(--sky); outline-offset: 2px; border-radius: 10px; }
-@supports (-moz-appearance: none) {
-  .online-room .online-chat,
-  .online-room-body .online-chat { scrollbar-width: thin; scrollbar-color: var(--sky-light) transparent; }
-}
-@media (max-width: 700px) {
-  .seat-grid.seats-3,
-  .seat-grid.seats-4 { grid-template-columns: minmax(0, 1fr); }
-  .online-room .online-chat,
-  .online-room-body .online-chat { max-height: min(46vh, 320px); }
 }
 
 /* ---------------- 评审修复：紫色「你」独立 token / chat 角色 chip / iOS 输入 ----------------
@@ -5048,48 +5068,6 @@ html.dark {
 }
 .online-person.is-unregistered .online-role { color: var(--faint); }
 .online-seat-transfer { font-weight: 700; }
-.online-room .online-actions,
-.online-room-body .online-actions {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  grid-auto-rows: 34px;
-  gap: 8px;
-  align-content: start;
-  min-height: 120px;
-}
-.online-room .online-actions .online-note,
-.online-room-body .online-actions .online-note { grid-column: 1 / -1; margin: 0; }
-.online-room .online-actions .btn,
-.online-room-body .online-actions .btn {
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-@media (max-width: 700px) {
-  #actions {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    --room-action-btn-h: 38px;
-    --room-action-h: 130px;
-  }
-  .online-room .online-actions,
-  .online-room-body .online-actions {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    min-height: 160px;
-  }
-}
-
-/* Kira parity: room columns use Nori's flat hierarchy instead of nested cards,
- * while the lobby blocks and the AI panel keep their existing host styling. */
-.hall-grid.room-grid .hall-col {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
-}
-@media (min-width: 1041px) {
-  .hall-grid.room-grid { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.45fr); }
-}
 
 /* Lobby parity: own-AI controls live in the online drawer; the lobby grid keeps
  * exactly the three Nori blocks (roster / rooms / chat). */
@@ -5115,120 +5093,182 @@ html.dark {
 .online-agent .agent-panel .online-create select { flex: 1 1 120px; width: auto; }
 .online-agent .agent-panel .agent-start-settings { gap: 4px; }
 
-/* ---------------- Live room: one-screen board + rail ----------------
- * A running match (or spectator view) drops the decorative hero and turns the
- * room into a viewport-height two-column layout: the board fills the left
- * column, seats/chat + the action band sit in the right rail. The page keeps a
- * single scroll container (.hub) and must not grow a scrollbar at desktop sizes.
- * The min-height on the hall is the safety floor: below it the hub scrolls
- * again (as before) instead of cropping the card table inside its shell. */
+/* ---------------- 在线房间：本地对局同构布局 ----------------
+ * 房间舞台（座位 → 棋盘 + 信息条 → 状态行 → 操作区）+ 侧栏（对局记录 + 聊天），
+ * 与本地对局页共用 shared/match-render.js 的类名与节奏。这里只补「房间」这一层：
+ * 舞台宽度自适应、棋盘按方形上限收、侧栏定宽，窄屏整列下移。
+ * 页面滚动由 .hub 承担，所以舞台给一个可呼吸的最小高度，不硬裁牌桌。 */
+
+.online-room .room-shell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(280px, 26vw, 340px);
+  gap: 14px;
+  align-items: start;
+}
+
+/* .stage / .side-col 在对局页是按命名区域放在 .match 网格里的；房间壳自己排两列，
+ * 这两个区域名必须清掉，否则父网格会被命名线撑出额外轨道。 */
+.online-room .room-shell > .room-stage,
+.online-room .room-shell > .room-side { grid-area: auto; }
+
+.online-room .room-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: clamp(420px, 62vh, 760px);
+}
+
+/* 座位条：与对局页同一份 .seats/.seat 规则；房间舞台里两侧留一点气。 */
+.online-room .room-stage > .seats { gap: 10px; }
+
+/* 棋盘：方块棋盘按可用宽度收成正方形（模块自己按短边画），牌桌按内容展开。 */
+.online-room .room-stage > .board-shell {
+  align-self: center;
+  width: min(100%, 520px);
+  min-height: 0;
+  aspect-ratio: 1;
+}
+.online-room .room-stage > .board-shell.dz-shell,
+.online-room .room-stage > .board-shell.uno-shell {
+  width: 100%;
+  max-width: 920px;
+  aspect-ratio: auto;
+  min-height: 0;
+}
+
+.online-room .room-stage > .board-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  width: min(100%, 520px);
+  min-height: clamp(160px, 26vh, 280px);
+  padding: 18px;
+  border: 1px dashed var(--line);
+  border-radius: 16px;
+  background: var(--sky-pale);
+  color: var(--faint);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.online-room .room-stage > .status-line { min-height: 26px; }
+
+/* 操作区：固定行高的底带（与对局页 #actions 同一思路）——按钮增减/文案变化
+ * 不会把上面的棋盘顶动；说明行整行占位，不挤按钮。 */
+.online-room .room-stage > .action-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-auto-rows: 34px;
+  gap: 8px;
+  align-content: start;
+  min-height: 120px;
+}
+.online-room .room-stage > .action-row .btn {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.online-room .room-stage > .action-row .online-note,
+.online-room .room-stage > .action-row .identity-note,
+.online-room .room-stage > .action-row .id-err {
+  grid-column: 1 / -1;
+  margin: 0;
+  text-align: center;
+}
+
+/* 侧栏：对局记录在上、聊天在下；记录面板不抢聊天的可用高度。 */
+.online-room .room-side { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.online-room .room-side .log-panel { flex: 0 0 auto; max-height: min(46vh, 380px); }
+.online-room .room-side .log-list { max-height: min(40vh, 320px); }
+.online-room .room-side .side-chat { min-height: 0; display: flex; flex-direction: column; }
+.online-room .room-side .side-chat .chat-win { flex: 1 1 auto; }
+.online-room .room-side .chat-win-list { max-height: clamp(180px, 30vh, 320px); }
+
+/* 记录面板底部：分页状态（服务端没有接口时如实说明，不做死按钮）。 */
+.online-room .log-foot {
+  display: flex;
+  padding: 6px 8px;
+  border-top: 1px solid var(--line);
+  background: var(--card-bg);
+}
+.online-room .log-more { width: 100%; min-height: 28px; }
+.online-room .log-more:disabled { opacity: 0.65; cursor: default; }
+
+/* 准备态：与「已准备」同一绿色语义，不借用 AI 的粉色。 */
+.pill.is-ready { color: var(--ok); border-color: var(--ok); background: rgba(74, 168, 120, 0.12); }
+
+/* 房间里的座位头像沿用对局页尺寸（.seat-avatar 在 30px 的在线卡规则之后声明，
+ * 这里用更具体的选择器把 36px 的「对局页口径」还给房间舞台）。 */
+.online-room .room-stage .seat-avatar {
+  width: 36px;
+  height: 36px;
+  margin-left: auto;
+  border: 2px solid var(--white);
+  object-position: 50% 12%;
+  box-shadow: 3px 4px 10px rgba(116, 160, 200, 0.3);
+}
+.online-room .room-stage .seat-av-wrap .seat-avatar { margin-left: 0; }
+.online-room .room-stage .seat-av-wrap { position: relative; flex: none; }
+.online-room .room-stage .seat-avatar.agent-avatar { object-position: 50% 18%; }
+
+@media (max-width: 980px) {
+  .online-room .room-shell { grid-template-columns: minmax(0, 1fr); }
+  .online-room .room-stage { min-height: 0; }
+  .online-room .room-side { gap: 12px; }
+  .online-room .room-side .log-panel { max-height: none; }
+}
+
+@media (max-width: 719px) {
+  .online-room .room-stage > .board-shell,
+  .online-room .room-stage > .board-placeholder { width: 100%; }
+  .online-room .room-stage > .action-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    min-height: 160px;
+  }
+  .online-room .room-side .chat-win-list { max-height: min(46vh, 320px); }
+}
+
+/* 大屏：房间占满在线面板（英雄横幅让位），一屏装下对局：舞台在左、侧栏在右，
+ * 棋盘吃掉多余高度。低于这个宽度就把页面交给 .hub 滚动，不硬裁牌桌。 */
 @media (min-width: 1260px) {
   .hub-inner.is-online.is-room-live { height: 100%; min-height: 0; gap: 12px; }
-  .hub-inner.is-online.is-room-live > .hero,
-  .hub-inner.is-online.is-room-live > .hub-tabs { display: none; }
-  .hub-inner.is-online.is-room-live > #panel-online { flex: 1 1 auto; min-height: 0; gap: 0; }
-  .hub-inner.is-online.is-room-live #online-hall {
-    flex: 1 1 auto;
-    min-height: 830px;
-    gap: 10px;
-    padding: 12px;
+  .hub-inner.is-online.is-room-live > .hero { display: none; }
+  .hub-inner.is-online.is-room-live > #panel-online {
+    flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
   }
-  .hub-inner.is-online.is-room-live #online-hall > .hall-head { flex: 0 0 auto; }
-  /* The lobby description is noise inside a room; the title/status stay. */
-  .hub-inner.is-online.is-room-live #online-hall > .hall-head .hall-sub { display: none; }
-  .hub-inner.is-online.is-room-live #online-room {
-    flex: 1 1 auto;
+  .hub-inner.is-online.is-room-live #online-hall { flex: 1 1 auto; min-height: 0; padding: 12px; gap: 10px; }
+  .hub-inner.is-online.is-room-live #online-room { flex: 1 1 auto; min-height: 0; min-width: 0; }
+  .hub-inner.is-online.is-room-live .room-shell {
+    height: 100%;
     min-height: 0;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) clamp(360px, 29vw, 480px);
     grid-template-rows: minmax(0, 1fr);
-    grid-template-areas: "board rail";
-    gap: 12px;
     align-items: stretch;
   }
-  .hub-inner.is-online.is-room-live #online-room > .online-board-block {
-    grid-area: board;
-    width: 100%;
-    max-width: none;
-    height: auto;
-    min-height: 0;
-    margin: 0;
-    padding: 8px;
-    gap: 6px;
-  }
-  .hub-inner.is-online.is-room-live #online-room > .online-room-body {
-    grid-area: rail;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    min-width: 0;
-    min-height: 0;
-  }
-  /* Rail order: seats above a chat that fills the rest, action band pinned last.
-   * The band keeps its reserved height so button changes never move the board. */
-  .hub-inner.is-online.is-room-live #online-room .online-room-body > .hall-grid.room-grid {
-    order: 1;
-    flex: 1 1 auto;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .hub-inner.is-online.is-room-live #online-room .online-room-body > .hall-grid.room-grid > .hall-col {
-    width: 100%;
-    min-height: 0;
-  }
-  .hub-inner.is-online.is-room-live #online-room .online-room-body > .hall-grid.room-grid > .hall-col:not(.chat) {
-    flex: 0 0 auto;
-  }
-  .hub-inner.is-online.is-room-live #online-room .online-room-body > .hall-grid.room-grid > .hall-col.chat {
-    flex: 1 1 auto;
-  }
-  /* The rail is narrower than the lobby: one seat per row keeps names readable
-   * instead of three truncated columns. */
-  .hub-inner.is-online.is-room-live #online-room .online-room-body .seat-grid.seats-2,
-  .hub-inner.is-online.is-room-live #online-room .online-room-body .seat-grid.seats-3,
-  .hub-inner.is-online.is-room-live #online-room .online-room-body .seat-grid.seats-4 {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .hub-inner.is-online.is-room-live #online-room .online-room-body .hall-col.chat .online-chat {
-    flex: 1 1 auto;
-    min-height: 0;
-    max-height: none;
-  }
-  .hub-inner.is-online.is-room-live #online-room .online-room-body > .online-actions {
-    order: 2;
-    flex: 0 0 auto;
-    margin-top: 0;
-  }
-  /* Board slot: the host takes the column height, the game fits its short side
-   * (canvas) or its shell max-height (card table). Nothing is stretched. */
-  .hub-inner.is-online.is-room-live #online-room .online-board-block > .online-board:not(.is-table) {
+  .hub-inner.is-online.is-room-live .room-stage { min-height: 0; }
+  .hub-inner.is-online.is-room-live .room-stage > .board-shell {
     flex: 1 1 auto;
     min-height: 0;
     width: 100%;
-    max-width: 560px;
+    max-width: 100%;
     aspect-ratio: auto;
   }
-  .hub-inner.is-online.is-room-live #online-room .online-board-block > .online-board.is-table {
-    flex: 1 1 auto;
-    min-height: 0;
-    height: auto;
-    max-height: none;
+  .hub-inner.is-online.is-room-live .room-stage > .board-placeholder {
+    flex: 0 0 auto; width: 100%; min-height: clamp(180px, 30vh, 320px);
   }
-  .hub-inner.is-online.is-room-live #online-room .online-board.is-table .dz-table {
-    margin-block: auto;
-  }
-  /* Kira renders the turn notice inside the board block. Let it take the turn
-   * line's place instead of shrinking the board slot when it appears. */
-  .hub-inner.is-online.is-room-live #online-room .online-board-block:has(> .online-notice) > .online-turn {
-    display: none;
-  }
-  /* Chess/reversi keep a fixed-height info strip under the board. Reserve that
-   * band against the block height so the strip mounting (or hiding) never
-   * resizes the board slot; the board stays exactly where it was. */
-  .hub-inner.is-online.is-room-live #online-room .online-board-block:has(> .online-board[data-kind="chess"]) > .online-board,
-  .hub-inner.is-online.is-room-live #online-room .online-board-block:has(> .online-board[data-kind="reversi"]) > .online-board {
-    max-height: calc(100% - 88px);
-  }
+  .hub-inner.is-online.is-room-live .room-side { min-height: 0; overflow: hidden; }
+  .hub-inner.is-online.is-room-live .room-side .log-panel { max-height: min(38vh, 360px); flex: 0 0 auto; }
+  .hub-inner.is-online.is-room-live .room-side .side-chat { flex: 1 1 auto; min-height: 0; }
+  .hub-inner.is-online.is-room-live .room-side .chat-win { flex: 1 1 auto; min-height: 0; }
+  .hub-inner.is-online.is-room-live .room-side .chat-win-body { min-height: 0; }
+  .hub-inner.is-online.is-room-live .room-side .chat-win-list-wrap { flex: 1 1 auto; min-height: 0; }
+  .hub-inner.is-online.is-room-live .room-side .chat-win-list { max-height: none; flex: 1 1 auto; min-height: 0; }
 }
+
+/* 房间聊天底部的回填入口（只在活跃房间出现）。 */
+.online-room .chat-foot { display: flex; padding-top: 2px; }
+.online-room .chat-foot .chat-more { width: 100%; min-height: 28px; }

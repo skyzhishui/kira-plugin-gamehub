@@ -26,6 +26,8 @@ const html = readSrc("../index.html");
 const js = readSrc("../hub.js");
 const matchHtml = readSrc("../match.html");
 const matchJs = readSrc("../match.js");
+// 座位/队友头像口径的渲染核心已抽到 shared/match-render.js。
+const renderJs = readSrc("../shared/match-render.js");
 
 /** Declarations of a selector block (callers escape special characters themselves) */
 const ruleOf = (selector) => {
@@ -106,11 +108,15 @@ test("对局页只引用公共头像，不再引用角色立绘或其它插画",
   // Seat ownership: game_agent seats (advanced opponent / coach) use the plugin's own
   // avatar; the host agent seat uses the host persona's selfie (host_avatar) or a
   // first-character placeholder; practice/human seats only ever get the placeholder.
-  assert.match(matchJs, /identity === "agent"\) \{\n\s+avatar = seatAvatarEl\(getAgentAvatar\(\), name, thinking, \{ agent: true \}\);/);
-  assert.match(matchJs, /identity === "nori" && getHostAvatar\(\)\) \{/);
-  assert.match(matchJs, /getHostAvatar\(\)\n\s+\? seatAvatarEl\(getHostAvatar\(\), name, thinking, \{ agent: true \}\)/);
-  assert.match(matchJs, /mate-avatar-fallback/);
-  assert.doesNotMatch(matchJs, /AGENT_AVATAR_URL/);
+  // 这条口径只有一份，在 shared/match-render.js 的 localAvatarOf（在线房间用自己
+  // 的 avatars 覆盖，权威头像不会串到本地素材上）。
+  assert.match(renderJs, /if \(identity === "agent"\) return \{ src: getAgentAvatar\(\), agent: true \};/);
+  assert.match(renderJs, /identity === "nori" && getHostAvatar\(\)\) return \{ src: getHostAvatar\(\), agent: true \};/);
+  // 队友区头像仍走「宿主人设自拍 → 首字占位」这条链路。
+  assert.match(renderJs, /avatars\(\{ match, seat: null, index: -1, identity: "nori"/);
+  assert.match(renderJs, /av = seatAvatarEl\(hostSrc, persona, noriActing, \{ agent: true \}\);/);
+  assert.match(renderJs, /mate-avatar-fallback/);
+  assert.doesNotMatch(renderJs, /AGENT_AVATAR_URL/);
 });
 
 /* ---------------- lobby avatar control (plugin-owned agent-avatar) ---------------- */

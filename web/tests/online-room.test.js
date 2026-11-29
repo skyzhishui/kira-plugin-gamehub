@@ -1,0 +1,362 @@
+/* online-room.test.js — 在线房间 → 本地同构渲染层的适配契约。
+ *
+ * 覆盖四件事（对应契约里的「在线房间挂载/卡片/聊天双词表媒体/日志分页降级」）：
+ * 1) roomMatch：房间投影 → 本地渲染层认的 matchLike（座位、镜像顺序、观战人称、
+ *    终局文案、走子日志透传）；等待房按权威成员铺座位卡，未绑椅子也不丢人。
+ * 2) roomStatusOverride / roomEmptyLog：房间生命周期与日志「没有就是没有」的说明。
+ * 3) roomSeatChips：等待房的「已准备 / 未准备 / 准备后入座」。
+ * 4) 走子日志分页：mergeMoveRows 累积去重、movesLog 换算、movePageOf 只认真页面，
+ *    以及在线页面「旧服务端 → markUnsupported 降级」的接线（源码契约）。
+ *
+ * Run: cd web && node --test tests/online-room.test.js
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+import {
+  chatMessages,
+  mergeMoveRows,
+  movePageOf,
+  movesLog,
+  normalizeMoves,
+  roomChatRows,
+  roomEmptyLog,
+  roomMatch,
+  roomSeatChips,
+  roomStatusOverride,
+  seatOrderFromViewer,
+  settledText,
+} from "../online-room.js";
+import { normalizeEvents } from "../shared/online.js";
+
+const read = (rel) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
+const hub = read("online-hub.js");
+
+const person = (over = {}) => ({
+  identity_id: "id_a", display: "阿空", kind: "human", avatar_url: "https://lobby.example/v1/avatars/a", ...over,
+});
+
+const playingRoom = (over = {}) => ({
+  id: "room-1", kind: "gomoku", status: "playing", version: 7, seq: 12,
+  viewerRole: "player", seat: 0, chairEpoch: 2, host: "id_a",
+  seats: [
+    { seat: 0, occupied: true, ready: true, person: person() },
+    { seat: 1, occupied: true, ready: true, person: person({ identity_id: "id_b", display: "搭档", kind: "agent", avatar_url: "" }) },
+  ],
+  view: { size: 15, toPlay: 1, cells: [] },
+  turn: { seat: 0, turnId: 3, phase: "active" },
+  chat: [], chatSeq: 0, chatTruncated: false,
+  outcome: null, delegate: false, delegated: false, notice: null,
+  ...over,
+});
+
+/* ---------------- roomMatch ---------------- */
+
+test("roomMatch：座位带上座位号与权威 person，观战人称折成 -1", () => {
+  const match = roomMatch(playingRoom());
+  assert.equal(match.kind, "gomoku");
+  assert.equal(match.me, 0);
+  assert.equal(match.seats.length, 2);
+  assert.deepEqual(match.seats.map((seat) => seat.seat), [0, 1]);
+  assert.equal(match.seats[0].person.display, "阿空", "座位卡只认权威 person");
+  assert.equal(match.seats[1].kind, "ai", "agent 座位按 kind 归类");
+  assert.equal(match.spectator, false);
+  assert.equal(match.delegated, false);
+
+  const watching = roomMatch(playingRoom({ viewerRole: "spectator", seat: null }));
+  assert.equal(watching.me, -1, "观战用 -1（本地渲染层的人称口径）");
+  assert.equal(watching.spectator, true);
+});
+
+test("roomMatch：座位顺序从本人座位起环绕，换座只是镜像", () => {
+  const mine = playingRoom({ seat: 1 });
+  assert.deepEqual(roomMatch(mine).order, [1, 0]);
+  assert.deepEqual(roomMatch(playingRoom({ seat: 0 })).order, [0, 1]);
+  assert.deepEqual(roomMatch(playingRoom({ seat: null })).order, [0, 1], "观战保持服务端顺序");
+  assert.deepEqual(seatOrderFromViewer({ seat: 2 }, 4), [2, 3, 0, 1]);
+  assert.deepEqual(seatOrderFromViewer({ seat: 9 }, 2), [0, 1], "越界座位不猜");
+});
+
+test("roomMatch：终局文案进 matchLike，代下标记两个历史字段名都认", () => {
+  const settled = roomMatch(playingRoom({ status: "settled", outcome: { winners: [1] }, seat: 0 }));
+  assert.equal(settled.status.resultText, "本局结束：搭档 胜");
+  assert.equal(settledText(playingRoom({ status: "settled", outcome: { winners: [0] } })), "本局结束：阿空 胜");
+  assert.equal(settledText(playingRoom({ status: "settled", outcome: { reason: "forfeit" } })), "本局结束：对手认输");
+  assert.equal(settledText(playingRoom({ status: "settled" })), "本局结束");
+  assert.equal(settledText(playingRoom()), "", "未终局不编造结果");
+
+  assert.equal(roomMatch(playingRoom({ delegate: true })).delegated, true);
+  assert.equal(roomMatch(playingRoom({ delegated: true })).delegated, true);
+});
+
+test("roomMatch：走子日志原样透传（行模型由 movesToLog 归一）", () => {
+  const log = [{ seat: 0, move: "H8", t: 1764000000000 }];
+  const match = roomMatch(playingRoom(), { log, logNext: 9, logTruncated: true });
+  assert.deepEqual(match.log, log);
+  assert.equal(match.logNext, 9);
+  assert.equal(match.logTruncated, true);
+});
+
+test("roomMatch：调用方写回房间的 log/logNext/logTruncated 也直接生效", () => {
+  // 契约 ②：hub 把累积结果写回 room.log/logNext/logTruncated，这里兜住
+  // 「没显式传参也不丢记录」这条路径。
+  const room = playingRoom();
+  room.log = [{ seat: 1, move: "G7", t: 1764000060000 }];
+  room.logNext = 4;
+  room.logTruncated = true;
+  const match = roomMatch(room);
+  assert.deepEqual(match.log, room.log);
+  assert.equal(match.logNext, 4);
+  assert.equal(match.logTruncated, true);
+  // 显式传参优先于房间上的字段。
+  const explicit = roomMatch(room, { log: [], logNext: 0, logTruncated: false });
+  assert.deepEqual(explicit.log, []);
+  assert.equal(explicit.logNext, 0);
+  assert.equal(explicit.logTruncated, false);
+  // 两者都没有就是空日志（不借用上一次房间的残留）。
+  const fresh = roomMatch(playingRoom());
+  assert.deepEqual(fresh.log, []);
+  assert.equal(fresh.logNext, 0);
+  assert.equal(fresh.logTruncated, false);
+});
+
+test("roomMatch：等待房按权威成员铺座位卡，没绑椅子的人不消失", () => {
+  const waiting = roomMatch({
+    id: "room-2", kind: "uno", status: "waiting", version: 1, seq: 3,
+    viewerRole: "player", seat: null, chairEpoch: null, host: "id_a",
+    seats: [], occupants: [
+      { identity_id: "id_a", seat: null, ready: false, profile: person() },
+      { identity_id: "id_b", seat: null, ready: true, profile: person({ identity_id: "id_b", display: "搭档", kind: "agent" }) },
+    ],
+    view: null, chat: [], chatSeq: 0, chatTruncated: false, outcome: null,
+    delegate: false, delegated: false,
+  });
+  assert.equal(waiting.seats.length, 2, "两个成员各一张卡");
+  assert.deepEqual(waiting.seats.map((seat) => seat.joined), [true, true]);
+  assert.equal(waiting.seats[0].person.display, "阿空");
+  assert.equal(waiting.seats[1].kind, "ai");
+
+  // 有椅子（服务端给了几何）时空椅子照画，但不额外补位。
+  const withChairs = roomMatch({
+    ...playingRoom({ status: "waiting", view: null, seat: null, viewerRole: "spectator" }),
+    seats: [
+      { seat: 0, occupied: true, ready: true, person: person() },
+      { seat: 1, occupied: false, ready: false, person: null },
+    ],
+    occupants: [{ identity_id: "id_a", seat: 0, ready: true, profile: person() }],
+  });
+  assert.equal(withChairs.seats.length, 2);
+  assert.equal(withChairs.seats[1].joined, false);
+});
+
+test("roomSeatChips：等待房三态，非等待房不插手", () => {
+  const chips = roomSeatChips({ status: "waiting" });
+  assert.deepEqual(chips({ seat: { joined: true, ready: true, pending: false } }), [{ cls: "pill is-ready", text: "已准备" }]);
+  assert.deepEqual(chips({ seat: { joined: true, ready: false, pending: false } }), [{ cls: "pill", text: "未准备" }]);
+  assert.deepEqual(chips({ seat: { joined: true, pending: true } }), [{ cls: "pill", text: "准备后入座" }]);
+  assert.deepEqual(chips({ seat: { joined: false } }), []);
+  const playing = roomSeatChips({ status: "playing" });
+  assert.deepEqual(playing({ seat: { joined: true, ready: true } }), []);
+});
+
+/* ---------------- 状态行 / 日志说明 ---------------- */
+
+test("roomStatusOverride：归档/解散/暂停/未发下一手/终局各说各的", () => {
+  assert.deepEqual(roomStatusOverride(playingRoom({ status: "archived" })), { kind: "wait", text: "这间房已归档" });
+  assert.deepEqual(roomStatusOverride(playingRoom({ status: "abandoned" })), { kind: "wait", text: "这间房已经解散" });
+  assert.deepEqual(
+    roomStatusOverride(playingRoom({ turn: { seat: 0, turnId: 1, phase: "paused" } })),
+    { kind: "wait", text: "回合已暂停，等房主处理" }
+  );
+  assert.deepEqual(roomStatusOverride(playingRoom({ turn: null })), { kind: "wait", text: "等待服务端发下一手…" });
+  assert.deepEqual(roomStatusOverride(playingRoom({ status: "settled", outcome: { winners: [0] } })), {
+    kind: "over", text: "本局结束：阿空 胜",
+  });
+  // 正常进行中的房间交给本地状态逻辑（轮到你/思考中/观战中）。
+  assert.equal(roomStatusOverride(playingRoom()), null);
+  assert.equal(roomStatusOverride(playingRoom({ status: "waiting" })), null);
+});
+
+test("roomEmptyLog：旧服务端如实说明，等待/归档各有说法，其余回落棋种文案", () => {
+  assert.equal(roomEmptyLog(playingRoom(), { supported: false }), "这间服务器还没有对局记录接口。");
+  assert.equal(roomEmptyLog(playingRoom({ status: "waiting" })), "开局后这里会显示每一手。");
+  assert.equal(roomEmptyLog(playingRoom({ status: "archived" })), "这间房已经归档，没有留存的记录。");
+  assert.equal(roomEmptyLog(playingRoom(), { supported: true, match: { kind: "gomoku" } }), "还没有落子，棋盘等第一手。");
+  assert.equal(roomEmptyLog(playingRoom(), { supported: true, match: { kind: "uno" } }), "还没有出牌，牌桌等第一手。");
+});
+
+/* ---------------- 聊天（双词表已在 online-room-chat-media 里覆盖） ---------------- */
+
+test("chatMessages：房间聊天行 → 面板消息（纯附件行也是消息）", () => {
+  const rows = normalizeEvents([
+    { msg_id: "m-1", seq: 1, ts: 1764000000, sender: person(), text: "来一盘？" },
+    {
+      msg_id: "m-2", seq: 2, ts: 1764000060,
+      sender: person({ identity_id: "id_b", display: "搭档", kind: "agent" }),
+      text: "", media: { kind: "image", media_id: "a".repeat(64) },
+    },
+  ]);
+  const messages = chatMessages(rows, { myId: "id_a" });
+  assert.equal(messages.length, 2);
+  assert.equal(messages[0].mine, true);
+  assert.equal(messages[0].role, "player");
+  assert.equal(messages[1].role, "agent");
+  assert.equal(messages[1].text, "");
+  assert.equal(messages[1].media[0].source, "lobby");
+  assert.equal(messages[0].ts, 1764000000, "秒级时间戳原样交给面板折算");
+  assert.deepEqual(roomChatRows({ chat: rows.slice(1) }, { history: rows }).map((row) => row.seq), [1, 2]);
+});
+
+/* ---------------- 走子日志分页 ---------------- */
+
+test("movePageOf：只认真正的走子页，外层包一层也能剥开", () => {
+  assert.equal(movePageOf(null), null);
+  assert.equal(movePageOf([]), null, "裸数组不是页面");
+  assert.equal(movePageOf({ events: [] }), null);
+  assert.deepEqual(movePageOf({ moves: [], next: 2, truncated: false }), { moves: [], next: 2, truncated: false });
+  assert.deepEqual(movePageOf({ data: { moves: [{ seq: 2 }] } }).moves.length, 1);
+});
+
+test("mergeMoveRows + movesLog：分页累积按 seq 去重升序，秒换毫秒给记录面板", () => {
+  const page1 = normalizeMoves({ moves: [
+    { seq: 2, seat: 0, action: "move", move: "H8", t: 100 },
+    { seq: 3, seat: 1, action: "move", move: "G7", t: 106 },
+  ], next: 3, truncated: true });
+  let rows = mergeMoveRows([], page1);
+  assert.deepEqual(rows.map((row) => row.seq), [2, 3]);
+  assert.equal(page1.next, 3);
+
+  // 第二页带回重叠的一行：后到者为准，不重复。
+  const page2 = normalizeMoves({ moves: [
+    { seq: 3, seat: 1, action: "move", move: "G7", t: 106 },
+    { seq: 4, seat: 0, action: "resign", move: null, t: 120 },
+  ], next: 4, truncated: false });
+  rows = mergeMoveRows(rows, page2);
+  assert.deepEqual(rows.map((row) => row.seq), [2, 3, 4]);
+
+  const log = movesLog(rows);
+  assert.deepEqual(log[0], { seat: 0, move: "H8", t: 100000 }, "t 秒 ×1000");
+  assert.deepEqual(log[2], { seat: 0, move: "resign", t: 120000 }, "认输行按规范形式交给 renderLog");
+  assert.deepEqual(movesLog(normalizeMoves({ moves: [{ seq: 2, seat: 0, action: "move", move: " ", t: 1 }] }).moves), [],
+    "没有内容的行不产生记录");
+});
+
+/* ---------------- 共享层契约（J3 交接） ---------------- */
+
+test("共享层契约：normalizeMoves/movesToLog/publicCommandPayload/能力位/房间匹配视图", async () => {
+  const shared = await import("../shared/online.js");
+
+  // 逐行严格校验 + seq 升序 + 非法行整行丢弃。
+  const page = shared.normalizeMoves({
+    moves: [
+      { seq: 3, seat: 0, action: "move", move: "H8", t: 10 },
+      { seq: 2, seat: 1, action: "move", move: "G7", t: 5, cards: ["S3"] },
+      { seq: 4, seat: -1, action: "move", move: "X", t: 11 },
+      { seq: 5, seat: 0, action: "kick", move: "X", t: 12 },
+      { seq: 6, seat: 0, action: "move", move: 7, t: 13 },
+    ],
+    truncated: true,
+  });
+  assert.deepEqual(page.moves.map((row) => row.seq), [2, 3]);
+  assert.equal(page.truncated, true);
+  assert.equal(page.next, 3, "next 缺失 → 末行 seq");
+  assert.equal(shared.normalizeMoves({ moves: [] }).next, null, "空页 next=null：调用方沿用手里游标");
+  assert.deepEqual(shared.normalizeMoves("nope"), { moves: [], truncated: false, next: null });
+
+  // 秒 → 毫秒；认输行 move 就是规范的 "resign"（中文由 renderLog 翻）。
+  assert.deepEqual(shared.movesToLog([{ seq: 2, seat: 0, action: "resign", move: null, t: 3 }]), [
+    { seat: 0, move: "resign", t: 3000 },
+  ]);
+
+  // 公开命令载荷只认 since（坏值 → 0，其它键丢弃）。
+  assert.deepEqual(shared.publicCommandPayload("room.move.history", { since: 7, seat: 1 }), { since: 7 });
+  assert.deepEqual(shared.publicCommandPayload("room.move.history", { since: "7" }), { since: 0 });
+
+  // 能力位三态：true / false / null（未知 → 先试一次，失败再 markUnsupported）。
+  assert.equal(shared.normalizeCapabilities({ moves: false }).moves, false);
+  assert.equal(shared.normalizeCapabilities({ moves: true }).moves, true);
+  assert.equal(shared.normalizeCapabilities({}).moves, null);
+
+  // roomToMatchView 透传归一后的 chat（含 wire media）/log/游标。
+  const room = shared.normalizeRoom({
+    room_id: "r".repeat(16), kind: "gomoku", status: "playing", version: 3, seq: 4,
+    viewer_role: "player", seat: 0, chair_epoch: 1,
+    chat: {
+      seq: 2, truncated: true,
+      events: [{ seq: 1, sender: person(), text: "hi", media: { kind: "image", media_id: "a".repeat(64) } }],
+    },
+  });
+  const match = shared.roomToMatchView({
+    ...room,
+    log: [{ seat: 0, move: "H8", t: 1 }],
+    logNext: 5,
+    logTruncated: true,
+  });
+  assert.equal(match.chat.length, 1);
+  assert.deepEqual(match.chat[0].media, { kind: "image", mediaId: "a".repeat(64) }, "wire 词表：{kind, mediaId}");
+  assert.equal(match.chatTruncated, true);
+  assert.equal(match.chatSeq, 2);
+  assert.deepEqual(match.log, [{ seat: 0, move: "H8", t: 1 }]);
+  assert.equal(match.logNext, 5);
+  assert.equal(match.logTruncated, true);
+  // 房间聊天行没有数字 seat：座位气泡增量器据此忽略它们（不会把聊天当座位发言）。
+  assert.equal(Number.isInteger(match.chat[0].seat), false);
+  // 这两行经面板词表换算后正好落成一条消息（media-only 也保留）。
+  assert.equal(chatMessages(match.chat, { myId: "id_a" }).length, 1);
+});
+
+/* ---------------- 页面接线（降级语义） ---------------- */
+
+test("在线房间：日志面板接 room.move.history，旧服务端优雅降级", () => {
+  assert.match(hub, /roomMoveHistory:\s*"room\.move\.history"/);
+  // 公开命令的载荷只由 shared/online.js 的 publicCommandPayload 生成（坏 since → 0）。
+  assert.match(hub, /publicCommandPayload\(ONLINE_COMMAND\.roomMoveHistory, \{ since: ONLINE\.moveNext \}\)/);
+  assert.match(read("shared/online.js"), /type === "room\.chat\.history" \|\| type === "room\.move\.history"/);
+  assert.match(hub, /normalizeMoves\(pageObject\)/);
+  assert.match(hub, /ONLINE\.moveRows = merged;/);
+  assert.match(hub, /ONLINE\.moveLog = movesLog\(merged\)/);
+  // 空页/非法 next 不写坏游标（沿用手里那个）。
+  assert.match(hub, /if \(Number\.isInteger\(norm\.next\) && norm\.next >= 0\) ONLINE\.moveNext = norm\.next;/);
+  assert.match(hub, /if \(!pageObject\) break;/, "回包没有 moves 页就不当成功");
+  assert.match(hub, /markUnsupported\("moves"\)/, "旧服务端 → 收起入口并给说明");
+  assert.match(hub, /\[404, 405, 501\]\.includes\(status\)/);
+  assert.match(hub, /capability\("moves"\)/);
+  // 观战席服务端不给记录：不自动拉，也不留死按钮。
+  assert.match(hub, /if \(ctx\.watch\) return;.*观战席/s);
+  assert.match(hub, /more\.classList\.add\("hidden"\)/);
+  // 分页在面板底部，与本地面板同一行高节奏。
+  assert.match(read("app.css"), /\.online-room \.log-more \{[^}]*min-height/);
+});
+
+test("在线房间：观战/本房拒绝时日志区文案与分页入口按裁决收敛", () => {
+  // 观战 / 本房拒绝 / 服务器无接口 三种情况分别接线，不能互相顶替。
+  assert.match(hub, /watching: shell\.watch/);
+  assert.match(hub, /denied: ONLINE\.moveDenied === shell\.room\.id/);
+  assert.match(hub, /more\.classList\.toggle\("hidden", !supported \|\| denied\)/);
+  // 观战席不再自动拉、也不留死按钮。
+  assert.match(hub, /if \(ctx\.watch\) return; \/\/ 观战席服务端不给走子记录/);
+  // 403/409 只影响本房：不走会话级 markUnsupported。
+  const deniedBranch = hub.slice(hub.indexOf('} else if (status === 403 || status === 409) {'),
+    hub.indexOf('    } else {', hub.indexOf('} else if (status === 403 || status === 409) {')));
+  assert.doesNotMatch(deniedBranch, /markUnsupported/, "403/409 不得封全局能力");
+  assert.match(deniedBranch, /ONLINE\.moveDenied = room\.id/);
+});
+
+test("在线房间：舞台/侧栏由共享渲染核心与聊天面板拼出，不另写一套外壳", () => {
+  assert.match(hub, /createMatchRender\(\{/);
+  assert.match(hub, /createChatPanel\(\{/);
+  assert.match(hub, /class.*"stage room-stage"|"stage room-stage"/);
+  assert.match(hub, /"side-col room-side"/);
+  assert.match(hub, /ghostSeats: false/, "在线房间的座位完全由服务端下发");
+  assert.match(hub, /statusLine\.id = "online-turn"/);
+  assert.match(hub, /shell\.renderer\.seats\(match\)[\s\S]{0,200}shell\.renderer\.status\(match\)[\s\S]{0,200}shell\.renderer\.log\(match\)/);
+  // 旧外壳不能留下第二份实现。
+  assert.doesNotMatch(hub, /function seatGrid\(/);
+  assert.doesNotMatch(hub, /function chatList\(/);
+  assert.doesNotMatch(hub, /function composeRow\(/);
+  assert.doesNotMatch(hub, /function renderBoardBlock\(/);
+  assert.doesNotMatch(hub, /function roomStatusLine\(/);
+  assert.doesNotMatch(hub, /function ensureBoard\(/);
+  assert.doesNotMatch(hub, /function updateBoard\(/);
+});
