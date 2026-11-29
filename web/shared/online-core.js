@@ -18,19 +18,19 @@ import {
   normalizeChatMention,
   normalizeChatQuote,
   normalizeOnlineStateKira,
-} from "./online.js?v=k35";
-import { normalizeLobbyMedia } from "../lobby-media.js?v=k35";
+} from "./online.js?v=k36";
+import { normalizeLobbyMedia } from "../lobby-media.js?v=k36";
 
-export * from "./online.js?v=k35";
+export * from "./online.js?v=k36";
 
 export {
   errorCopyKira as errorCopy,
   canStartKira as canStart,
   noticeTextKira as noticeText,
   waitingReadinessKira as waitingReadiness,
-} from "./online.js?v=k35";
+} from "./online.js?v=k36";
 
-export { disposeLobbyMedia, lobbyMediaKindLabel, lobbyMediaUrl, mountLobbyMedia } from "../lobby-media.js?v=k35";
+export { disposeLobbyMedia, lobbyMediaKindLabel, lobbyMediaUrl, mountLobbyMedia } from "../lobby-media.js?v=k36";
 
 /* ---------------- 大厅发言附件（Kira 专用归一化） ---------------- */
 

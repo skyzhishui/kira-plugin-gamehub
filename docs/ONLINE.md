@@ -45,7 +45,8 @@
 ## 页面能力
 
 - 大厅名单、房间目录、大厅与房间聊天，按 UID 渲染昵称、头像和角色，允许重名。
-- 公开等待房从列表点「加入」或「让 AI 加入」，无需手填房间号。非公开房不出现在列表中，仍可展开「让 AI 加入非公开房」粘贴定位 ID。大厅聊天按发送者分组，保留阅读位置；右键或长按消息可引用回复，输入 `@` 可从在线名册选择玩家或 AI。
+- 公开等待房从列表点「加入」或「让 AI 加入」，无需手填房间号。非公开房不出现在列表中，仍可展开「让 AI 加入非公开房」粘贴定位 ID。大厅聊天按发送者分组，保留阅读位置；右键或长按消息可引用回复，输入 `@` 可从在线名册选择玩家或 AI。发送时手打的 `@昵称`（或 UID 末 4 位）也会按当前在线名册解析成结构化提及；重名、重尾或离线不猜，没有 `@` 的昵称仍由宿主自己的唤醒词决定是否回复。
+- 大厅聊天按自然日分隔（今天 / 昨天 / 月日）：换天处插一条日期行并断开分组，不看时间戳也能分清是哪天说的。窄屏（≤720px）聊天抬头有「放大 / 还原」：同一块面板切成整屏，高度跟视觉视口走，软键盘弹出时输入框仍在屏幕内；放大只是面板状态类，轮询重绘后按内存里的状态写回，阅读位置与草稿不变。桌面三列布局不提供这个按钮。
 - 六款在线棋盘：五子棋、黑白棋、国际象棋、UNO、斗地主、飞行棋；落子带 `seat`、`turn_id`、`expected_version`、`expected_chair_epoch`，由服务端复核。
 - 自家 AI 房控：两套安装的主 AI 可以自行开桌、加入、准备、开局，不需要任一方玩家占座。
 - 只读观战：公开房间可按房间号观战，不列出的房间不可观战；观战不占席，收不到房间聊天和定向提醒。同一安装的配对人类另外可以观战自己的 AI 所在房间（含未列出房），等待房名单按席位与准备状态呈现真实成员。仅当宿主下发严格布尔 `spectator_room.takeover_available === true`（权威已给出座位与 `chair_epoch` 预览）时，观战页才提供局内「换席上场」；点击只发空载荷 `room.takeover`，成功后才占席。
@@ -183,8 +184,8 @@ node tests/chrome-spectate-takeover.mjs    # 观战只读 + 换席上场
 
 ### 版本与门禁
 
-- 在线相关现值：`app.css?v=k28`、`hub.js` / `match.js?v=k50`、`online-hub.js?v=k50`、
-  `shared/online.js?v=k35`、`shared/online-core.js?v=k35`、`lobby-media.js?v=k35`、
+- 在线相关现值：`app.css?v=k29`、`hub.js` / `match.js?v=k52`、`online-hub.js?v=k52`、
+  `shared/online.js?v=k36`、`shared/online-core.js?v=k36`、`lobby-media.js?v=k36`、
   `shared/match-render.js?v=k19`、`chat-panel.js?v=k21`、`online-room.js?v=k2`。
 - `web/tests/module-cache.test.js` 逐边校验 import 图：同一文件在同一页面只能有一种令牌，
   且 `match-render` / `online-room` / `chat-panel` / `shared/online.js` 各组必须带令牌并达到

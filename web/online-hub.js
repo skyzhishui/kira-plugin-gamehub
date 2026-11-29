@@ -66,6 +66,7 @@ import {
   profilesShareName,
   publicCommandPayload,
   resolveState,
+  resolveTypedMentions,
   roomActionPayload,
   roomFrameKey,
   safeAvatarUrl,
@@ -75,7 +76,7 @@ import {
   shortUid,
   stateLabel,
   waitingReadiness,
-} from "./shared/online-core.js?v=k35";
+} from "./shared/online-core.js?v=k36";
 
 const $ = (id) => document.getElementById(id);
 
@@ -197,6 +198,7 @@ const ONLINE = {
   lobbyDraft: "",           // 草稿按状态保存：失焦后轮询也不丢
   lobbySeenSeq: 0,         // 已经展示过的最大 seq（只给真正的新行做入场动画）
   lobbyNewCount: 0,
+  chatExpanded: false,     // 大厅群聊是否铺成窄屏整屏面板（只在本页内存里）
   // 发布主 AI 头像到权威：只在用户点确认后发一次，绝不自动上传。
   avatarPublish: { confirm: false, busy: false, error: "" },
 };
@@ -232,6 +234,7 @@ function resetOnlineChatState() {
   ONLINE.lobbyDraft = "";
   ONLINE.lobbySeenSeq = 0;
   ONLINE.lobbyNewCount = 0;
+  ONLINE.chatExpanded = false;
   ONLINE.roomError = "";
   ONLINE.resignArmed = "";
   clearTimeout(ONLINE.resignTimer);
@@ -650,6 +653,24 @@ function chatClock(ts) {
     : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
 }
 
+/** 消息所属的自然日：`key` 只用来判断是否换天，`label` 是给人看的那一行。
+ *  同一天的消息靠行内时间分辨，日期分隔只在换天处出现一次。 */
+function chatDayInfo(ts) {
+  const ms = Number(ts) > 0 ? (Number(ts) < 1e12 ? Number(ts) * 1000 : Number(ts)) : 0;
+  if (!ms) return null;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return null;
+  const startOf = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const now = new Date();
+  const days = Math.round((startOf(now) - startOf(d)) / 86400000);
+  const label = days === 0 ? "今天"
+    : days === 1 ? "昨天"
+      : d.getFullYear() === now.getFullYear()
+        ? `${d.getMonth() + 1}月${d.getDate()}日`
+        : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+  return { key: `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`, label };
+}
+
 /** 大厅可见身份：在线名单 + 本机人类/AI，按 UID 去重（@ 目标必须来自这里）。 */
 function lobbyPeople() {
   const data = ONLINE.data || {};
@@ -855,7 +876,15 @@ function lobbyLine(line, { people, bySeq, interactive, isNew }) {
 function lobbyChatColumn(events) {
   const col = el("section", "hall-block chat lobby-chat");
   col.setAttribute("aria-label", "大厅聊天");
-  col.appendChild(blockHead("大厅聊天", null, "长按或右键可引用"));
+  const head = blockHead("大厅聊天", null, "长按或右键可引用");
+  // 放大/还原：只在窄屏出按钮（CSS 控制），状态由 applyLobbyChatSheet 统一写回。
+  const expand = el("button", "chat-expand");
+  expand.type = "button";
+  expand.id = "lobby-chat-expand";
+  expand.setAttribute("aria-controls", "lobby-chat");
+  expand.addEventListener("click", toggleLobbyChatSheet);
+  head.appendChild(expand);
+  col.appendChild(head);
 
   const people = lobbyPeople();
   const lines = Array.isArray(events) ? events : [];
@@ -887,7 +916,15 @@ function lobbyChatColumn(events) {
     ONLINE.lobbyNewCount = 0;
   }
   let prev = null;
+  let dayKey = "";
   for (const line of lines) {
+    // 跨天插一条日期分隔，并把分组断开：昨天的最后一句不和今天的第一句连写。
+    const day = chatDayInfo(line.ts);
+    if (day && day.key !== dayKey) {
+      dayKey = day.key;
+      prev = null;
+      scroller.appendChild(el("div", "chat-day", day.label));
+    }
     const grouped = prev && prev.uid === line.uid && line.uid
       && (!line.ts || !prev.ts || Math.abs(line.ts - prev.ts) <= CHAT_GROUP_WINDOW_MS / 1000);
     const row = lobbyLine(line, {
@@ -927,9 +964,88 @@ function updateChatJump() {
   const jump = document.querySelector("#online-lobby .chat-jump");
   if (!jump) return;
   const count = ONLINE.lobbyNewCount;
-  jump.classList.toggle("hidden", count <= 0);
+  // 向上翻着就有入口：有新消息时报条数，没有新消息就只写「回到最新」，
+  // 免得读完往上翻之后没有回到底部的路。
+  const atBottom = ONLINE.lobbyScroll.atBottom;
+  jump.classList.toggle("hidden", count <= 0 && atBottom);
   const text = jump.querySelector(".chat-jump-text");
-  if (text) text.textContent = count > 0 ? `${count} 条新消息` : "有新消息";
+  const label = count > 0 ? `${count} 条新消息` : "回到最新";
+  if (text && text.textContent !== label) text.textContent = label;
+}
+
+/* ---------------- 大厅群聊放大（窄屏整屏面板） ----------------
+ *
+ * 复用对局聊天窗那套「一个按钮切面板状态类」的做法，不另开弹层：
+ * 面板还是同一个 DOM（#lobby-chat 不搬家），所以轮询重建后只要把状态类写回去，
+ * 阅读位置和草稿就仍由 captureLobbyScroll / ONLINE.lobbyDraft 接住。
+ * 状态只存在内存里（本页禁止写 storage），换服/登出随 resetOnlineChatState 归零。
+ */
+const LOBBY_CHAT_SHEET_MQ = "(max-width: 720px)";
+
+/** 当前是否真的处于「整屏群聊」：宽度在窄屏断点内、面板还在、且没被 tab 藏起来。 */
+function lobbyChatSheetOn() {
+  if (!ONLINE.chatExpanded) return false;
+  if (typeof window.matchMedia === "function" && !window.matchMedia(LOBBY_CHAT_SHEET_MQ).matches) return false;
+  const col = document.querySelector("#online-lobby .lobby-chat");
+  return !!(col && col.isConnected && col.getClientRects().length);
+}
+
+/** 整屏面板按视觉视口取高：软键盘弹出时页面可视区变小，输入框才不会被顶出屏幕。 */
+function syncLobbyChatSheetSize() {
+  const col = document.querySelector("#online-lobby .lobby-chat");
+  const vv = window.visualViewport;
+  if (!col) return;
+  if (!vv || !col.classList.contains("is-expanded")) {
+    col.style.removeProperty("--chat-sheet-h");
+    col.style.removeProperty("--chat-sheet-top");
+    return;
+  }
+  col.style.setProperty("--chat-sheet-h", `${Math.round(vv.height)}px`);
+  col.style.setProperty("--chat-sheet-top", `${Math.round(vv.offsetTop)}px`);
+}
+
+/** 把 ONLINE.chatExpanded 落到 DOM 上：面板类 + 按钮文案 + 面板高度。
+ *  每次大厅重绘后都要跑一次（重绘出来的节点是新的）。 */
+function applyLobbyChatSheet() {
+  const on = lobbyChatSheetOn();
+  if (ONLINE.chatExpanded && !on) ONLINE.chatExpanded = false; // 离开大厅标签/房间接管时收回
+  const col = document.querySelector("#online-lobby .lobby-chat");
+  if (col) col.classList.toggle("is-expanded", on);
+  const btn = document.querySelector("#lobby-chat-expand");
+  if (btn) {
+    const label = on ? "还原聊天窗口" : "放大聊天窗口";
+    btn.textContent = on ? "还原" : "放大";
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    btn.setAttribute("aria-expanded", String(on));
+  }
+  syncLobbyChatSheetSize();
+}
+
+function toggleLobbyChatSheet() {
+  const next = !lobbyChatSheetOn();
+  ONLINE.chatExpanded = next;
+  applyLobbyChatSheet();
+  // 贴底阅读时放大后仍停在最新一条；向上翻着的保持原位（不改阅读位置）。
+  const box = document.querySelector("#online-lobby #lobby-chat");
+  if (box && ONLINE.lobbyScroll.atBottom) box.scrollTop = box.scrollHeight;
+  const btn = document.querySelector("#lobby-chat-expand");
+  if (btn) btn.focus({ preventScroll: true });
+}
+
+/** 只在启动时绑一次：监听只做「已展开时同步高度」，没展开直接返回，开销可忽略。 */
+function bindLobbyChatSheet() {
+  const vv = window.visualViewport;
+  if (vv) {
+    const sync = () => { if (ONLINE.chatExpanded) syncLobbyChatSheetSize(); };
+    vv.addEventListener("resize", sync);
+    vv.addEventListener("scroll", sync);
+  }
+  if (typeof window.matchMedia !== "function") return;
+  const mq = window.matchMedia(LOBBY_CHAT_SHEET_MQ);
+  const onWidth = () => { if (ONLINE.chatExpanded) applyLobbyChatSheet(); };
+  if (typeof mq.addEventListener === "function") mq.addEventListener("change", onWidth);
+  else if (typeof mq.addListener === "function") mq.addListener(onWidth);
 }
 
 function lobbyComposer() {
@@ -1331,9 +1447,14 @@ async function sendLobbyChat(input) {
   if (input !== document.querySelector("#online-lobby .compose-input")) return;
   const text = ONLINE.lobbyDraft.trim();
   if (!text || !ONLINE.data || !ONLINE.data.writable) return;
-  const online = new Set(lobbyPeople().map((p) => p.identity_id));
+  const roster = lobbyPeople();
+  const online = new Set(roster.map((p) => p.identity_id));
   const dropped = ONLINE.lobbyMentions.filter((m) => !online.has(m.identity_id));
-  const mentions = ONLINE.lobbyMentions.filter((m) => online.has(m.identity_id));
+  const picked = ONLINE.lobbyMentions.filter((m) => online.has(m.identity_id));
+  // 手打的 @昵称 / @UID 短尾也在页面解析成结构化提及；正文保持原样。
+  const typed = resolveTypedMentions(text, roster);
+  const pickedIds = new Set(picked.map((m) => m.identity_id));
+  const mentions = [...picked, ...typed.filter((m) => !pickedIds.has(m.identity_id))];
   if (dropped.length) toast("有人已离开大厅，已移除对应的 @", "error");
   const quote = ONLINE.lobbyReply;
   const payload = chatPayload({ text, mentions, quote });
@@ -1351,7 +1472,8 @@ async function sendLobbyChat(input) {
     // 输入框可能已被轮询换掉：只恢复当前会话中尚未被编辑的草稿。
     ONLINE.lobbyDraft = text;
     ONLINE.lobbyReply = quote;
-    ONLINE.lobbyMentions = mentions;
+    // 失败只恢复选择器挑出来的 @；手打的 @ 仍在正文里，不额外变 chip。
+    ONLINE.lobbyMentions = picked;
     renderOnline();
   }
 }
@@ -1500,6 +1622,8 @@ function renderLobbyBlocks(slot, lobby) {
   slot.appendChild(rosterBlock(lobby.roster));
   slot.appendChild(roomsBlock(lobby));
   slot.appendChild(lobbyChatColumn(lobby.events));
+  // 重绘出来的节点是新的：把「放大」状态和面板高度补回去。
+  applyLobbyChatSheet();
   syncOnlineTab();
 }
 
@@ -1689,6 +1813,9 @@ function showHubTab(name, { focus = false } = {}) {
   } else {
     closeChatMenu();
     closeMentionPop();
+    // 回到本地视图时收起整屏群聊：面板藏起来后不该留着「已放大」的状态。
+    ONLINE.chatExpanded = false;
+    applyLobbyChatSheet();
   }
 }
 
@@ -3757,7 +3884,9 @@ function restoreLobbyScroll() {
     const distance = box.scrollHeight - box.clientHeight - box.scrollTop;
     const atBottom = distance <= 24;
     ONLINE.lobbyScroll = { top: box.scrollTop, atBottom };
-    if (atBottom && ONLINE.lobbyNewCount) { ONLINE.lobbyNewCount = 0; updateChatJump(); }
+    if (atBottom) ONLINE.lobbyNewCount = 0;
+    // 每次滚动都同步一次「回到最新」入口：离开底部就出现，贴底就收起。
+    updateChatJump();
   }, { passive: true });
 }
 
@@ -4079,6 +4208,8 @@ export function initOnlineHub() {
   document.addEventListener("visibilitychange", catchUp);
   window.addEventListener("online", catchUp);
   window.addEventListener("offline", catchUp);
+  // 窄屏整屏群聊：软键盘/横竖屏改变视觉视口时同步面板高度（只在不展开时直接返回）。
+  bindLobbyChatSheet();
 
   loadOnline({ quiet: true });
 }
