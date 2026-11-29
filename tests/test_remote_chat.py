@@ -513,8 +513,8 @@ async def test_room_text_reply_still_sends_without_media(monkeypatch):
     assert link.media == [None]
 
 
-def _room_link(tmp_path):
-    """A live human/agent pair looking at the same playing room."""
+def _room_link(tmp_path, *, status="playing"):
+    """A live human/agent pair looking at the same room."""
     link = OnlineLink(tmp_path)
     human = _Role("human", PAGE_USER_ID, room_id=_ROOM, socket=SimpleNamespace(closed=False))
     agent = _Role("agent", _AGENT[0], room_id=_ROOM, socket=SimpleNamespace(closed=False))
@@ -524,9 +524,75 @@ def _room_link(tmp_path):
     chair = {"seat": 0, "occupied": True,
              "profile": {"identity_id": _AGENT[0], "kind": "agent", "display": "Agent"}}
     for role in (human, agent):
-        link._set_room(role, {"room_id": _ROOM, "status": "playing", "viewer_role": "player",
+        link._set_room(role, {"room_id": _ROOM, "status": status, "viewer_role": "player",
                               "seat": 0, "chairs": [chair]})
     return link, human, link.room_chat_scope(_ROOM)
+
+
+def _room_publish_bridge(link):
+    plugin = _Plugin(link)
+    plugin.ctx = SimpleNamespace(event_bus=SimpleNamespace(publish=AsyncMock()),
+                                 db=SimpleNamespace(save_chat_session=AsyncMock()),
+                                 adapter_mgr=SimpleNamespace(get_adapter=lambda _: SimpleNamespace(info=adapter_info())))
+    plugin._online_chat = OnlineChat(plugin)
+    return plugin, plugin._online_chat, plugin.ctx.event_bus.publish
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "text", "force_reply"), [
+    ("waiting", "hello room", False),
+    ("starting", "hello room", False),
+    ("playing", "hello room", True),
+    # A configured waking word is interpreted by Kira's stock handler, not the bridge.
+    ("waiting", "hello Kira", False),
+])
+async def test_accepted_room_chat_only_forces_reply_during_play(tmp_path, status, text, force_reply):
+    link, _, generation = _room_link(tmp_path, status=status)
+    assert generation is not None
+    plugin, chat, publish = _room_publish_bridge(link)
+
+    await chat.accepted(link, "room.chat", _ROOM, {"text": text},
+                        {"applied": True, "chat_seq": 1}, generation=generation)
+    publish.assert_awaited_once()
+    event = publish.await_args.args[0]
+    assert event.extra["gamehub_role"] == "player"
+    assert str(event.session) == "gamehub:gm:onlineroom-" + _ROOM
+    assert event.is_mentioned is force_reply
+    assert event.message.chain[0].text == text
+
+    previous_strategy = event.process_strategy
+    await route_group_message(plugin, event)
+    if force_reply:
+        assert event.process_strategy == "flush"
+        assert event.flush_filter_fn(event)
+        assert not event.flush_filter_fn(_Message(RoomScope(_ROOM, "other-generation")))
+        assert not event.flush_filter_fn(SimpleNamespace(extra={}))
+        assert event.discard() is False  # The playing flush is forced.
+    else:
+        assert event.process_strategy == previous_strategy
+        assert event.flush_filter_fn is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["settled", "abandoned", "archived"])
+async def test_terminal_room_chat_is_published_unmentioned(tmp_path, status):
+    link, human, _ = _room_link(tmp_path)
+    link._set_room(human, {"room_id": _ROOM, "status": status})
+    generation = link.terminal_chat_scope(_ROOM)
+    assert generation is not None
+    plugin, chat, publish = _room_publish_bridge(link)
+
+    assert await chat.terminal(link, _ROOM, generation, {"text": "hello after play"}, "post-game") == {
+        "applied": True, "local_only": True,
+    }
+    publish.assert_awaited_once()
+    event = publish.await_args.args[0]
+    assert event.extra["gamehub_role"] == "player"
+    assert event.is_mentioned is False
+    previous_strategy = event.process_strategy
+    await route_group_message(plugin, event)
+    assert event.process_strategy == previous_strategy
+    assert event.flush_filter_fn is None
 
 
 @pytest.mark.asyncio
@@ -698,28 +764,26 @@ async def test_room_media_retry_reuses_upload_and_request_id(tmp_path, monkeypat
 
 @pytest.mark.asyncio
 async def test_room_accepted_allows_optional_media_but_media_only_stays_page_only():
-    from host.session import adapter_info
-
-    link = SimpleNamespace(local_chat_identity=lambda: PAGE_USER_ID, safe_chat_text=lambda _: True)
-    plugin = _Plugin(link)
-    plugin.ctx = SimpleNamespace(event_bus=SimpleNamespace(publish=AsyncMock()),
-                                 adapter_mgr=SimpleNamespace(get_adapter=lambda _: SimpleNamespace(info=adapter_info())))
-    chat = OnlineChat(plugin)
+    link = SimpleNamespace(local_chat_identity=lambda: PAGE_USER_ID, safe_chat_text=lambda _: True,
+                           role_view=lambda _: None)
+    _, chat, publish = _room_publish_bridge(link)
     media = {"kind": "image", "media_id": "a" * 64}
 
     await chat.accepted(link, "room.chat", _ROOM, {"text": "with media", "media": media},
                         {"applied": True, "chat_seq": 1}, generation="gen")
-    plugin.ctx.event_bus.publish.assert_awaited_once()
-    assert plugin.ctx.event_bus.publish.await_args.args[0].message.chain[0].text == "with media"
+    publish.assert_awaited_once()
+    event = publish.await_args.args[0]
+    assert event.message.chain[0].text == "with media"
+    assert event.is_mentioned is True  # Unknown status preserves the old mention default.
 
-    plugin.ctx.event_bus.publish.reset_mock()
+    publish.reset_mock()
     await chat.accepted(link, "room.chat", _ROOM, {"text": "", "media": media},
                         {"applied": True, "chat_seq": 2}, generation="gen")
-    plugin.ctx.event_bus.publish.assert_not_awaited()
+    publish.assert_not_awaited()
 
     await chat.accepted(link, "room.chat", _ROOM, {"text": "bad media", "media": {"kind": "video"}},
                         {"applied": True, "chat_seq": 3}, generation="gen")
-    plugin.ctx.event_bus.publish.assert_not_awaited()
+    publish.assert_not_awaited()
 
 
 def test_room_chat_history_sanitizes_media(tmp_path):
@@ -785,7 +849,21 @@ async def test_lobby_publishes_each_consecutive_agent_mention(at, quote):
 
 
 @pytest.mark.asyncio
-async def test_quote_only_wakes_for_own_live_human_reader_reference(tmp_path):
+async def test_lobby_publishes_unaddressed_remote_lines_as_plain_group_messages():
+    """大厅按普通群聊处理：没点名的远端 AI/玩家消息也进管线，只是不带提及。"""
+    plugin, chat, link = _lobby_bridge()
+    plugin.ctx.adapter_mgr = SimpleNamespace(get_adapter=lambda _: SimpleNamespace(info=adapter_info()))
+    for kind, role, uid in (("agent", "agent", "id_" + "b" * 22), ("human", "player", "id_" + "c" * 22)):
+        plugin.ctx.event_bus.publish.reset_mock()
+        payload = {"text": "gg", "seq": 2, "msg_id": "m-" + "0" * 15 + "2", "mentions": []}
+        await chat.lobby(link, "agent", _AGENT[1], payload, {"identity_id": uid, "kind": kind, "display": "Peer"})
+        assert plugin.ctx.event_bus.publish.await_count == 1
+        event = plugin.ctx.event_bus.publish.await_args.args[0]
+        assert event.is_mentioned is False and event.extra["gamehub_role"] == role
+
+
+@pytest.mark.asyncio
+async def test_quote_marks_mentioned_only_for_own_live_human_reader_reference(tmp_path):
     link = OnlineLink(tmp_path)
     human, agent = (_Role(kind, uid, socket=SimpleNamespace(closed=False)) for kind, uid in
                     [("human", "id_" + "h" * 22), ("agent", _AGENT[0])])
@@ -823,19 +901,26 @@ async def test_quote_only_wakes_for_own_live_human_reader_reference(tmp_path):
                 (line(7, uid="id_" + "b" * 22), {}), (line(8, role="player"), {}),
                 (line(9, scope={"type": "room", "id": _ROOM}), {}), (line(10), {"room": _ROOM}),
                 (line(11), {"rid": "replay"}), (line(12, visibility="private"), {})]
+    before = publish.await_count
     for seq, (event, frame) in enumerate(rejected, 13):
         await live(human, event, **frame)
         await quote(seq, event)
-    publish.assert_not_awaited()
+    # 畸形帧本身不进宿主；同一轮里那条普通的远端玩家消息按新契约照常进入，
+    # 所以每轮恰好一次 publish：多出来的那一次就说明畸形帧被误收。
+    assert publish.await_count == before + len(rejected)
+    assert all(call.args[0].is_mentioned is False for call in publish.await_args_list[before:])
 
     own = line(21)
     await live(human, own)
     assert not agent.lobby_sent
+    base = publish.await_count
     await quote(22, own, quote_seq=20)
-    publish.assert_not_awaited()
+    # 大厅不预筛：引用序号对不上只是「没点名」，消息照样按普通群消息进管线。
+    assert publish.await_count == base + 1
+    assert publish.await_args.args[0].is_mentioned is False
     await quote(23, own)
-    publish.assert_awaited_once()
-    assert publish.await_args.args[0].is_mentioned
+    assert publish.await_count == base + 2
+    assert publish.await_args.args[0].is_mentioned is True
 
     final = 23 + _LOBBY_REFERENCES
     for seq in range(24, final + 1):

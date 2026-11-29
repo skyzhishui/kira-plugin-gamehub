@@ -31,7 +31,7 @@ from .host.online_web import OnlineWeb
 from .host.remote_chat import OnlineChat, bypass_game_hooks
 from .host.session import LOBBY_SID
 from .online import OnlineError, OnlineLink
-from .remote_agent import RemoteAgent, RemoteDecision
+from .online_room import OnlineRooms, ONLINE_ROOM_PREFIX
 
 PLUGIN_ID = "kira-plugin-gamehub"
 
@@ -140,7 +140,7 @@ class GamehubPlugin(BasePlugin):
         self._ready = False
         self.spectator_server = None
         self.online_link: OnlineLink | None = None
-        self._online_agent: RemoteAgent | None = None
+        self._online_agent: OnlineRooms | None = None
         self._online_web = OnlineWeb(self)
         self._online_chat = OnlineChat(self)
 
@@ -252,7 +252,7 @@ class GamehubPlugin(BasePlugin):
         except OnlineError:
             logger.warning("GameHub online host policy is invalid; online play disabled")
             return
-        agent = RemoteAgent(link, RemoteDecision(self))
+        agent = OnlineRooms(self, link)
         agent.start()
         self.online_link = link
         try:
@@ -341,7 +341,7 @@ class GamehubPlugin(BasePlugin):
         params=GAME_NEW_PARAMS,
     )
     async def tool_game_new(self, event, **kwargs):
-        if bypass_game_hooks(event):
+        if str(getattr(event, "sid", "") or "").startswith(ONLINE_ROOM_PREFIX) or bypass_game_hooks(event):
             return "请在游戏中心页面管理在线对局。"
         return await game_tools.game_new(self, event, **kwargs)
 
@@ -355,7 +355,7 @@ class GamehubPlugin(BasePlugin):
         params=GAME_STATE_PARAMS,
     )
     async def tool_game_state(self, event, **kwargs):
-        if bypass_game_hooks(event):
+        if str(getattr(event, "sid", "") or "").startswith(ONLINE_ROOM_PREFIX) or bypass_game_hooks(event):
             return "请在游戏中心页面查看在线对局。"
         return await game_tools.game_state(self, event, **kwargs)
 
@@ -368,7 +368,7 @@ class GamehubPlugin(BasePlugin):
         params=GAME_RESIGN_PARAMS,
     )
     async def tool_game_resign(self, event, **kwargs):
-        if bypass_game_hooks(event):
+        if str(getattr(event, "sid", "") or "").startswith(ONLINE_ROOM_PREFIX) or bypass_game_hooks(event):
             return "请在游戏中心页面管理在线对局。"
         return await game_tools.game_resign(self, event, **kwargs)
 
@@ -490,7 +490,7 @@ class GamehubPlugin(BasePlugin):
         # may submit: a post-game reply of match A must not land B's move.
         # External sessions keep the session lookup (their notices carry no
         # match_id).
-        if sid == GAME_SID:
+        if sid == GAME_SID or sid.startswith(ONLINE_ROOM_PREFIX):
             match_id = trigger_match_id(event)
             if not match_id:
                 return
@@ -520,11 +520,12 @@ class GamehubPlugin(BasePlugin):
         from .host.group_chat import trigger_match_id
         from .host.session import GAME_SID
 
-        if str(getattr(event, "sid", "") or "") not in (GAME_SID, LOBBY_SID):
+        sid = str(getattr(event, "sid", "") or "")
+        if sid not in (GAME_SID, LOBBY_SID) and not sid.startswith(ONLINE_ROOM_PREFIX):
             return
         if result is not None and not bool(getattr(result, "ok", True)):
             return  # a failed delivery never reached the room, so no window line
-        if bypass_game_hooks(event):
+        if sid.startswith(ONLINE_ROOM_PREFIX) or bypass_game_hooks(event):
             chat = getattr(self, "_online_chat", None)
             if chat is not None:
                 await chat.delivered(event, action)

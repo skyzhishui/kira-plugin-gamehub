@@ -551,8 +551,9 @@ export function createMatchRender({
         if (role) chips.appendChild(el("span", `pill dz-role ${doudizhuRoleClass(match.view, i)}`, role));
       }
       if (seat.kind === "human" && !seat.joined) chips.appendChild(chipsPill("pill warn", "等待加入"));
-      // S3 代下 pill：所有视角可见（观战也知道这手由人设代下），只读不可切换
-      if (!over && delegatedOf(match) && seat.kind === "human") {
+      // S3 代下 pill：只挂在本方（被委托的那一席）上。服务端只对本人席位下发
+      // delegate 标记，若按「每个 human 座位」渲染，会把对手席也标成本方 AI 代下。
+      if (!over && delegatedOf(match) && isMine) {
         chips.appendChild(chipsPill("pill accent delegate-pill", `${nameOf()}${delegateWord(match)}`));
       }
       if (thinking && !isMine) {

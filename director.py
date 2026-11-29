@@ -154,6 +154,8 @@ class TurnGrant:
     # Monotonic silence deadline (``turn_play_timeout_s`` window; extended
     # by host progress, capped in F1 short-window mode).
     deadline: float = 0.0
+    room: Any = None
+    position_key: Any = None
     # Last observed host-side progress (step/tool results); 0 = never.
     last_progress: float = 0.0
     # Last observed *tool* result for the session; distinguishes a mid
@@ -741,6 +743,9 @@ class TurnDirector:
         )
 
     def _match_kind(self, match_id: str) -> str:
+        grant = self.grant_of(match_id)
+        if grant is not None and grant.room is not None:
+            return grant.room.match.kind
         rooms = _rooms_of(self._plugin)
         getter = getattr(rooms, "get_room", None)
         room = getter(match_id) if callable(getter) else None
@@ -1245,6 +1250,8 @@ class TurnDirector:
         runtime's contract; ``is_page`` only decides page vs chat delivery on
         the host side and is not needed here.
         """
+        if getattr(room, "session_id", None):
+            return room.session_id
         resolver = _notice_target_of(self._plugin)
         if not callable(resolver):
             logger.warning("turn director: plugin.notice_target missing (%s)", match_id)
@@ -1312,7 +1319,11 @@ class TurnDirector:
                 reason=reason,
                 deadline=time.monotonic() + max(0.5, timeout_s),
                 match_kind=room.match.kind,
+                room=room if getattr(room, "session_id", None) else None,
+                position_key=snap.get("position_key"),
             )
+            if snap.get("deadline") is not None:
+                grant.deadline = min(grant.deadline, float(snap["deadline"]))
             grant.session_id = await self._resolve_session(room, match_id)
             grant.shared_session = grant.session_id == GAME_SID
             self._grants[match_id] = grant
@@ -1422,7 +1433,7 @@ class TurnDirector:
             )
         rooms = _rooms_of(self._plugin)
         loader = getattr(rooms, "get_or_load", None)
-        room = await loader(grant.match_id) if callable(loader) else None
+        room = grant.room or (await loader(grant.match_id) if callable(loader) else None)
         if room is None:
             self._finish(grant, ST_CANCELLED, "no_room")
             return PlayResult(
@@ -1446,7 +1457,8 @@ class TurnDirector:
                 status="no_grant",
                 text="这一手的授权已经结束，不能再落子。",
             )
-        if not snap.get("active") or int(snap.get("move_count", -1)) != grant.move_count:
+        if (not snap.get("active") or int(snap.get("move_count", -1)) != grant.move_count
+                or snap.get("position_key") != grant.position_key):
             self._finish(grant, ST_STALE, "stale_snapshot")
             return PlayResult(
                 ok=False,
@@ -1668,7 +1680,8 @@ class TurnDirector:
                 snap = await room.turn_snapshot(grant.seat)
                 if not self._is_current(grant):
                     return
-                if not snap.get("active") or int(snap.get("move_count", -1)) != grant.move_count:
+                if (not snap.get("active") or int(snap.get("move_count", -1)) != grant.move_count
+                        or snap.get("position_key") != grant.position_key):
                     self._finish(grant, ST_STALE, "watchdog_stale")
                     return
                 match = snap.get("match")

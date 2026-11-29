@@ -339,7 +339,8 @@ async def submit_play_from_actions(
     submit = getattr(director, "submit_play", None)
     if not callable(submit):
         return False
-    if say:
+    online = str(sid or "").startswith("gamehub:gm:onlineroom-")
+    if say and not online:
         result = await submit(grant.match_id, grant.key, move, say, persist_say=True)
     else:
         result = await submit(grant.match_id, grant.key, move)
@@ -364,6 +365,11 @@ async def submit_play_from_actions(
     grant.last_rejection = None  # the contract feedback is resolved
     grant.tag_misplaced = ""  # any stale nested-tag marker is moot now
     grant.tag_misplaced_at = 0.0
+    if online:
+        # The same main-AI reply continues through normal adapter delivery;
+        # the online authority receives its text/media, not the local read model.
+        actions[:] = [action for action in actions if not _action_is_play_tag(action, tag_name)]
+        return True
     logger.info(
         "turn director: play tag submitted (%s seat %s <- %s)",
         grant.match_id, grant.seat, move,

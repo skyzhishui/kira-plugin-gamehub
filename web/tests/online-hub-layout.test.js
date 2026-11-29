@@ -147,3 +147,42 @@ test("聊天滚动条与房间卡片自适应样式", () => {
   assert.doesNotMatch(card, /\bwidth:\s*\d+px/, "卡片不要固定像素宽");
   assert.doesNotMatch(card, /\bheight:\s*\d+px/, "卡片不要固定像素高");
 });
+
+test("在线大厅：桌面（>=1041）吃满一屏，卡片随高度拉伸（CSS 派生）", () => {
+  const css = read("app.css");
+  const start = css.indexOf("@media (min-width: 1041px) {\n  .hub-inner.is-online { height: 100%");
+  assert.ok(start > 0, "找不到大厅满屏的桌面断点");
+  const block = css.slice(start, start + 1600);
+  assert.match(block, /\.hub-inner\.is-online \{ height:\s*100%;\s*min-height:\s*0; \}/,
+    "在线视图从 hub-inner 开始限高");
+  assert.match(block, /#panel-online\s*\{[^}]*flex:\s*1 1 auto;\s*min-height:\s*0/);
+  assert.match(block, /#online-hall\s*\{[^}]*flex:\s*1 1 auto;\s*min-height:\s*520px/,
+    "短窗口用 520px 兜底，低于它回页面滚动");
+  assert.match(block, /#online-lobby\s*\{[^}]*flex:\s*1 1 auto;\s*min-height:\s*0/);
+  // 卡片里的滚动容器不再被 42vh / 30vh 截住：列表自己滚，聊天吃满。
+  assert.match(block, /#online-lobby \.block-body \{[^}]*max-height:\s*none/);
+  assert.match(block, /#online-lobby > \.chat > \.online-chat \{[^}]*max-height:\s*none/);
+  assert.match(block, /#online-lobby > \.chat > \.online-compose \{[^}]*margin-top:\s*auto/);
+  // 房间满屏规则在后面且带 .is-room-live，优先级更高，不会被大厅规则压掉。
+  const roomAt = css.indexOf(".hub-inner.is-online.is-room-live #online-hall");
+  assert.ok(roomAt > start, "房间满屏规则必须排在大厅满屏之后");
+  // 窄屏不玩 100vh：<=1040 的断点里没有给在线视图限高。
+  const narrowAt = css.indexOf("@media (max-width: 1040px)");
+  const narrow = css.slice(narrowAt, css.indexOf("@media (max-width: 700px)", narrowAt));
+  assert.doesNotMatch(narrow, /hub-inner\.is-online\s*\{[^}]*height:\s*100%/,
+    "<=1040 保持内容高度，不套一屏");
+});
+
+test("回大厅要摘掉 hidden：房间分支给大厅列加过 hidden", () => {
+  const js = read("online-hub.js");
+  // 房间/观战分支 lobbySlot.classList.add("hidden")；回大厅若只重画不清类，
+  // 三列会整块 display:none，只剩一栏抬头（用户看到的“大厅空白”）。
+  const addAt = js.indexOf('lobbySlot.classList.add("hidden")');
+  assert.ok(addAt > 0, "房间分支应当隐藏大厅列");
+  const from = js.indexOf('ONLINE.hallView = "lobby"');
+  const lobbyBranch = js.slice(from, from + 1200);
+  const removeAt = lobbyBranch.indexOf('lobbySlot.classList.remove("hidden")');
+  const renderAt = lobbyBranch.indexOf('renderLobbyBlocks(lobbySlot, lobby);');
+  assert.ok(removeAt > 0, "回大厅必须先摘掉 hidden 再重画三列");
+  assert.ok(renderAt > removeAt, "顺序：先摘类再重画");
+});

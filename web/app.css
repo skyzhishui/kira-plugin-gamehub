@@ -4897,7 +4897,9 @@ html.dark .lobby-chat .online-chat::-webkit-scrollbar-thumb:hover { background: 
 
 /* 放大时的遮罩：挂着就能点「面板外」还原，收起点就没有这个节点。
  * z-index 低于面板（40），且面板在它上面，所以永远不会挡住输入区。
- * 由 applyLobbyChatSheet 创建/移除，不进 #online-lobby（轮询重绘不碰它）。 */
+ * 由 applyLobbyChatSheet 创建/移除；挂进面板所在层叠上下文的大厅壳
+ * （#online-hall，缺省再退回 main；同一上下文里 39 才低于面板的 40），
+ * 不进 #online-lobby、不进 #lobby-chat。 */
 .lobby-chat-backdrop {
   position: fixed;
   inset: 0;
@@ -5346,6 +5348,23 @@ html.dark {
 .online-room .room-side .side-chat .chat-win { flex: 1 1 auto; }
 .online-room .room-side .chat-win-list { max-height: clamp(180px, 30vh, 320px); }
 
+/* 开局前（waiting / starting）：还没有对局记录可看，不给一块空白记录面板。
+ * 右栏只剩房间聊天，撑到与舞台同高（.room-shell 默认 align-items:start，
+ * 侧栏只有内容高，这里显式拉伸），消息区吃掉剩余高度、输入区仍贴面板底部。 */
+.online-room .room-shell.is-pre-game { align-items: stretch; }
+.online-room .room-side.is-pre-game { align-self: stretch; }
+.online-room .room-side.is-pre-game .log-panel { display: none; }
+.online-room .room-side.is-pre-game .side-chat { flex: 1 1 auto; min-height: 0; }
+.online-room .room-side.is-pre-game .side-chat .chat-win { flex: 1 1 auto; min-height: 0; }
+.online-room .room-side.is-pre-game .chat-win-list { max-height: none; min-height: 240px; }
+/* 记录面板收起后，「载入更早的聊天」搬进聊天面板底部（JS 搬同一个节点）。 */
+.online-room .room-side.is-pre-game .chat-win > .chat-foot {
+  display: flex;
+  padding: 6px 8px;
+  border-top: 1px solid var(--line);
+  background: var(--card-bg);
+}
+
 /* 记录面板底部：分页状态（服务端没有接口时如实说明，不做死按钮）。 */
 .online-room .log-foot {
   display: flex;
@@ -5378,6 +5397,9 @@ html.dark {
   .online-room .room-stage { min-height: 0; }
   .online-room .room-side { gap: 12px; }
   .online-room .room-side .log-panel { max-height: none; }
+  /* 单列时右栏没有舞台高度可对齐：给开局前的聊天一个能用的高度（约半屏）。 */
+  .online-room .room-side.is-pre-game .side-chat .chat-win { min-height: 52vh; }
+  .online-room .room-side.is-pre-game .chat-win-list { min-height: 0; }
 }
 
 @media (max-width: 719px) {
@@ -5388,6 +5410,45 @@ html.dark {
     min-height: 160px;
   }
   .online-room .room-side .chat-win-list { max-height: min(46vh, 320px); }
+}
+
+/* ---------------- 在线大厅：桌面吃满一屏 ----------------
+ * 三列卡片的高度不再由聊天列表的 max-height 决定：在线视图从 .hub-inner 到
+ * #online-lobby 一路 flex 拉伸，卡片跟着 grid 行高走，页面底部只留 .hub 的
+ * 24px 内边距。短窗口用 #online-hall 的 min-height 兜底，低于它回到页面滚动。
+ * 只作用于 >=1041px 的三列桌面；<=1040 的 2 列/单列仍是内容高度。
+ * .is-room-live 的规则在后面且优先级更高，房间视图不受影响。 */
+@media (min-width: 1041px) {
+  .hub-inner.is-online { height: 100%; min-height: 0; }
+  .hub-inner.is-online > #panel-online { flex: 1 1 auto; min-height: 0; }
+  .hub-inner.is-online #online-hall { flex: 1 1 auto; min-height: 520px; }
+  .hub-inner.is-online #online-lobby { flex: 1 1 auto; min-height: 0; }
+  /* 三列卡片随行高拉伸；列里的列表自己滚，不再被 42vh / 30vh 的上限截住。 */
+  .hub-inner.is-online #online-lobby > .hall-block { min-height: 0; }
+  .hub-inner.is-online #online-lobby .block-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: none;
+    overflow-y: auto;
+  }
+  .hub-inner.is-online #online-lobby .block-body > .online-list { max-height: none; }
+  .hub-inner.is-online #online-lobby > .chat {
+    min-height: 0;
+    max-height: none;
+  }
+  .hub-inner.is-online #online-lobby > .chat > .online-chat {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: none;
+  }
+  .hub-inner.is-online #online-lobby > .chat > .online-compose { flex: 0 0 auto; margin-top: auto; }
+}
+
+/* 1041–1259px：房间还没进入「大屏满屏」布局（那条在 >=1260），别让 1041 的
+ * 大厅满屏规则把 .hub-inner 钉死在视口高；否则 .online-hall 的 overflow:hidden
+ * 会把牌桌/操作区裁掉且无法滚动。此区间房间按内容高，交给 .hub 滚动。 */
+@media (min-width: 1041px) and (max-width: 1259px) {
+  .hub-inner.is-online.is-room-live { height: auto; }
 }
 
 /* 大屏：房间占满在线面板（英雄横幅让位），一屏装下对局：舞台在左、侧栏在右，

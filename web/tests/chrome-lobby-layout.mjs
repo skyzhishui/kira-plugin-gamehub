@@ -35,7 +35,10 @@ const state = {
   lobby: {
     roster: [HUMAN, AGENT],
     rooms: [{ room_id: "lobby-room-1", kind: "uno", status: "waiting", capacity: 2, count: 1, joinable: true }],
-    events: [{ msg_id: "m-1", seq: 1, sender: { identity_id: "human-1", display: "Me", kind: "human" }, text: "hi" }],
+    events: Array.from({ length: 24 }, (_, i) => ({
+      msg_id: `m-${i + 1}`, seq: i + 1, ts: 1764000000 + i * 30,
+      sender: HUMAN, text: `大厅消息 ${i + 1}：用来撑出内部滚动`,
+    })),
   },
   room: null,
   agent_room: { id: "agent-room-1", kind: "uno", status: "waiting", owned: true, ready: false, can_start: false },
@@ -156,8 +159,10 @@ async function measure(width, height) {
     await waitFor(cdp, "lobby blocks + own-AI drawer",
       `document.querySelectorAll("#online-lobby > .hall-block").length === 3
         && !!document.querySelector("#online-agent-room > *")`);
+    // 等页面入场/视图切换的过渡结束再量宽度；否则会读到 1020→1440 的中间帧。
+    await sleep(400);
 
-    const snapshot = await cdp.eval(`(() => {
+    const snapExpr = `(() => {
       const q = (sel) => document.querySelector(sel);
       const rect = (node) => {
         const e = typeof node === "string" ? q(node) : node;
@@ -182,6 +187,19 @@ async function measure(width, height) {
         })),
         direct: [...document.querySelectorAll("#online-lobby > *")].map((e) => e.className),
         lobbyRect: rect("#online-lobby"),
+        hallRect: rect("#online-hall"),
+        // 桌面吃满一屏的几何：main.hub 不滚、聊天列表自己滚、卡片和 lobby 同高。
+        hub: (() => {
+          const h = q("main.hub");
+          return h ? { ch: h.clientHeight, sh: h.scrollHeight } : null;
+        })(),
+        chatScroll: (() => {
+          const c = q("#lobby-chat");
+          return c ? { ch: c.clientHeight, sh: c.scrollHeight, oy: getComputedStyle(c).overflowY } : null;
+        })(),
+        chatComposer: rect("#online-lobby .chat .online-compose"),
+        blockBodies: [...document.querySelectorAll("#online-lobby .block-body")]
+          .map((b) => ({ ch: b.clientHeight, sh: b.scrollHeight, oy: getComputedStyle(b).overflowY })),
         agentInLobby: !!q("#online-lobby #online-agent-room") || !!q("#online-lobby .agent-panel"),
         agentInDrawer: !!q("#online-body #online-agent-room"),
         agentVisible: (() => {
@@ -200,20 +218,29 @@ async function measure(width, height) {
         })),
         overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
       };
-    })()`);
+    })()`;
+
+    // 展开抽屉只为了检查 own-AI 控件；满屏几何必须在默认（抽屉收起）状态量，
+    // 否则展开的 hero 抽屉把页面撑高，hall 永远落不进一屏。
+    const snapshot = await cdp.eval(snapExpr);
+    await cdp.eval(`document.getElementById("online").open = false; true`);
+    await sleep(400);
+    const closed = await cdp.eval(snapExpr);
 
     // Screenshot evidence: the three-block lobby, then the own-AI drawer.
     await cdp.eval(`document.getElementById("online-lobby").scrollIntoView({ block: "start" }); true`);
     await sleep(120);
     const lobbyShot = await cdp.send("Page.captureScreenshot", { format: "png" });
     await writeFile(join(OUT, `lobby-${HOST_TAG}-${width}.png`), Buffer.from(lobbyShot.data, "base64"));
+    await cdp.eval(`document.getElementById("online").open = true; true`);
+    await sleep(120);
     await cdp.eval(`document.getElementById("online").scrollIntoView({ block: "start" }); true`);
     await sleep(120);
     const drawerShot = await cdp.send("Page.captureScreenshot", { format: "png" });
     await writeFile(join(OUT, `lobby-agent-${HOST_TAG}-${width}.png`), Buffer.from(drawerShot.data, "base64"));
 
-    await writeFile(join(OUT, `lobby-${HOST_TAG}-${width}.json`), `${JSON.stringify({ width, height, ...snapshot }, null, 2)}\n`);
-    return snapshot;
+    await writeFile(join(OUT, `lobby-${HOST_TAG}-${width}.json`), `${JSON.stringify({ width, height, ...snapshot, closed }, null, 2)}\n`);
+    return { ...snapshot, closed };
   } finally {
     // Closing the browser would often drop the CDP response; close the socket
     // and stop the process instead so the fixture cannot hang in finally.
@@ -225,7 +252,7 @@ async function measure(width, height) {
 
 try {
   const results = [];
-  for (const [width, height] of [[1280, 900], [375, 812], [320, 720]]) {
+  for (const [width, height] of [[1280, 900], [1440, 1000], [1920, 1200], [1024, 800], [390, 844], [375, 812], [320, 720]]) {
     const result = await measure(width, height);
     const label = `${HOST_TAG} ${width}px`;
 
@@ -249,28 +276,59 @@ try {
 
     // Desktop: one row with the chat column widest (Nori 1 / 1.2 / 1.9 ratio).
     // Narrow: a single stack in roster / rooms / chat order.
+    const geo = result.closed;
+    const [gRoster, gRooms, gChat] = geo.blocks;
     if (width >= 1041) {
-      const tops = result.blocks.map((b) => Math.round(b.rect.y));
+      const tops = geo.blocks.map((b) => Math.round(b.rect.y));
       assert.equal(new Set(tops).size, 1, `${label}: three blocks share one row`);
-      assert.ok(chat.rect.w > rooms.rect.w && rooms.rect.w > roster.rect.w,
+      assert.ok(gChat.rect.w > gRooms.rect.w && gRooms.rect.w > gRoster.rect.w,
         `${label}: column ratios must be chat > rooms > roster`);
       // Nori reference: 1fr / 1.2fr / 1.9fr inside the three-column lobby.
-      const total = roster.rect.w + rooms.rect.w + chat.rect.w;
-      const ratios = [roster.rect.w, rooms.rect.w, chat.rect.w].map((w) => w / total);
+      const total = gRoster.rect.w + gRooms.rect.w + gChat.rect.w;
+      const ratios = [gRoster.rect.w, gRooms.rect.w, gChat.rect.w].map((w) => w / total);
       [0.2439, 0.2927, 0.4634].forEach((expected, i) => {
         assert.ok(Math.abs(ratios[i] - expected) < 0.012,
           `${label}: column ${i} ratio ${ratios[i].toFixed(4)} must match Nori ${expected}`);
       });
+      // 桌面吃满一屏：大厅底部只留 .hub 的 24px 内边距，main.hub 不长滚动条；
+      // 三列卡片拉伸到同一行高，聊天列表在卡片内部滚动、发送区仍在底部。
+      const gap = geo.viewport.ih - (geo.hallRect.y + geo.hallRect.h);
+      assert.ok(gap >= 16 && gap <= 30,
+        `${label}: hall bottom should sit one page padding above the fold (gap ${gap.toFixed(1)}px)`);
+      assert.ok(geo.hub && geo.hub.sh <= geo.hub.ch + 1,
+        `${label}: lobby must fit one screen without a hub scrollbar (${JSON.stringify(geo.hub)})`);
+      assert.ok(geo.lobbyRect.h >= 300, `${label}: lobby should stretch to the viewport`);
+      for (const block of geo.blocks) {
+        assert.ok(Math.abs(block.rect.h - geo.lobbyRect.h) <= 1.5,
+          `${label}: ${block.title} should stretch with the grid row (${block.rect.h} vs ${geo.lobbyRect.h})`);
+      }
+      assert.ok(geo.chatScroll && geo.chatScroll.oy === "auto" && geo.chatScroll.ch > 150,
+        `${label}: chat list must own the scroll box (${JSON.stringify(geo.chatScroll)})`);
+      assert.ok(geo.chatScroll.sh > geo.chatScroll.ch,
+        `${label}: seeded chat must overflow inside the card (${JSON.stringify(geo.chatScroll)})`);
+      const chatCard = geo.blocks[2].rect;
+      assert.ok(geo.chatComposer && geo.chatComposer.y > chatCard.y + chatCard.h / 2
+        && geo.chatComposer.y + geo.chatComposer.h <= chatCard.y + chatCard.h + 1,
+        `${label}: composer stays pinned at the bottom of the chat card (${JSON.stringify(geo.chatComposer)})`);
+      assert.ok(geo.blockBodies.every((b) => b.ch > 40 && b.oy === "auto"),
+        `${label}: roster/rooms bodies keep internal scrolling (${JSON.stringify(geo.blockBodies)})`);
+    } else if (width > 720) {
+      // 721–1040：两列，聊天整行落到名册/房间下面（维持原样，不做满屏拉伸）。
+      assert.ok(Math.abs(gRoster.rect.y - gRooms.rect.y) <= 1 && gChat.rect.y > gRoster.rect.y,
+        `${label}: the 2-column breakpoint keeps roster/rooms side by side with chat below`);
+      assert.ok(geo.blocks.every((b) => b.rect.w <= geo.lobbyRect.w + 1),
+        `${label}: blocks stay inside the lobby column`);
     } else {
-      assert.ok(roster.rect.y < rooms.rect.y && rooms.rect.y < chat.rect.y,
+      assert.ok(gRoster.rect.y < gRooms.rect.y && gRooms.rect.y < gChat.rect.y,
         `${label}: narrow lobby stacks roster / rooms / chat`);
-      assert.ok(result.blocks.every((b) => b.rect.w <= result.lobbyRect.w + 1),
+      assert.ok(geo.blocks.every((b) => b.rect.w <= geo.lobbyRect.w + 1),
         `${label}: blocks stay inside the lobby column`);
     }
 
     // No hidden/clipped interactive controls, and no horizontal page overflow.
-    assert.equal(result.overflow, false, `${label}: horizontal overflow`);
-    for (const control of result.controls) {
+    assert.equal(result.overflow, false, `${label}: horizontal overflow (drawer open)`);
+    assert.equal(geo.overflow, false, `${label}: horizontal overflow`);
+    for (const control of [...result.controls, ...geo.controls]) {
       assert.ok(control.rect.h > 0 && control.rect.w > 0, `${label}: clipped control ${control.id || control.text}`);
       assert.ok(control.rect.x >= -0.6, `${label}: control off-screen left ${control.id || control.text}`);
       assert.ok(control.rect.x + control.rect.w <= result.viewport.cw + 0.6,
@@ -282,11 +340,12 @@ try {
   }
 
   // Desktop vs narrow hierarchy: same block order, only the flow changes.
-  const desktop = results[0];
-  const narrow = results[1];
-  assert.deepEqual(narrow.blocks.map((b) => b.title), desktop.blocks.map((b) => b.title),
+  const desktop = results.find((r) => r.width === 1280);
+  const narrow = results.find((r) => r.width === 390);
+  assert.ok(desktop && narrow, "expected the 1280 and 390 measurements");
+  assert.deepEqual(narrow.closed.blocks.map((b) => b.title), desktop.closed.blocks.map((b) => b.title),
     "narrow view keeps the roster / rooms / chat order");
-  assert.ok(narrow.blocks[0].rect.y !== narrow.blocks[1].rect.y, "narrow view stacks the blocks");
+  assert.ok(narrow.closed.blocks[0].rect.y !== narrow.closed.blocks[1].rect.y, "narrow view stacks the blocks");
 
   console.log(JSON.stringify({
     ok: true,
@@ -295,7 +354,12 @@ try {
     viewports: results.map((r) => ({ width: r.width, viewport: r.viewport })),
     checks: results.map((r) => ({
       width: r.width,
-      blocks: r.blocks.map((b) => ({ cls: b.cls, title: b.title, rect: b.rect })),
+      hall: r.closed.hallRect,
+      lobby: r.closed.lobbyRect,
+      gapBelow: +(r.closed.viewport.ih - (r.closed.hallRect.y + r.closed.hallRect.h)).toFixed(1),
+      hub: r.closed.hub,
+      chatScroll: r.closed.chatScroll,
+      blocks: r.closed.blocks.map((b) => ({ cls: b.cls, title: b.title, rect: b.rect })),
       agentInDrawer: r.agentInDrawer,
       agentInLobby: r.agentInLobby,
       agentRect: r.agentRect,

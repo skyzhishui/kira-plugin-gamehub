@@ -1,0 +1,288 @@
+"""Online room sessions using the existing director, main AI and play surface."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import time
+from uuid import uuid4
+
+try:
+    from .engine import games
+    from .engine.match import LogEntry, Match, SeatInfo, state_from_public_view
+    from .online import OnlineError
+except ImportError:
+    from engine import games
+    from engine.match import LogEntry, Match, SeatInfo, state_from_public_view
+    from online import OnlineError
+
+ONLINE_ROOM_PREFIX = "gamehub:gm:onlineroom-"
+
+
+def room_session_id(room_id):
+    return ONLINE_ROOM_PREFIX + room_id
+
+
+class OnlineRoom:
+    """Seat-scoped authority data and action transport, never a model loop."""
+    status = "active"
+
+    def __init__(self, owner, snapshot):
+        self.owner = owner
+        self.room_id = snapshot["room_id"]
+        self.session_id = room_session_id(self.room_id)
+        self.match = None
+        self.fence = None
+        self.deadline = 0.0
+        self._pending = None
+        self._write_lock = asyncio.Lock()
+        self._applied = None
+        self.update(snapshot)
+
+    def update(self, snapshot):
+        view, seat = snapshot.get("view"), snapshot.get("seat")
+        if not isinstance(view, dict) or type(seat) is not int:
+            return False
+        module = games.maybe_get(view.get("kind"))
+        state = state_from_public_view(module.kind, view, seat) if module else None
+        if state is None:
+            return False
+        total = module.players.default
+        for key in ("handCounts", "counts", "players"):
+            if isinstance(view.get(key), list):
+                total = len(view[key])
+                break
+        total = max(total, seat + 1)
+        seats = [SeatInfo(kind="human", name=f"座位{i}", token="") for i in range(total)]
+        for row in [*(snapshot.get("chairs") or []), *(snapshot.get("occupants") or [])]:
+            index, profile = row.get("seat"), row.get("profile") or {}
+            if type(index) is int and 0 <= index < total:
+                seats[index].name = str(profile.get("display") or seats[index].name)
+        self.mode = self.owner.link.agent_move_mode(snapshot)
+        seats[seat].kind = "human" if self.mode == "delegate" else "ai"
+        now = int(time.time() * 1000)
+        self.match = Match(id=self.room_id, kind=module.kind, created_at=now, updated_at=now,
+                           version=snapshot["version"], seats=seats, state=state,
+                           mode_options=({"mode": "bot", "role": "teammate", "driver": "bot", "delegation": True}
+                                         if self.mode == "delegate" else
+                                         {"mode": "nori", "role": "opponent", "driver": "turn", "nori_seat": seat}))
+        # 在线房间不带走子日志：权威只发结构化 view（投影白名单里没有 log 数组），
+        # 所以 match.log 恒为空、move_count 恒为 0，两端一致因而判定始终通过。
+        # 本回合真正的 CAS 是 fence（turn_id/chair_epoch/version）+ _applied/_pending；
+        # 局面本身完全以 view 为准，不依赖日志重建。
+        turn = snapshot.get("turn") or {}
+        deadline = turn.get("deadline")
+        valid = (snapshot.get("status") == "playing" and self.mode is not None
+                 and turn.get("seat") == seat and turn.get("phase") in ("active", "reminder", "final")
+                 and all(type(v) is int and v >= 0 for v in
+                         (turn.get("turn_id"), snapshot.get("chair_epoch"), snapshot.get("version")))
+                 and type(deadline) in (int, float) and math.isfinite(deadline))
+        self.fence = (turn["turn_id"], snapshot["chair_epoch"], snapshot["version"]) if valid else None
+        if self._pending is not None and self._pending[0] != self.fence:
+            self._pending = None
+        self.deadline = time.monotonic() + max(0.0, deadline - time.time()) if valid else 0.0
+        self.seat = seat
+        return True
+
+    async def turn_snapshot(self, seat):
+        live = self.owner.link.role_view("agent")
+        turn = (live or {}).get("turn") or {}
+        fence = (turn.get("turn_id"), (live or {}).get("chair_epoch"), (live or {}).get("version"))
+        active = (not self.owner.closed and live is not None and live.get("room_id") == self.room_id
+                  and self.owner.link.agent_move_mode(live) is not None
+                  and self.fence is not None and fence == self.fence and seat == self.seat
+                  and self.deadline > time.monotonic())
+        return {"active": active, "move_count": len(self.match.log), "match": self.match,
+                "deadline": self.deadline, "position_key": self.fence}
+
+    async def apply_ai_move(self, seat, move, *, expected_move_count=None, say=None, persist_say=False):
+        async with self._write_lock:
+            snap = await self.turn_snapshot(seat)
+            # None 表示调用方不带计数（与 room.GameRoom 同口径）：此时只由 fence
+            # （active 已校验 turn_id/chair_epoch/version）+ _applied/_pending 兜 CAS。
+            if not snap["active"] or (expected_move_count is not None
+                                      and expected_move_count != snap["move_count"]):
+                return None, "局面已经变化"
+            fence = self.fence
+            if fence == self._applied:
+                return None, "局面已经变化"
+            if self._pending is not None:
+                old, rid, original = self._pending
+                if old != fence or original != move:
+                    return None, "局面已经变化（上一动作尚未确认）"
+            else:
+                rid = uuid4().hex
+                self._pending = fence, rid, move
+
+            def current():
+                if self.owner.closed or self.fence != fence:
+                    raise OnlineError("fence_lost", 409)
+
+            try:
+                result = await self.owner.link.command(
+                    "room.action", room=self.room_id, kind="agent", rid=rid, own_agent_move=True,
+                    on_agent_dispatch=current,
+                    payload={"seat": seat, "expected_chair_epoch": fence[1], "turn_id": fence[0],
+                             "expected_version": fence[2], "action": {"type": "move", "move": move}})
+            except OnlineError as exc:
+                if exc.code == "illegal_move":
+                    self._pending = None
+                    return None, "本手动作不合法，请根据当前局面重新提交"
+                if exc.code in ("stale_turn", "turn_expired", "stale_version", "stale_epoch", "fence_lost",
+                                "not_playing", "not_in_room", "room_not_joinable", "forbidden", "rid_conflict"):
+                    self._pending = None
+                    return None, "局面已经变化"
+                return None, "动作尚未确认，请重试同一动作"
+            if result.get("applied") is not True:
+                self._pending = None
+                return None, "局面已经变化"
+            self._pending = None
+            self._applied = fence
+            return self.match, ""
+
+    async def apply_delegated_move(self, seat, move, *, grant_key="", **kwargs):
+        return await self.apply_ai_move(seat, move, **kwargs)
+
+    async def disable_delegation(self, *, reason=""):
+        if self.mode != "delegate":
+            return False
+        await self.owner.link.command("room.delegate", room=self.room_id, payload={"delegate": False})
+        return True
+
+
+class OnlineRooms:
+    def __init__(self, plugin, link):
+        self.plugin, self.link = plugin, link
+        self.closed = False
+        self.rooms = {}
+        self._seen = {}
+        self._sessions = set()
+        self._tasks = set()
+        self._unsubscribe = None
+        self._admission = asyncio.Lock()
+        self._receive_lock = asyncio.Lock()
+
+    def start(self):
+        if self.closed or self._unsubscribe is not None:
+            return
+        self._unsubscribe = self.link.subscribe_room("agent", self._changed)
+        self._changed(self.link.role_view("agent"))
+
+    def _changed(self, snapshot):
+        if not self.closed:
+            task = asyncio.create_task(self._receive(snapshot), name="gamehub-online-room")
+            self._tasks.add(task)
+            task.add_done_callback(self._completed)
+
+    def _completed(self, task):
+        self._tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            from core.plugin import logger
+            logger.warning("Online room event failed")
+
+    async def _receive(self, snapshot):
+        async with self._receive_lock:
+            if not self.closed:
+                await self._receive_snapshot(snapshot)
+
+    async def _receive_snapshot(self, snapshot):
+        director = self.plugin._director
+        if director is None:
+            return
+        if not snapshot:
+            for room_id in self.rooms:
+                director.cancel_match(room_id, "online_disconnected")
+                self._seen.pop(room_id, None)
+            return
+        room_id = snapshot["room_id"]
+        status = snapshot.get("status")
+        if status in ("settled", "archived", "abandoned"):
+            director.cancel_match(room_id, "online_finished")
+            self.rooms.pop(room_id, None)
+            self._seen.pop(room_id, None)
+            return
+        for other in tuple(self.rooms):
+            if other != room_id:
+                director.cancel_match(other, "online_room_changed")
+                self.rooms.pop(other)
+                self._seen.pop(other, None)
+        if status in ("waiting", "starting"):
+            await self._room_lifecycle(room_id)
+            return
+        room = self.rooms.get(room_id)
+        previous = room.fence if room else None
+        turn = snapshot.get("turn") or {}
+        incoming = (turn.get("turn_id"), snapshot.get("chair_epoch"), snapshot.get("version"))
+        if room is not None and room.fence != incoming:
+            room = None
+        if room is None:
+            room = OnlineRoom(self, snapshot)
+            if room.match is None:
+                director.cancel_match(room_id, "online_view_unavailable")
+                return
+            self.rooms[room_id] = room
+        elif not room.update(snapshot):
+            director.cancel_match(room_id, "online_view_unavailable")
+            return
+        if room.fence != previous:
+            director.cancel_match(room_id, "online_turn_changed")
+        if room.fence is None or self._seen.get(room_id) == room.fence:
+            return
+        try:
+            from .host.session import ensure_online_room_session
+        except ImportError:
+            from host.session import ensure_online_room_session
+        if room_id not in self._sessions:
+            await ensure_online_room_session(self.plugin.ctx, room_id)
+            self._sessions.add(room_id)
+        grant = await director.grant_turn(room, room.seat,
+                                          "delegated_human" if room.mode == "delegate" else "nori_turn",
+                                          reason="online_turn")
+        if grant is not None:
+            self._seen[room_id] = room.fence
+
+    async def _room_lifecycle(self, room_id):
+        """The paired AI auto-readies on entry; the owner also starts when ready.
+
+        The authority still validates every write. When the AI is not a member of
+        the current room (the human holds the single installation seat), nothing
+        happens: the AI only chats and never gets a move grant.
+        """
+        info = self.link.agent_room()
+        if info is None or info.get("id") != room_id:
+            return
+        try:
+            if not info.get("ready"):
+                await self.link.command("room.ready", room=room_id, payload={"ready": True}, kind="agent")
+            elif info.get("owned") and info.get("can_start"):
+                await self.link.command("room.start", room=room_id, payload={}, kind="agent")
+        except OnlineError:
+            from core.plugin import logger
+            logger.warning("Online room lifecycle action failed")
+
+    async def join_current_room(self):
+        async with self._admission:
+            room = self.link.role_view("human")
+            if self.closed or not room or room.get("status") != "waiting":
+                raise OnlineError("room_not_joinable", 409)
+            room_id = room["room_id"]
+            await self.link.wait_connected(kind="agent")
+            if (self.link.role_view("human") or {}).get("room_id") != room_id:
+                raise OnlineError("room_not_joinable", 409)
+            await self.link.command("room.join", room=room_id, kind="agent")
+            await self.link.command("room.ready", room=room_id, payload={"ready": True}, kind="agent")
+
+    async def close(self):
+        self.closed = True
+        if self._unsubscribe is not None:
+            self._unsubscribe()
+        for room_id in self.rooms:
+            if self.plugin._director is not None:
+                self.plugin._director.cancel_match(room_id, "online_stop")
+        tasks = tuple(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.rooms.clear()
+        self._seen.clear()

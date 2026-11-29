@@ -50,9 +50,7 @@ def remote_scope(item) -> RoomScope | None:
 
 def bypass_game_hooks(event) -> bool:
     sid = str(getattr(event, "sid", "") or "")
-    if sid == LOBBY_SID:
-        return True
-    return sid == GAME_SID and any(remote_scope(m) is not None for m in (getattr(event, "messages", None) or [event]))
+    return sid == LOBBY_SID
 
 
 def _reply_scope(batch) -> RoomScope | None:
@@ -103,10 +101,16 @@ class OnlineChat:
         self._room_pending: set[tuple] = set()
         self._room_media_writes: OrderedDict[tuple, tuple[ref, LobbyMediaWrite, str, tuple[str, bytes]]] = OrderedDict()
         self._terminal_lock = asyncio.Lock()
+        self._sessions = set()
 
     def is_live(self, scope: RoomScope) -> bool:
         link = getattr(self._plugin, "online_link", None)
-        return link is not None and link.room_chat_scope(scope.room) == scope.generation
+        return link is not None and scope.generation in (link.room_chat_scope(scope.room), link.agent_room_chat_scope(scope.room))
+
+    def room_playing(self, scope: RoomScope) -> bool:
+        link = getattr(self._plugin, "online_link", None)
+        return (link is not None and link.room_chat_scope(scope.room) == scope.generation
+                and (link.role_view("human") or {}).get("status") == "playing")
 
     async def accepted(self, link, command, room, payload, result, *, generation=None):
         """Mirror authenticated room writes; the lobby has a separate live contract."""
@@ -133,7 +137,10 @@ class OnlineChat:
         if len(self._seen) > _MAX_SEEN:
             self._seen.popitem(last=False)
 
-        await self._publish(text, RoomScope(room, generation))
+        # During play the host is a game partner. Waiting and starting use
+        # the stock lobby-style wake gate; a missing status keeps the old default.
+        status = (link.role_view("human") or {}).get("status")
+        await self._publish(text, RoomScope(room, generation), mentioned=status is None or status == "playing")
 
     def _enabled(self) -> bool:
         return getattr(self._plugin.settings, "page_chat_enabled", True)
@@ -158,8 +165,9 @@ class OnlineChat:
         at = any(m["identity_id"] == agent_uid for m in mentions)
         quote_only = not at and quote is not None and link.lobby_reference(quote["msg_id"], own=True) == quote["seq"]
         mentioned = at or quote_only
-        if kind != "human" and not mentioned:
-            return
+        # 大厅按普通群聊处理：本机玩家、远端玩家和远端 AI 的每条消息都进管线，
+        # `mentioned` 只表示「被本机 AI @ 或引用它的消息」。回不回交给宿主会话
+        # 自己的唤醒词/未提及设置，这里既不过滤也不强制触发。
 
         from core.chat.message_elements import At, Reply
         from .group_chat import _build_event
@@ -231,7 +239,8 @@ class OnlineChat:
             key = (link.local_chat_identity(), room, rid) if rid is not None else None
             previous = self._terminal.get(key)
             if previous is None:
-                if not await self._publish(text, RoomScope(room, generation)):
+                # Terminal chat is local, but uses the same stock wake gate as the lobby.
+                if not await self._publish(text, RoomScope(room, generation), mentioned=False):
                     raise OnlineError("online_unavailable", 503)
                 if key is not None:
                     self._terminal[key] = text
@@ -241,12 +250,17 @@ class OnlineChat:
                 raise OnlineError("rid_conflict", 409)
         return {"applied": True, "local_only": True}
 
-    async def _publish(self, text: str, scope: RoomScope) -> bool:
+    async def _publish(self, text: str, scope: RoomScope, *, mentioned: bool | None = None) -> bool:
         from core.plugin import logger
         from .group_chat import _build_event
 
         try:
-            event = _build_event(self._plugin, PAGE_USER_ID, "Admin", text, role="player")
+            from .session import ensure_online_room_session
+            if scope.room not in self._sessions:
+                await ensure_online_room_session(self._plugin.ctx, scope.room)
+                self._sessions.add(scope.room)
+            event = _build_event(self._plugin, PAGE_USER_ID, "Admin", text, role="player", mentioned=mentioned,
+                                 group_id="onlineroom-" + scope.room, match_id=scope.room)
             event.extra[_SCOPE_KEY] = scope
             await self._plugin.ctx.event_bus.publish(event)
             return True
@@ -293,7 +307,7 @@ class OnlineChat:
 
     async def delivered(self, batch, action) -> None:
         sid = str(getattr(batch, "sid", "") or "")
-        if sid not in (GAME_SID, LOBBY_SID) or not self._enabled():
+        if (sid not in (GAME_SID, LOBBY_SID) and not sid.startswith("gamehub:gm:onlineroom-")) or not self._enabled():
             return
         from core.chat.message_elements import Image, Record, Sticker, Text
         from core.plugin import logger
@@ -309,7 +323,7 @@ class OnlineChat:
         if link is None or (text and not link.safe_chat_text(text)):
             return
         try:
-            if sid == GAME_SID:
+            if sid == GAME_SID or sid.startswith("gamehub:gm:onlineroom-"):
                 scope = _reply_scope(batch)
                 if scope is None or not self.is_live(scope):
                     return

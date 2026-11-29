@@ -34,7 +34,7 @@ def _batch_scope(event: Any, sid: str) -> str | None:
     own match, and an unattributable batch (unscoped, or triggers spanning
     matches) yields ``""`` — which resolves to nothing, never to a sibling.
     """
-    if sid != GAME_SID:
+    if sid != GAME_SID and not sid.startswith("gamehub:gm:onlineroom-"):
         return None
     return trigger_match_id(event)
 

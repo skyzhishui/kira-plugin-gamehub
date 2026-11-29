@@ -30,7 +30,8 @@ def _build_event(
     if adapter is None:
         raise RuntimeError("Game Hub adapter is unavailable")
     now = int(time.time())
-    supported = ["text", "at", "reply", "img", "record", "sticker"] if group_id == "lobby" else ["text"]
+    supported = (["text", "at", "reply", "img", "record", "sticker"]
+                 if group_id == "lobby" or group_id.startswith("onlineroom-") else ["text"])
     return KiraMessageEvent(
         adapter=adapter.info, supported_elements=supported, timestamp=now,
         message=KiraIMMessage(
@@ -145,27 +146,38 @@ async def route_group_message(plugin, event):
     """Players/notices always flush; spectators never arm a reply task.
 
     Player identity is assigned by the authenticated server transport, not by
-    message text or a guest-supplied role. Every player message is a strong
-    signal: no probability, wake-word, activity or scoring gate is consulted.
-    A trigger flushes only events with the same match scope; unscoped
-    triggers form their own batches.
+    message text or a guest-supplied role. Local player lines and notices are
+    strong signals. Online room lines force a reply only during play. A trigger
+    flushes only events with the same match scope; unscoped triggers form their
+    own batches.
     """
-    if str(event.session) != GAME_SID:
+    sid = str(event.session)
+    online = sid.startswith("gamehub:gm:onlineroom-")
+    if sid != GAME_SID and not online:
         return
     extra = event.extra or {}
     from .remote_chat import remote_scope
 
     scope = remote_scope(event)
     if scope is not None:
+        if online and event.is_notice:
+            bridge = getattr(plugin, "_online_chat", None)
+            if bridge is not None and bridge.is_live(scope):
+                event.flush(force=True, filter_fn=lambda item: remote_scope(item) == scope)
+            else:
+                event.stop()
+            return
         message = event.message
         sender = getattr(message.sender, "user_id", None)
         if (extra.get("gamehub_role") != "player" or event.is_notice
                 or not sender or sender == message.self_id):
             return
         bridge = getattr(plugin, "_online_chat", None)
-        # Terminal or revoked scopes use the stock conversation path, not a
-        # local grant. A queued message cannot become a new room's trigger.
+        # Before and after play, leave replies to the stock lobby-style gate.
+        # Only a playing game partner force-flushes, and only its own scope.
         if bridge is None or not bridge.is_live(scope):
+            return
+        if not bridge.room_playing(scope):
             return
         event.flush(force=True, filter_fn=lambda item: remote_scope(item) == scope)
         return

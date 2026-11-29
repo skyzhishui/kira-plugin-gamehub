@@ -14,6 +14,13 @@ LOBBY_SID = "gamehub:gm:lobby"
 PAGE_USER_ID = "admin"
 
 
+async def ensure_online_room_session(ctx, room_id):
+    sid = "gamehub:gm:onlineroom-" + room_id
+    await ctx.db.save_chat_session(sid, kind="im", title="在线游戏房间",
+                                   description="Game Hub online room", data={"gamehub": True})
+    return sid
+
+
 def adapter_info():
     """Build the AdapterInfo used to instantiate the internal adapter."""
     from core.adapter.adapter_info import AdapterInfo
