@@ -527,6 +527,109 @@ export function sharedDisplayNames(people) {
   return out;
 }
 
+/** 手打 @ 的解析上限：与结构化 @ 共用同一个服务端上限。 */
+const TYPED_MENTION_LIMIT = MAX_CHAT_MENTIONS;
+
+/** 名字内部的字符：ASCII 字母/数字/下划线。其余（中文、空白、标点）都算词边界。 */
+function isMentionNameChar(ch) {
+  return !!ch && /[A-Za-z0-9_]/.test(ch);
+}
+
+/**
+ * 按 key 建「唯一索引」：同一 key 对应多个 UID 时留空——重名/重尾宁可不猜。
+ * 返回 `Map<key, identity_id>`。
+ */
+function uniqueMentionIndex(people, keyOf) {
+  const groups = new Map();
+  for (const person of Array.isArray(people) ? people : []) {
+    const key = keyOf(person);
+    const id = String(person && person.identity_id != null ? person.identity_id : "").trim();
+    if (!key || !id) continue;
+    if (!groups.has(key)) groups.set(key, new Set());
+    groups.get(key).add(id);
+  }
+  const out = new Map();
+  for (const [key, ids] of groups) {
+    if (ids.size === 1) out.set(key, [...ids][0]);
+  }
+  return out;
+}
+
+/**
+ * 把手打的 `@昵称` / `@UID末4位` 解析成结构化提及 `[{identity_id}]`。
+ *
+ * 只认词首的 `@`（行首，或前一个字符不是字母/数字/下划线/`@`/斜杠；中文可以紧跟），
+ * 昵称最长优先，重名或短尾相同一律不猜；候选只来自传入的在线名单，显式标成
+ * `online:false` / `present:false` 的人跳过。结果按 UID 去重、最多 `limit`
+ * （默认 8）个。**完全不改正文**：页面照原样发送用户输入，只额外附带提及。
+ */
+export function resolveTypedMentions(text, people, { limit = TYPED_MENTION_LIMIT } = {}) {
+  const src = String(text == null ? "" : text);
+  const wanted = Number(limit);
+  const max = Number.isFinite(wanted)
+    ? Math.max(0, Math.min(TYPED_MENTION_LIMIT, Math.floor(wanted)))
+    : TYPED_MENTION_LIMIT;
+  if (!src || max <= 0) return [];
+  const roster = (Array.isArray(people) ? people : []).filter(
+    (person) => person && person.online !== false && person.present !== false
+  );
+  const displays = uniqueMentionIndex(roster, (p) =>
+    String(p.display == null ? "" : p.display).trim().toLowerCase()
+  );
+  const tails = uniqueMentionIndex(roster, (p) => shortUid(p.identity_id).toLowerCase());
+  // 匹配用的名字表必须包含**重名**：只拿唯一名当表时，重名的长昵称会被整个丢掉，
+  // 于是 `@小林美`（两个同名）会退回去命中更短且唯一的 `小林`，@ 落到错误的人。
+  const names = [...new Set(
+    roster.map((p) => String(p.display == null ? "" : p.display).trim().toLowerCase()).filter(Boolean)
+  )].sort((a, b) => b.length - a.length);
+  const out = [];
+  const seen = new Set();
+  const at = /(^|[^A-Za-z0-9_@/\\])@/g;
+  let matchedAt;
+  // 已消费到哪个位置 —— 用**小写切片的坐标**记，和 `matched.length` 同一套下标。
+  // 大小写映射会改长度（"İ" 小写是两个码元），拿原文下标加小写长度会错位，
+  // 把后面本来合法的 @ 误跳过。
+  let consumedUntil = 0;
+  while ((matchedAt = at.exec(src))) {
+    const start = matchedAt.index + matchedAt[1].length + 1;
+    const startLower = src.slice(0, start).toLowerCase().length;
+    if (startLower < consumedUntil) continue;
+    const rest = src.slice(start).toLowerCase();
+    let matched = "";
+    let identityId = "";
+    let nameMatched = false;
+    for (const name of names) {
+      // 最长优先：名字后面必须已经是词边界，避免把 "@Anna" 截成 "Ann"。
+      // 边界字符从**小写切片**里取：name 是 lower 过的，而大小写映射会改长度
+      // （"İ".toLowerCase() 是两个码元），拿 src 的下标会读错位。
+      if (!rest.startsWith(name) || isMentionNameChar(rest.charAt(name.length))) continue;
+      // 命中的是已知最长名就到此为止：重名时 displays 里没有它，宁可这次不解析，
+      // 也不能退回去匹配更短的前缀（否则 `@小林美` 会落到 `小林`）。
+      nameMatched = true;
+      matched = name;
+      identityId = displays.get(name) || "";
+      break;
+    }
+    if (!identityId && !nameMatched) {
+      // 昵称对不上时再看 UID 末 4 位；同样要求唯一且后面是词边界。
+      const tail = rest.slice(0, 4);
+      if (tail.length === 4 && !isMentionNameChar(rest.charAt(4))) {
+        const id = tails.get(tail);
+        if (id) {
+          matched = tail;
+          identityId = id;
+        }
+      }
+    }
+    if (!identityId || seen.has(identityId)) continue;
+    seen.add(identityId);
+    out.push({ identity_id: identityId });
+    consumedUntil = startLower + matched.length;
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
 /**
  * 聊天/事件行。服务端 wire 的 sender 是对象：
  * `{identity_id, kind, display, avatar_url, client_family}`，事件还带

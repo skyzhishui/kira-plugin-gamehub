@@ -24,7 +24,7 @@
  * 归一化包装放在 shared/online-core.js 里，本文件只提供纯函数与 DOM 构建器。
  */
 
-import { safeAvatarUrl } from "./shared/online.js?v=k35";
+import { safeAvatarUrl } from "./shared/online.js?v=k39";
 
 const MEDIA_ID_RE = /^[0-9a-f]{64}$/;
 const KINDS = new Set(["image", "voice"]);

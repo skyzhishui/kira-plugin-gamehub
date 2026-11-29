@@ -45,6 +45,8 @@
   --pink-soft: rgba(226, 168, 246, 0.2);
   --faint: #9db1c3;
   --chip-bg: rgba(255, 255, 255, 0.78);
+  /* 放大后的聊天面板底色：必须实色（--chip-bg 是半透明的，会把页面透到消息后面）。 */
+  --sheet-bg: linear-gradient(180deg, #ffffff 0%, #f6fbff 100%);
   --skel-shine: rgba(255, 255, 255, 0.75);
   --backdrop: rgba(58, 74, 90, 0.35);
   --btn-shadow: 4px 5px 12px rgba(116, 160, 200, 0.20), -3px -3px 8px rgba(255, 255, 255, 0.9);
@@ -107,6 +109,7 @@ html.dark {
   --pink-soft: rgba(229, 163, 255, 0.16);
   --faint: #6480a3;
   --chip-bg: rgba(20, 32, 58, 0.72);
+  --sheet-bg: linear-gradient(180deg, #1a2947 0%, #111b32 100%);
   --skel-shine: rgba(120, 180, 255, 0.10);
   --backdrop: rgba(2, 6, 16, 0.6);
   --btn-shadow: 4px 5px 12px rgba(2, 6, 16, 0.5), -3px -3px 8px rgba(64, 110, 190, 0.08);
@@ -4423,9 +4426,11 @@ html.dark .agent-badge {
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 6px;
+  /* 卡片内边距与行距都收一档：标题/徽标行按 1.55 的默认行高会各自多出 3px 空档，
+   * 上下沿看起来像「空了一圈」。这里改成紧行高 + 小间距，命中区仍由 .room-actions 撑住。 */
+  gap: 5px;
   min-width: 0;
-  padding: 8px 10px;
+  padding: 7px 10px;
   border: 1px solid var(--line);
   border-left: 3px solid transparent;
   border-radius: 12px;
@@ -4438,10 +4443,12 @@ html.dark .agent-badge {
 .room-card.is-selected { border-color: var(--sky); border-left-color: var(--sky); background: var(--sky-pale); }
 .room-card.is-agent { border-left-color: var(--pink); }
 .room-card.is-unsupported { opacity: 0.72; }
-.room-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.room-title { font-size: 12.5px; font-weight: 700; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.room-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.room-title { font-size: 12.5px; line-height: 1.3; font-weight: 700; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .room-meta { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-.room-chip { padding: 1px 6px; font-size: 9.5px; letter-spacing: 0.02em; }
+/* 徽标沿用 .chip 的胶囊形，但行高写死 15px：中文 9.5px 字在 1.55 行高里会多出
+ * 一圈上下留白，卡片中部因此显得松。 */
+.room-chip { padding: 0 7px; line-height: 15px; font-size: 9.5px; letter-spacing: 0.02em; }
 .room-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; justify-content: flex-start; min-width: 0; }
 .room-actions .btn { min-height: 26px; padding: 2px 9px; font-size: 11px; flex: 0 1 auto; max-width: 100%; }
 /* 房间视图：座位列比聊天列宽一点，三人桌（斗地主）名字才不会被挤成省略号。 */
@@ -4786,6 +4793,156 @@ html.dark .lobby-chat .online-chat::-webkit-scrollbar-thumb:hover { background: 
 .chat-jump:hover { border-color: var(--sky); }
 .chat-jump:focus-visible { outline: 2px solid var(--sky); outline-offset: 2px; }
 .chat-jump-ic { font-size: 11px; }
+
+/* 天分隔：跨天才有，一条居中的日期 + 两侧细线；不参与按发送者分组，
+ * 跨天后第一条消息不并进上一条的连写，时间线才看得清。 */
+.chat-day {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 3px 2px 1px;
+  color: var(--faint);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+.chat-day::before,
+.chat-day::after { content: ""; flex: 1 1 auto; height: 1px; background: var(--line); }
+
+/* 正文的阅读宽度：整列再宽也不让一句话横到屏幕最右，长词/长链接照旧断行
+ * （.lobby-line 已有 overflow-wrap: anywhere）。 */
+.lobby-chat .line-body { max-width: 74ch; }
+
+/* 触屏上的小按钮：视觉仍是小圆角键，命中区用透明外扩撑到 44px，
+ * 不撑高消息行，也不挤压正文的换行宽度。 */
+@media (pointer: coarse) {
+  .line-more { width: 28px; height: 28px; top: 1px; right: 1px; }
+  .line-more::after { content: ""; position: absolute; inset: -8px; }
+  .lobby-line { padding-right: 34px; }
+  .attach-clear { width: 28px; height: 28px; position: relative; }
+  .attach-clear::after { content: ""; position: absolute; inset: -8px; }
+  .lobby-compose .compose-input,
+  .lobby-compose .btn { min-height: 44px; }
+  /* 「回到最新」是浮在消息上的胶囊：40px 高、左右各留 14px，手指好点又不压住正文。 */
+  .chat-jump { min-height: 40px; padding: 8px 14px; }
+}
+
+/* ---------------- 大厅群聊放大（窄屏整屏 / 桌面居中面板） ----------------
+ * 大厅群聊在窄屏排在名册/房间之后，列表一长就要滚很久；桌面三列里正文又只有一窄条。
+ * 这里沿用对局页聊天窗的折叠语言：一个按钮切面板状态类，面板本体不重建 ——
+ * 轮询重绘后按状态类还原，滚动锚点仍走 captureLobbyScroll/restoreLobbyScroll，
+ * 草稿仍在输入框里。
+ *
+ * 几何：桌面是居中的圆角面板 min(760px, 92vw) × min(680px, 86vh)；
+ * 窄屏（≤720px）复用同一状态类改成整屏 sheet（高度跟视觉视口走，见下面的断点）。
+ * 两种口径的底色都是实色 --sheet-bg：半透明的 --chip-bg 会把页面透到消息后面。 */
+.lobby-chat .chat-expand {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 56px;
+  min-height: 32px;
+  /* 桌面抬头右侧还有「长按或右键可引用」提示，提示自己占了 margin-left:auto，
+   * 按钮只跟它留一道缝；窄屏提示收起后按钮才靠右（见断点内覆盖）。 */
+  margin-left: 8px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--chip-bg);
+  color: var(--sky-dark);
+  font: 600 11px/1.2 var(--font-body);
+  letter-spacing: 0.02em;
+  cursor: pointer;
+}
+.lobby-chat .chat-expand:hover { border-color: var(--sky); }
+.lobby-chat .chat-expand:focus-visible { outline: 2px solid var(--sky); outline-offset: 2px; }
+
+/* 桌面面板：居中浮起，四周留出页面可见的呼吸边，不把一句话拉成 1440px 宽。 */
+.lobby-chat.is-expanded {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(760px, 92vw);
+  height: min(680px, 86vh);
+  max-height: min(680px, 86vh);
+  min-height: 0;
+  z-index: 40;
+  border-radius: 18px;
+  background: var(--sheet-bg);
+  /* 兜一层实色：令牌哪天被换成带 alpha 的渐变，面板也不会透出页面。 */
+  background-color: var(--white);
+  box-shadow: 0 18px 48px rgba(6, 12, 24, 0.5), 0 2px 10px rgba(2, 6, 16, 0.35);
+  overscroll-behavior: contain;
+}
+.lobby-chat.is-expanded > .block-head { flex: none; }
+.lobby-chat.is-expanded .chat-scroll-wrap { min-height: 0; }
+/* 收起时消息区只有 148px 高；放大后它要吃掉面板剩下的高度。 */
+.lobby-chat.is-expanded .online-chat { min-height: 0; max-height: none; }
+.lobby-chat.is-expanded .lobby-compose { flex: none; }
+.lobby-chat.is-expanded .chat-jump { bottom: 12px; }
+
+/* 面板高度按 CSS 自己定，不被列宽那套 ID 规则的最小高度兜住
+ * （#online-lobby > .chat 的 min-height 是 ID 优先级，类选择器盖不掉）。
+ * 底色也在这里再钉一次：深色主题对 .hall-block 另有一条 html.dark 覆盖
+ * （rgba(20, 32, 58, 0.46)，比 .lobby-chat.is-expanded 优先级高），
+ * 不压住的话放大态会被打回半透明。 */
+#online-lobby > .chat.is-expanded {
+  min-height: 0;
+  background: var(--sheet-bg);
+  background-color: var(--white);
+}
+
+/* 放大时的遮罩：挂着就能点「面板外」还原，收起点就没有这个节点。
+ * z-index 低于面板（40），且面板在它上面，所以永远不会挡住输入区。
+ * 由 applyLobbyChatSheet 创建/移除，不进 #online-lobby（轮询重绘不碰它）。 */
+.lobby-chat-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 39;
+  background: var(--backdrop);
+}
+
+/* 触屏上折叠态也要 44px 命中区：胶囊视觉仍是 32px 高，靠透明外扩撑开，
+ * 不改抬头高度、也不压住右侧提示（和 .line-more::after 同一手法）。 */
+@media (pointer: coarse) {
+  .lobby-chat .chat-expand { position: relative; }
+  .lobby-chat .chat-expand::after { content: ""; position: absolute; inset: -6px; }
+}
+
+@media (max-width: 720px) {
+  /* 窄屏抬头放不下提示语；提示收起后按钮靠右，和块标题同一行。 */
+  .lobby-chat > .block-head .block-hint { display: none; }
+  .lobby-chat .chat-expand { margin-left: auto; }
+
+  /* 整屏 sheet：fixed 覆盖插件页视口，高度优先用 JS 量到的视觉视口（软键盘弹出时
+   * 输入框仍在屏幕内），拿不到才退回 100vh。宽度/定位/圆角都要盖掉桌面面板那一套。 */
+  .lobby-chat.is-expanded {
+    left: 0;
+    right: 0;
+    top: var(--chat-sheet-top, 0px);
+    transform: none;
+    width: auto;
+    height: var(--chat-sheet-h, 100vh);
+    max-height: none;
+    border-radius: 0;
+    border-left: 0;
+    border-right: 0;
+    box-shadow: 0 -2px 24px rgba(15, 26, 48, 0.34);
+  }
+  /* 发送区贴在面板底部：内边距让开手机 Home 指示条，输入框不被压住。 */
+  .lobby-chat.is-expanded .lobby-compose {
+    padding: 6px 8px max(8px, env(safe-area-inset-bottom));
+  }
+  .lobby-chat.is-expanded .chat-expand { min-height: 36px; }
+}
+
+/* 触屏 + 窄屏：面板里的按钮按 44px 命中区做（同一选择器，靠后覆盖 36px）。 */
+@media (max-width: 720px) and (pointer: coarse) {
+  .lobby-chat.is-expanded .chat-expand { min-height: 44px; }
+}
 
 .lobby-compose { flex-direction: column; gap: 5px; margin-top: auto; }
 .compose-row { display: flex; gap: 6px; }
