@@ -156,3 +156,48 @@ async def test_non_owner_ai_readies_but_never_starts():
     finally:
         await online.close()
         await director.stop()
+
+
+def test_opponent_seat_shows_the_driving_agent_not_the_absent_human():
+    from online_room import OnlineRoom
+
+    data = snapshot(delegate=True)
+    own, opp = data["seat"], 1 - data["seat"]
+    data["chairs"][opp]["delegate_profile"] = {"identity_id": "id_" + "d" * 22,
+                                               "kind": "agent", "display": "对面 AI"}
+    data["chairs"][own]["profile"]["kind"] = "human"
+    data["chairs"][own]["delegate_profile"] = {"identity_id": "id_" + "e" * 22,
+                                               "kind": "agent", "display": "本机 AI"}
+    room = OnlineRoom(OnlineRooms(SimpleNamespace(), Link(data)), data)
+    assert room.match.seats[opp].name == "对面 AI"
+    assert room.match.seats[opp].kind == "ai"
+    assert room.match.seats[own].name == f"Player{own}"
+    assert room.match.seats[own].kind == "human"
+
+
+def test_driver_name_wins_even_if_occupants_restate_the_same_seat():
+    from online_room import OnlineRoom
+
+    data = snapshot()
+    opp = 1 - data["seat"]
+    data["chairs"][opp]["delegate_profile"] = {"identity_id": "id_" + "d" * 22,
+                                               "kind": "agent", "display": "对面 AI"}
+    data["occupants"] = [
+        {"seat": opp, "profile": {"identity_id": "id_" + "o" * 22,
+                                  "kind": "human", "display": "不在场的人类"}},
+    ]
+    room = OnlineRoom(OnlineRooms(SimpleNamespace(), Link(data)), data)
+    assert room.match.seats[opp].name == "对面 AI"
+    assert room.match.seats[opp].kind == "ai"
+
+
+def test_anonymous_occupied_chair_keeps_its_seat_name():
+    from online_room import OnlineRoom
+
+    data = snapshot()
+    data["view"]["players"] = [None]  # A partial view must not shrink the chair list.
+    data["chairs"][1] = {"seat": 1, "occupied": True,
+                        "delegate_profile": {"kind": "agent", "display": "  "}}
+    room = OnlineRoom(OnlineRooms(SimpleNamespace(), Link(data)), data)
+    assert room.match.seats[1].name == "座位1"
+    assert room.match.seats[1].kind == "human"

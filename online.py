@@ -517,6 +517,33 @@ def _read_install(path: Path) -> _Install | None:
         return _Install.parse(_decode(raw))
 
 
+def _read_resume(path: Path) -> dict:
+    """Read advisory subscription intent; the authority reauthorizes it on reconnect."""
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(65537)
+        if len(data) > 65536:
+            return {}
+        raw = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    rooms = raw.get("rooms")
+    if isinstance(rooms, dict):
+        seeded = {kind: rooms[kind] for kind in _ROLES if _matches(_ROOM, rooms.get(kind))}
+        if seeded:
+            out["rooms"] = seeded
+    if _matches(_ROOM, raw.get("spectator")):
+        out["spectator"] = raw["spectator"]
+    delegation = raw.get("delegation")
+    if (isinstance(delegation, list) and len(delegation) == 3 and _matches(_ROOM, delegation[0])
+            and type(delegation[1]) is int and type(delegation[2]) is int):
+        out["delegation"] = delegation
+    return out
+
+
 @dataclass
 class _Role:
     kind: str
@@ -564,6 +591,7 @@ class OnlineLink:
 
     def __init__(self, data_dir: Path, policy: EgressPolicy | None = None, *, on_lobby_chat: Callable | None = None) -> None:
         self._path = data_dir / "online-install.json"
+        self._resume_path = data_dir / "online-resume.json"
         self._policy = policy if policy is not None else EgressPolicy.from_env()
         self._install: _Install | None = None
         self._transport: _Transport | None = None
@@ -577,6 +605,9 @@ class OnlineLink:
         self._fixed_fingerprint: tuple[int, bytes] | None = None
         self._delegation: tuple[str, int, int] | None = None
         self._agent_fenced_room: str | None = None
+        self._resume: dict = {}
+        self._resume_last: dict | None = None
+        self._resume_retry_at = 0.0
 
     async def start(self) -> None:
         async with self._gate:
@@ -589,7 +620,24 @@ class OnlineLink:
                 _LOG.warning("GameHub online credentials could not be read")
                 return
             if install is not None:
-                self._activate(install)
+                self._resume = _read_resume(self._resume_path)
+                delegation = self._resume.get("delegation")
+                if delegation is not None:
+                    # A grant still requires matching live human and agent views.
+                    self._delegation = tuple(delegation)
+                roles = {kind: _Role(kind, uid) for kind, uid in install.uids.items()}
+                # Seed both roles before either reader can persist a change.
+                for role in roles.values():
+                    self._seed_resume(role)
+                self._activate(install, roles=roles)
+
+    def _seed_resume(self, role: _Role) -> None:
+        room = self._resume.get("rooms", {}).get(role.kind)
+        if role.room_id is None and _matches(_ROOM, room):
+            role.room_id = room
+        if role.kind == "human" and role.room_id is None and role.spectator_id is None:
+            if _matches(_ROOM, self._resume.get("spectator")):
+                role.spectator_id = self._resume["spectator"]
 
     def safe_chat_text(self, value: str) -> bool:
         if _SECRET_TEXT.search(value):
@@ -670,7 +718,13 @@ class OnlineLink:
                 self._path.unlink(missing_ok=True)
             except OSError:
                 raise OnlineError("credential_storage", 503) from None
+            try:
+                self._resume_path.unlink(missing_ok=True)
+            except OSError:
+                # The advisory record must not block logout.
+                _LOG.warning("GameHub online resume record could not be removed")
             self._storage_error = False
+            self._resume, self._resume_last, self._resume_retry_at = {}, None, 0.0
             await self._disconnect()
 
     async def close(self) -> None:
@@ -907,6 +961,44 @@ class OnlineLink:
     def _drop_room(self, role: _Role) -> None:
         role.room_id = role.admitted_room = role.admission_kind = role.chat_replay = None
         self._set_room(role, None)
+        self._remember_resume()
+
+    def _remember_resume(self) -> None:
+        """Persist subscription intent without rewriting unchanged state on every frame."""
+        record: dict = {"rooms": {kind: role.room_id for kind, role in self._roles.items()
+                                  if _matches(_ROOM, role.room_id)}}
+        human = self._roles.get("human")
+        if human is not None and _matches(_ROOM, human.spectator_id):
+            record["spectator"] = human.spectator_id
+        if self._delegation is not None:
+            record["delegation"] = list(self._delegation)
+        deleting = record == {"rooms": {}}
+        # A same-process reconnect uses current intent even if storage fails.
+        self._resume = {} if deleting else record
+        # A clear must bypass write cooldown so a full disk cannot pin stale intent.
+        if record == self._resume_last or (not deleting and time.monotonic() < self._resume_retry_at):
+            return
+        try:
+            if deleting:
+                self._resume_path.unlink(missing_ok=True)
+            else:
+                fd, temp = tempfile.mkstemp(dir=self._resume_path.parent, prefix=".online-resume-")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as out:
+                        os.fchmod(out.fileno(), 0o600)
+                        json.dump(record, out)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    os.replace(temp, self._resume_path)
+                finally:
+                    with suppress(FileNotFoundError):
+                        os.unlink(temp)
+        except OSError:
+            self._resume_retry_at = time.monotonic() + 5.0
+            _LOG.warning("GameHub online resume record could not be written")
+            return
+        self._resume_retry_at = 0.0
+        self._resume_last = record
 
     def _fence_agent(self, room: str, *, delegated_only: bool = False) -> None:
         if self._delegation is not None and self._delegation[0] == room:
@@ -917,6 +1009,7 @@ class OnlineLink:
         if agent is not None and agent.room_id == room and (not delegated_only or
                 (agent.room is not None and not self.owns_agent_seat(agent.room))):
             self._drop_room(agent)
+        self._remember_resume()
 
     def room_chat_scope(self, room: str) -> str | None:
         """Opaque local selection scope; not a remote authentication credential."""
@@ -1087,6 +1180,7 @@ class OnlineLink:
                 if welcome.get("type") != "welcome" or welcome["payload"].get("identity_id") != role.uid:
                     raise OnlineError("remote_protocol", 502)
                 role.socket = ws
+                self._seed_resume(role)
                 # A bounded fresh snapshot is sufficient for the polling UI.
                 # No resume token is retained or exposed; the server chooses
                 # its truncation behavior and the complete directory/roster.
@@ -1256,9 +1350,7 @@ class OnlineLink:
         result = {key: payload[key] for key in ("room_id", "kind", "seq", "version", "status", "viewer_role",
                                                 "turn", "outcome", "view", "room_version", "occupants",
                                                 "seat_transfer") if key in payload}
-        result["chairs"] = [{**{key: chair[key] for key in ("seat", "occupied", "ready") if key in chair},
-                              **({"profile": profile} if payload.get("status") not in {"waiting", "starting"}
-                                 and (profile := _roster_row(chair.get("profile"))) else {})}
+        result["chairs"] = [{key: chair[key] for key in ("seat", "occupied", "ready", "delegated") if key in chair}
                             for chair in payload["chairs"]]
         if payload.get("status") == "waiting":
             result["view"] = None
@@ -1330,11 +1422,13 @@ class OnlineLink:
                         role.spectator_takeover = target["seat"], target["expected_chair_epoch"]
                 role.spectator_id = room
                 role.lobby_paused = True
+                self._remember_resume()
             elif following and role.spectator_id is None:
                 if role.room_id != room:
                     role.chat_replay = None
                     self._set_room(role, None)
                 role.room_id = room
+                self._remember_resume()
             if not watching and role.room_id == room and seq >= role.room_seq:
                 if waiting and "occupants" in payload:
                     role.admitted_room = room if self._waiting_member(role, payload) else None
@@ -1368,6 +1462,7 @@ class OnlineLink:
                     # Commit the exit before a disconnect can trigger spectator resume.
                     role.spectator_id = role.spectator = None
                     role.spectator_takeover = None
+                    self._remember_resume()
                 if (typ == "ack" and tracked[2] == "lobby.local_chat" and payload.get("applied") is True
                         and type(seq := payload.get("version")) is int and seq > role.lobby_seq):
                     # The authority always queues the origin ACK ahead of the live broadcast.
@@ -1447,6 +1542,7 @@ class OnlineLink:
                 and isinstance(payload.get("code"), str) and payload["code"] in (_ROOM_DENIED | {"spectator_rate_limited"}))):
             role.spectator_id = role.spectator = None
             role.spectator_takeover = None
+            self._remember_resume()
             # The authority pauses lobby subscription while spectating.
             # An in-flight explicit exit will restore with a correlated request.
             if not any(command == "spectate.unsubscribe" and not future.done()
@@ -1818,6 +1914,7 @@ class OnlineLink:
                     and type(updated.get("chair_epoch")) is int and agent_role is not None):
                 self._agent_fenced_room = None
                 self._delegation = (room, updated["seat"], updated["chair_epoch"])
+                self._remember_resume()
                 await self._follow_committed(agent_role, room)
         return {"applied": result.get("applied") is True, "room_id": room}
 
@@ -1842,6 +1939,7 @@ class OnlineLink:
             role.chat_replay = None
         role.room_id = room
         self._set_room(role, None)
+        self._remember_resume()
         if role.socket is not None:
             with suppress(ClientError, OSError, asyncio.TimeoutError):
                 await asyncio.wait_for(role.socket.close(), 2)
@@ -1998,11 +2096,7 @@ class OnlineLink:
                     role.admission_kind = previous_kind
                     role.admitted_room = None
                 else:
-                    role.room_id = existing
-                    self._set_room(role, None)
-                    if role.socket is not None:
-                        with suppress(ClientError, OSError, asyncio.TimeoutError):
-                            await asyncio.wait_for(role.socket.close(), 2)
+                    await self._recover_follow(role, existing)
         elif (typ == "room.leave" and room == role.room_id
               and result.get("room_id", room) == room):
             # A successful leave ack means the authority no longer holds this
