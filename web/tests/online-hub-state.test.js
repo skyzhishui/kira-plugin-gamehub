@@ -67,7 +67,7 @@ async function setup(t) {
   const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Unexpected fetch"); });
   // Exercise the real controller without exposing its internals in the browser module.
   const code = `${source}\nexport { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, pickMention, closeChatMenu,
-    lobbyComposer, mentionFromRoster, openChatMenu, publishAgentAvatar, resignButton, renderRoom };\n// ${t.name}`;
+    lobbyComposer, mentionFromRoster, openChatMenu, publishAgentAvatar, resignButton, renderRoom, roomSeatAvatar };\n// ${t.name}`;
   const hub = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
   const toasts = () => document.body.children.find((node) => node.className === "toast-root")?.children ?? [];
   return { ...hub, fetch, nodes, timers, toasts };
@@ -413,6 +413,15 @@ test("lobby overlays cannot hide polled disconnection, room transitions, or acco
 const roomState = (status, version, seq) => ({
   configured: true, connected: true, writable: true,
   room: { room_id: room, kind: "gomoku", status, version, seq, chat: [], seat: null, host_identity: "id_host" },
+});
+
+test("room seat avatars pass an allowed URL to the shared renderer and fall back for disallowed URLs", async (t) => {
+  const { ONLINE, roomSeatAvatar } = await setup(t);
+  ONLINE.data = { base_url: "https://lobby.example" };
+  const avatar = (url) => roomSeatAvatar({ seat: { person: { kind: "agent", avatar_url: url } } });
+  const src = "https://lobby.example/v1/lobby/avatar/agent";
+  assert.deepEqual(avatar(src), { src, agent: true });
+  assert.deepEqual(avatar("https://untrusted.example/avatar.png"), { fallback: true, agent: true });
 });
 
 test("房间壳跨轮询复用：聊天面板与输入框不被重绘，新消息只追加", async (t) => {

@@ -23,7 +23,7 @@ import { GAME_NAMES } from "./shared/matches.js?v=k18";
 import { confettiBurst } from "./shared/confetti.js";
 // 在线房间与本地对局页共用同一套渲染核心与聊天面板。
 import { createMatchRender, turnVerb } from "./shared/match-render.js?v=k19";
-import { createChatPanel } from "./chat-panel.js?v=k20";
+import { createChatPanel } from "./chat-panel.js?v=k21";
 import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
 import {
   chatMessages,
@@ -2336,7 +2336,9 @@ function roomSeatAvatar({ seat }) {
     baseUrl: (ONLINE.data && ONLINE.data.base_url) || "",
   });
   const agent = person.kind === "agent";
-  if (!src || avatarKnownFailed(src)) return { fallback: true, agent };
+  // seatAvatarEl 内部已做同一套 TTL 失败缓存；这里不要再调 match-render 的
+  // 私有 avatarKnownFailed（未导入会 ReferenceError）。
+  if (!src) return { fallback: true, agent };
   return { src, agent };
 }
 

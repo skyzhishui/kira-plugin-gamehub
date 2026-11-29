@@ -407,3 +407,29 @@ test("a live media-only agent frame appends exactly once per persisted id", asyn
     dom.restore();
   }
 });
+
+test("media-only WS replay uses a supplied session and timestamp without merging distinct deliveries", async () => {
+  const dom = installDom();
+  const net = installFetch([]);
+  const host = dom.document.createElement("div");
+  const panel = createChatPanel({ panelHost: host, storage: memoryStorage() });
+  try {
+    panel.mount();
+    await panel.load();
+    const frame = { type: "agent_message", sid: "gamehub:gm:room", text: "", speech_source: "coach_reply", media: [image()] };
+    const timed = { ...frame, ts: 1_700_000_001_000 };
+    assert.equal(panel.onAgentMessage(timed), true);
+    await panel.refresh();
+    assert.equal(panel.onAgentMessage({ ...timed, ts: 1_700_000_001, media: [image()] }), false,
+      "the same timestamped frame stays deduplicated after reconnect");
+    assert.equal(panel.onAgentMessage({ ...timed, ts: timed.ts + 1 }), true, "the same attachment can be sent again");
+    assert.equal(panel.onAgentMessage({ ...timed, sid: "other" }), true, "the session distinguishes deliveries");
+    assert.equal(panel.onAgentMessage({ ...timed, media: [record(REF)] }), true, "different attachments may share a timestamp");
+    assert.equal(panel.onAgentMessage(frame), true);
+    assert.equal(panel.onAgentMessage({ ...frame }), true, "untimestamped server frames have no replay identity");
+    assert.equal(byClass(host, "chat-win-msg").length, 6);
+  } finally {
+    net.restore();
+    dom.restore();
+  }
+});

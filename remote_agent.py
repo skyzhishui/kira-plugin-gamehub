@@ -714,19 +714,23 @@ class RemoteAgent:
                 record.attempts -= 1
                 record.rid = record.move = None
                 return "fence_lost"
-            # Definitive rejections leave nothing to replay.
-            record.rid = record.move = None
             if exc.code == "illegal_move":
+                record.rid = record.move = None
                 return "illegal"
             if exc.code in ("stale_turn", "stale_version", "stale_epoch"):
                 # §9 D3: the authority already moved this fence, so it is dead.
                 # A delegated human's dead socket is the usual cause; that case
                 # is still terminal, only its classification differs (§6).
+                record.rid = record.move = None
                 return "delegate_link_down" if mode == "delegate" else "stale"
             if exc.code == "turn_expired":
+                record.rid = record.move = None
                 return "turn_expired"
             if exc.code == "rid_conflict":
+                record.rid = record.move = None
                 return "rid_conflict"
+            # An unrecognized error does not prove rejection. Keep rid + move
+            # so a possibly committed write is replayed without a new decision.
             logger.warning("GameHub online agent submission failed")
             return "ambiguous"
         except Exception:

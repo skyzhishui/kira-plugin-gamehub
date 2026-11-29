@@ -255,10 +255,15 @@ async def test_fence_change_mid_decision(tmp_path, monkeypatch, warnings):
 
 
 @pytest.mark.asyncio
-async def test_ack_lost_same_rid_move(tmp_path, monkeypatch, warnings):
+@pytest.mark.parametrize("error", [
+    pytest.param(OSError("response lost"), id="transport-exception"),
+    pytest.param(OnlineError("remote_unavailable", 502), id="remote-unavailable"),
+    pytest.param(OnlineError("remote_protocol", 502), id="remote-protocol"),
+])
+async def test_ack_lost_same_rid_move(tmp_path, monkeypatch, warnings, error):
     """2. ack_lost_same_rid_move → 复用同一 rid + 动作重放，判 applied。"""
     link, role = _link(tmp_path)
-    wire = _wire(link, monkeypatch, [OSError("response lost"), {"applied": True, "room_id": ROOM}])
+    wire = _wire(link, monkeypatch, [error, {"applied": True, "room_id": ROOM}])
 
     async def step(script, read_view, submit, options):
         return await submit("H8")
@@ -277,10 +282,8 @@ async def test_ack_lost_same_rid_move(tmp_path, monkeypatch, warnings):
         await _until(lambda: len(wire.writes) == 2)
         await _until(lambda: not agent._tasks)
         assert script.calls == 1, "a replay must not decide again"
-        assert wire.writes[1]["rid"] == wire.writes[0]["rid"]
-        assert wire.writes[1]["body"] == wire.writes[0]["body"]
-        assert record.committed and record.rid is None
-        assert script.calls == 1
+        assert wire.writes[1] == wire.writes[0]
+        assert record.committed and record.rid is None and record.move is None
     finally:
         await agent.close()
 
@@ -406,12 +409,14 @@ async def test_reconnect_after_cancelled_illegal_retries(tmp_path, monkeypatch, 
         link._set_room(role, room)
         await asyncio.wait_for(reached.wait(), 2)
         record = agent._turns[ROOM]
-        assert record.attempts == 1 and record.rid is None and not record.committed
+        assert record.attempts == 1 and not record.committed
+        assert record.rid is None and record.move is None
         link._set_room(role, None)  # 断线取消任务
         await _until(lambda: not agent._tasks)
         link._set_room(role, room)  # 同一 fence 恢复
         await _until(lambda: record.committed and not agent._tasks)
         assert script.calls == 2 and len(wire.writes) == 2
+        assert wire.writes[1]["rid"] != wire.writes[0]["rid"]
         assert wire.writes[1]["body"]["action"]["move"] == "H8"
     finally:
         await agent.close()
@@ -437,6 +442,7 @@ async def test_rid_reuse_different_move(tmp_path, monkeypatch, warnings):
         assert any("rid_conflict" in line for line in warnings)
         agent_turns = agent._turns[ROOM]
         assert agent_turns.done == "rid_conflict"
+        assert agent_turns.rid is None and agent_turns.move is None
         link._set_room(role, {**room, "turn": {**room["turn"], "phase": "reminder"}})
         await asyncio.sleep(0.05)
         assert len(wire.writes) == 1 and script.calls == 1
@@ -462,6 +468,8 @@ async def test_turn_expired_on_submit(tmp_path, monkeypatch, warnings):
         link._set_room(role, room)
         await _until(lambda: wire.writes and not agent._tasks)
         assert any("turn_expired" in line for line in warnings)
+        record = agent._turns[ROOM]
+        assert record.rid is None and record.move is None
         link._set_room(role, {**room, "turn": {**room["turn"], "phase": "final"}})
         await asyncio.sleep(0.05)
         assert len(wire.writes) == 1 and script.calls == 1
@@ -583,6 +591,7 @@ async def test_authority_stale_is_terminal(tmp_path, monkeypatch, warnings):
         await _until(lambda: wire.writes and not agent._tasks)
         record = agent._turns[ROOM]
         assert record.done == "turn_expired" and record.attempts == 1
+        assert record.rid is None and record.move is None
         assert any("turn_expired" in line for line in warnings)
         link._set_room(role, {**room, "turn": {**room["turn"], "phase": "reminder"}})
         await asyncio.sleep(0.05)

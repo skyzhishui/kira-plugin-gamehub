@@ -18,7 +18,7 @@ import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k18";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
 import { confettiBurst } from "./shared/confetti.js";
-import { createChatPanel } from "./chat-panel.js?v=k20";
+import { createChatPanel } from "./chat-panel.js?v=k21";
 import {
   fetchUiConfig,
   isChatReadOnly,

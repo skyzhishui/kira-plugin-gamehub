@@ -4,7 +4,7 @@
  * - GET  /chat?limit=100 → { enabled, messages:[{id,ts,role,sender,text,media?}] }（按 ts 正序）
  * - POST /chat {text}    → { message:{id,ts,role:"player",sender,text} }
  * - WS   {type:"agent_message", sid, text, media?[, id, ts]} → 追加一条 role="agent" 的回复
- *        （带库内 id/ts 时按 id 归并，重连补拉不重复）
+ *        （带库内 id/ts 时按 id 归并，重连补拉不重复；无 id 的纯附件帧仅在有 sid/ts 时去重）
  * - media 是可选附件数组（表情包/图片/语音），形状与渲染见 shared/kira-media.js；
  *   media-only 行（没有正文的贴纸/语音）是合法消息。
  * - GET  /ui-config 的 chat_enabled 与上面 enabled 联合决定输入区是否可用
@@ -693,10 +693,16 @@ export function createChatPanel({
     if (!text && !media.length) return false;
     const sender = String(getAgentName() || CHAT_TEXT.agent);
     const frameId = frame.id == null ? "" : String(frame.id);
+    const sid = String(frame.sid == null ? "" : frame.sid);
     if (frameId || frame.speech_source || !text) {
+      const frameTs = toMs(frame.ts);
+      // Unstored server frames lack ts. Arrival time cannot identify a replay,
+      // and separate attachments can share a timestamp even within one session.
+      const mediaId = !frameId && !text && sid && frameTs
+        ? `ws:media:${JSON.stringify([sid, frameTs, frame.speech_source || "", media])}` : "";
       return ingest([{
-        id: frameId || `ws:speech:${++anonymousSpeech}`,
-        ts: toMs(frame.ts) || now(),
+        id: frameId || mediaId || `ws:speech:${++anonymousSpeech}`,
+        ts: frameTs || now(),
         role: "agent",
         sender,
         text,
@@ -706,7 +712,6 @@ export function createChatPanel({
     }
     const ts = now();
     if (isDuplicateText(list, text, ts)) return false;
-    const sid = String(frame.sid == null ? "" : frame.sid);
     return ingest([{
       id: sid ? `ws:${sid}:${ts}` : "",
       ts,

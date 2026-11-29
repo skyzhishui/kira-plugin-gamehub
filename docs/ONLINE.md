@@ -178,12 +178,14 @@ node tests/chrome-spectate-takeover.mjs    # 观战只读 + 换席上场
   本机归档处理（防未来混用；`ref` 非法时退回 wire 判据）。
 - 「自己」按 `uid === 我的 identity_id` 判；房间聊天行没有数字 `seat`，所以**绝不**送进座位
   气泡增量器（那条链路只服务本机对局页的 `match.chat`）。
+- 本机对局的 `agent_message` 与重连补拉优先按库内 `id` 归并。缺少 `id` 的纯附件帧只有同时
+  提供 `sid` 和有效 `ts` 时才按会话、时间和附件内容识别重放；未入库且无时间戳的帧各自保留。
 
 ### 版本与门禁
 
-- 在线相关现值：`app.css?v=k28`、`hub.js` / `match.js?v=k48`、`online-hub.js?v=k48`、
+- 在线相关现值：`app.css?v=k28`、`hub.js` / `match.js?v=k50`、`online-hub.js?v=k50`、
   `shared/online.js?v=k35`、`shared/online-core.js?v=k35`、`lobby-media.js?v=k35`、
-  `shared/match-render.js?v=k19`、`chat-panel.js?v=k20`、`online-room.js?v=k2`。
+  `shared/match-render.js?v=k19`、`chat-panel.js?v=k21`、`online-room.js?v=k2`。
 - `web/tests/module-cache.test.js` 逐边校验 import 图：同一文件在同一页面只能有一种令牌，
   且 `match-render` / `online-room` / `chat-panel` / `shared/online.js` 各组必须带令牌并达到
   版本下限；`web/tests/asset-versions.test.js` 守 `app.css` 两页版本一致、两页入口版本一致，

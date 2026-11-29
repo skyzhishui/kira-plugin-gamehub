@@ -21,10 +21,10 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
     "shared/online-core.js": ["./online.js", "./online.js", "./online.js"],
   };
   const minimumRevisions = new Map([
-    ["index.html → ./hub.js", 34],
-    ["hub.js → ./online-hub.js", 34],
+    ["index.html → ./hub.js", 50],
+    ["hub.js → ./online-hub.js", 50],
     ["online-hub.js → ./shared/online-core.js", 35],
-    ["online-hub.js → ./chat-panel.js", 20],
+    ["online-hub.js → ./chat-panel.js", 21],
     ["online-hub.js → ./online-room.js", 2],
     ["online-hub.js → ./shared/match-render.js", 19],
     ["online-room.js → ./shared/match-render.js", 19],
@@ -36,11 +36,9 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
     ["shared/match-render.js → ../games/registry.js", 17],
     ["shared/match-render.js → ./mode.js", 18],
     ["shared/online-core.js → ./online.js", 35],
-    ["match.html → ./match.js", 34],
-    // chat-panel.js gained media rendering + the injectable transport: its importer
-    // token must bypass the pre-k20 copy even though the shared api/chat group stays
-    // at k18.
-    ["match.js → ./chat-panel.js", 20],
+    ["match.html → ./match.js", 50],
+    // Both importers must bypass the pre-k21 media-only WS replay behavior.
+    ["match.js → ./chat-panel.js", 21],
     // The rendered core moved to shared/match-render.js: match.js must bypass any
     // pre-k19 copy of it, and the module graph must keep one mode.js instance.
     ["match.js → ./shared/match-render.js", 19],
