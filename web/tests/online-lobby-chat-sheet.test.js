@@ -399,10 +399,12 @@ test("软键盘/旋转：视觉视口变了，展开中的面板高度跟着改"
 
 /* ---------------- 3/4. 样式与结构守卫 ---------------- */
 
-/** 取所有前导完全等于 prelude 的 @media 块的 [start, end) 区间。 */
+/** 取条件以 prelude 开头的 @media 块的 [start, end) 区间。
+ *  条件后面可能还跟着 `and (pointer: coarse)` 这类附加项，所以 prelude 之后
+ *  允许任意非 `{` 字符：同一断点下的每个 @media 都算「在断点内」。 */
 function mediaSpans(text, prelude) {
   const spans = [];
-  const pattern = new RegExp(`${prelude.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\{`, "g");
+  const pattern = new RegExp(`${prelude.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[^{]*\\{`, "g");
   let match;
   while ((match = pattern.exec(text))) {
     let depth = 0;
@@ -433,8 +435,11 @@ test("app.css：整屏规则只在 ≤720px 里，发送区让开安全区", () 
     "放大按钮只在窄屏出现");
 
   // 断点之外不许有整屏规则（否则桌面会莫名铺满）。
+  // 从后往前删：先删靠前的区间会让后面 span 的下标整体位移，守卫会误红或假绿。
   const outside = mediaSpans(css, "@media (max-width: 720px)")
+    .sort((a, b) => b[0] - a[0])
     .reduce((text, [from, to]) => `${text.slice(0, from)}\u0000${text.slice(to)}`, css);
+  assert.match(outside, /\.room-card\s*\{/, "剥掉断点后仍应留下基础规则（证明没有切错区间）");
   assert.doesNotMatch(outside, /\.lobby-chat\.is-expanded/, "整屏规则不能漏到断点外");
   assert.match(css, /\.chat-expand\s*\{\s*display:\s*none;/, "默认（桌面）收起放大按钮");
 });
