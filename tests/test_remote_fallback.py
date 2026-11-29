@@ -317,6 +317,39 @@ async def test_pending_replay_after_transient_disconnect(tmp_path, monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_pending_replay_without_fresh_room_stops_spinning(tmp_path, monkeypatch, warnings):
+    """重放时本地复核拿不到局面：清掉未确认的写，不能每 15s 空转。"""
+    link, role = _link(tmp_path)
+    wire = _wire(link, monkeypatch, [OSError("response lost")])
+
+    async def step(script, read_view, submit, options):
+        return await submit("H8")
+
+    script = Script(step)
+    agent = RemoteAgent(link, script)
+    agent.start()
+    view, _state, _seat = _project("gomoku", 2, [], 0)
+    room = _room(view=view, kind="gomoku", version=1)
+    try:
+        link._set_room(role, room)
+        await _until(lambda: wire.writes and not agent._tasks)
+        record = agent._turns[ROOM]
+        assert record.rid is not None
+        # 帧仍带同一 fence，但链路视图拿不到这间房（座位/授权已变）。
+        link._set_room(role, None)
+        agent._room_changed(room)
+        await _until(lambda: not agent._tasks)
+        assert record.rid is None and record.move is None
+        assert len(wire.writes) == 1
+        # 同一帧再来也不会再空转。
+        agent._room_changed(room)
+        await asyncio.sleep(0.05)
+        assert len(wire.writes) == 1 and script.calls == 1
+    finally:
+        await agent.close()
+
+
+@pytest.mark.asyncio
 async def test_rid_reuse_different_move(tmp_path, monkeypatch, warnings):
     """3. rid_reuse_different_move → rid_conflict 归类，无热循环。"""
     link, role = _link(tmp_path)

@@ -215,3 +215,20 @@ def test_local_prompt_byte_golden(kind, total, moves, last, board):
     text = match.agent_view_text(local, seat, plan_text="Play carefully", plan_review=True,
                                  group_messages=[{"sender": "Gallery", "text": "A public comment"}])
     assert hashlib.sha256(text.encode("utf-8")).hexdigest() == LOCAL_PROMPT_SHA256[kind]
+
+
+def test_chess_opening_view_tolerates_explicit_null_metadata():
+    """authority 若在开局显式下发 last/result=null，重建仍应成功。"""
+    mod = games.get("chess")
+    opening = create(mod, 2)
+    view = projected(mod, opening, 0)
+    view["last"] = None
+    view["result"] = None
+    rebuilt = match.state_from_public_view("chess", view, 0)
+    assert rebuilt is not None
+    assert "last" not in rebuilt and "result" not in rebuilt
+    # 有历史棋步却没有 last：仍然判非法，不能凭空补一手。
+    played = advance(mod, opening, ["e2e4"])
+    broken = projected(mod, played, 0)
+    broken["last"] = None
+    assert match.state_from_public_view("chess", broken, 0) is None

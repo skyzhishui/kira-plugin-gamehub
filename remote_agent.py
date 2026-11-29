@@ -598,6 +598,10 @@ class RemoteAgent:
     ) -> str:
         room = read_room()
         if room is None:
+            if record.rid is not None:
+                # 本地复核拿不到本 fence 的局面：未确认的写不可能再发出去，
+                # 清掉 rid 避免 15s 节流反复空转重放。
+                record.rid = record.move = None
             return "no_view"
         turn = room.get("turn") if isinstance(room.get("turn"), dict) else {}
         deadline = turn.get("deadline")
@@ -610,6 +614,10 @@ class RemoteAgent:
             # §5: an unanswered write is replayed with the same rid and move
             # before any new decision; a journal hit reports the original ack.
             disposition = await self._send(grant, record, record.move, record.rid)
+            if disposition == "fence_lost":
+                # 这次重放没有出进程（本地复核拿不到本 fence 的局面）。清掉未确认
+                # 的写，否则同一 rid 会被 15s 节流反复空转重放。
+                record.rid = record.move = None
             if disposition != "illegal":
                 return _SEND_OUTCOMES.get(disposition, "ambiguous")
         phase = turn.get("phase") if turn.get("phase") in _PHASE_ORDER else grant.phase

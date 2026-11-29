@@ -1287,7 +1287,9 @@ def _chess_view_state(view: dict, mod: GameModule) -> dict:
         if board != fen_of(state):
             raise ValueError("inconsistent FEN")
     for key in ("last", "result"):
-        if key in view:
+        # An explicit null is the same as an omitted key: only a dict can be
+        # projected. Some projections send `last: null` on the opening position.
+        if view.get(key) is not None:
             state[key] = _view_fields(view[key], "uci san from to" if key == "last" else "winner text")
     if (not _same_view_value(view["over"], "result" in state)
             or (state["plies"] > 0 and "last" not in state)
