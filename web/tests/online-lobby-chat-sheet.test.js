@@ -595,6 +595,13 @@ test("app.css：桌面面板居中、圆角、宽高有上限；窄屏断点里�
     "放大按钮桌面也要出现");
   assert.match(inNarrow, /\.lobby-chat \.chat-expand\s*\{\s*margin-left:\s*auto/);
   assert.doesNotMatch(css, /\.chat-expand\s*\{\s*display:\s*none/, "别再默认收起按钮");
+
+  // 折叠态的触屏命中区：视觉仍是 32px 胶囊，靠透明外扩到 44px，
+  // 否则手机上第一次点「放大」只有 32px 高。
+  const coarse = mediaSpans(css, "@media (pointer: coarse)")
+    .map(([from, to]) => css.slice(from, to)).join("\n");
+  assert.match(coarse, /\.lobby-chat \.chat-expand::after\s*\{[^}]*inset:\s*-6px/,
+    "折叠态的放大按钮也要 44px 命中区");
 });
 
 test("app.css：放大后的面板两套主题都是实色，不透出后面的页面", () => {

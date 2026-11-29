@@ -582,10 +582,14 @@ export function resolveTypedMentions(text, people, { limit = TYPED_MENTION_LIMIT
   const seen = new Set();
   const at = /(^|[^A-Za-z0-9_@/\\])@/g;
   let matchedAt;
+  // 已消费到哪个位置 —— 用**小写切片的坐标**记，和 `matched.length` 同一套下标。
+  // 大小写映射会改长度（"İ" 小写是两个码元），拿原文下标加小写长度会错位，
+  // 把后面本来合法的 @ 误跳过。
   let consumedUntil = 0;
   while ((matchedAt = at.exec(src))) {
     const start = matchedAt.index + matchedAt[1].length + 1;
-    if (start < consumedUntil) continue;
+    const startLower = src.slice(0, start).toLowerCase().length;
+    if (startLower < consumedUntil) continue;
     const rest = src.slice(start).toLowerCase();
     let matched = "";
     let identityId = "";
@@ -612,7 +616,7 @@ export function resolveTypedMentions(text, people, { limit = TYPED_MENTION_LIMIT
     if (!identityId || seen.has(identityId)) continue;
     seen.add(identityId);
     out.push({ identity_id: identityId });
-    consumedUntil = start + matched.length;
+    consumedUntil = startLower + matched.length;
     if (out.length >= max) break;
   }
   return out;

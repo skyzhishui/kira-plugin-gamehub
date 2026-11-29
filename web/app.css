@@ -4905,6 +4905,13 @@ html.dark .lobby-chat .online-chat::-webkit-scrollbar-thumb:hover { background: 
   background: var(--backdrop);
 }
 
+/* 触屏上折叠态也要 44px 命中区：胶囊视觉仍是 32px 高，靠透明外扩撑开，
+ * 不改抬头高度、也不压住右侧提示（和 .line-more::after 同一手法）。 */
+@media (pointer: coarse) {
+  .lobby-chat .chat-expand { position: relative; }
+  .lobby-chat .chat-expand::after { content: ""; position: absolute; inset: -6px; }
+}
+
 @media (max-width: 720px) {
   /* 窄屏抬头放不下提示语；提示收起后按钮靠右，和块标题同一行。 */
   .lobby-chat > .block-head .block-hint { display: none; }

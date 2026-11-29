@@ -153,3 +153,20 @@ test("发送路径确实把 resolveTypedMentions 的并集交给 chatPayload", (
   assert.match(src, /const mentions = \[\.\.\.picked, \.\.\.typed\.filter/);
   assert.match(src, /chatPayload\(\{ text, mentions, quote \}\)/);
 });
+test("大小写映射会改长度的提及之后，后续 @ 仍能解析（消费游标不混用原文下标）", () => {
+  const people = [
+    { identity_id: "id_dot_0001", display: "İİİİ" },
+    { identity_id: "id_agent_7f3a", display: "Nori" },
+    { identity_id: "id_cjk_0002", display: "İİ你" },
+  ];
+  // "İ" 小写成两个码元：旧的 consumedUntil（原文 start + 小写长度）会越过后一个 @。
+  assert.deepEqual(resolveTypedMentions("@İİİİ @Nori", people), [
+    { identity_id: "id_dot_0001" },
+    { identity_id: "id_agent_7f3a" },
+  ]);
+  // 没有空格、紧接另一个 @ 也一样。
+  assert.deepEqual(resolveTypedMentions("@İİ你@Nori", people), [
+    { identity_id: "id_cjk_0002" },
+    { identity_id: "id_agent_7f3a" },
+  ]);
+});

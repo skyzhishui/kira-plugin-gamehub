@@ -184,9 +184,9 @@ node tests/chrome-spectate-takeover.mjs    # 观战只读 + 换席上场
 
 ### 版本与门禁
 
-- 在线相关现值：`app.css?v=k30`、`hub.js` / `match.js?v=k54`、`online-hub.js?v=k54`、
-  `shared/online.js?v=k37`、`shared/online-core.js?v=k37`、`lobby-media.js?v=k37`、
-  `shared/match-render.js?v=k19`、`chat-panel.js?v=k21`、`online-room.js?v=k3`。
+- 在线相关现值：`app.css?v=k31`、`hub.js` / `match.js?v=k55`、`online-hub.js?v=k55`、
+  `shared/online.js?v=k38`、`shared/online-core.js?v=k38`、`lobby-media.js?v=k38`、
+  `shared/match-render.js?v=k19`、`chat-panel.js?v=k21`、`online-room.js?v=k4`。
 - `web/tests/module-cache.test.js` 逐边校验 import 图：同一文件在同一页面只能有一种令牌，
   且 `match-render` / `online-room` / `chat-panel` / `shared/online.js` 各组必须带令牌并达到
   版本下限；`web/tests/asset-versions.test.js` 守 `app.css` 两页版本一致、两页入口版本一致，

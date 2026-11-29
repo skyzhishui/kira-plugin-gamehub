@@ -38,7 +38,7 @@ import {
   roomSeatChips,
   roomStatusOverride,
   settledText,
-} from "./online-room.js?v=k3";
+} from "./online-room.js?v=k4";
 import {
   BOARD_KINDS,
   MAX_CHAT_MENTIONS,
@@ -77,7 +77,7 @@ import {
   shortUid,
   stateLabel,
   waitingReadiness,
-} from "./shared/online-core.js?v=k37";
+} from "./shared/online-core.js?v=k38";
 
 const $ = (id) => document.getElementById(id);
 
