@@ -38,7 +38,7 @@ import {
   roomSeatChips,
   roomStatusOverride,
   settledText,
-} from "./online-room.js?v=k6";
+} from "./online-room.js?v=k7";
 import {
   BOARD_KINDS,
   MAX_CHAT_MENTIONS,
@@ -77,7 +77,8 @@ import {
   shortUid,
   stateLabel,
   waitingReadiness,
-} from "./shared/online-core.js?v=k40";
+} from "./shared/online-core.js?v=k41";
+import { createOnlineLinkControl } from "./online-link-control.js?v=k1";
 
 const $ = (id) => document.getElementById(id);
 
@@ -137,7 +138,17 @@ const ROOM_STATUS = {
 const ONLINE = {
   data: null,        // normalizeOnlineState 结果
   state: "idle",     // 顶部状态片
-  busy: false,       // 登录请求在途
+  busy: false,       // first-time enrollment request in flight
+  // Saved-credential link action in flight: "" | "connect" | "disconnect" | "forget".
+  // One flag keeps manual connect / temporary offline / forget-login mutually
+  // exclusive with each other and with the first-time login, so their
+  // full-state replies can never adopt out of order.
+  linkAction: "",
+  // Startup preference save in flight.
+  prefBusy: false,
+  // Failure copy for saved-credential actions (preference / connect / disconnect).
+  // Stored on state so a re-render does not treat it as a stale error and clear it.
+  linkError: "",
   error: "",         // 登录/连接错误
   poll: 0,
   agentBusy: false,  // 「邀请 AI 入席」请求在途
@@ -204,6 +215,12 @@ const ONLINE = {
   avatarPublish: { confirm: false, busy: false, error: "" },
 };
 
+/* Saved-credential link actions (startup preference / manual connect / offline)
+ * live in their own request-control module. initOnlineHub injects this page's
+ * single ONLINE state object plus its REST, state-adoption, render and poll
+ * hooks, so there is no top-level side effect during module evaluation. */
+let linkControl = null;
+
 /* ---------------- 状态与文案 ---------------- */
 
 function onlineCard() {
@@ -226,6 +243,13 @@ function showOnlineError(id, message) {
   if (!p) return;
   p.textContent = message || "";
   p.classList.toggle("hidden", !message);
+}
+
+/** Saved-credential action failures live on state; a re-render re-applies them
+ *  to #online-link-err, and the next action starts by clearing them. */
+function setOnlineLinkError(message) {
+  ONLINE.linkError = message || "";
+  showOnlineError("online-link-err", ONLINE.linkError);
 }
 
 /** 换服/登出时把会话态清干净：引用、@、草稿、阅读锚点都不能跨账号留下。 */
@@ -257,9 +281,11 @@ function resetOnlineChatState() {
 }
 
 function clearOnlineErrors() {
+  ONLINE.linkError = "";
   showOnlineError("online-url-err", "");
   showOnlineError("online-token-err", "");
   showOnlineError("online-login-err", "");
+  showOnlineError("online-link-err", "");
 }
 
 function roomTitle(room) {
@@ -410,7 +436,9 @@ function scheduleOnlinePoll({ catchUp = false } = {}) {
 
 function pollDelay() {
   const data = ONLINE.data;
-  if (data && !data.connected) return 6000;
+  // `active` means the connection task is running (possibly reconnecting):
+  // follow it faster so 「连接中」 turns into the lobby without a 6s stall.
+  if (!data || !data.connected) return data?.active ? 2000 : 6000;
   const room = data && (data.room || data.spectatorRoom);
   if (room) {
     // 对局中 3s 足够跟手；渲染层会做「未变化不重画」，慢一点不丢步。
@@ -1958,7 +1986,34 @@ function syncOnlineTab() {
     chip.classList.toggle("hidden", !online);
   }
   const prompt = $("online-connect-prompt");
-  if (prompt) prompt.classList.toggle("hidden", !!(ONLINE.data && ONLINE.data.connected));
+  if (prompt) {
+    const data = ONLINE.data;
+    const connected = !!(data && data.connected);
+    const registered = !!(data && data.configured);
+    const active = !!(data && data.active);
+    // Saved credentials but temporarily offline: hide members/rooms/chat and
+    // leave only the 「上线」 path. Unconfigured falls back to the enrollment card.
+    prompt.classList.toggle("hidden", connected);
+    const title = $("online-connect-title");
+    const note = $("online-connect-note");
+    const button = $("online-connect-open");
+    if (registered && !connected && active) {
+      if (title) title.textContent = "正在连接在线大厅";
+      if (note) note.textContent = "正在用已保存的登录连接；连上后就会显示成员、房间和聊天。要停下就打开右上角的「在线大厅」点「离线」。";
+      if (button) button.textContent = "连接中…";
+      if (button) button.disabled = true;
+    } else if (registered && !connected) {
+      if (title) title.textContent = "在线大厅暂时离线";
+      if (note) note.textContent = "登录还留着。点「上线」用已保存的登录重新连接；要改地址或启动设置，打开右上角的「在线大厅」。";
+      if (button) button.textContent = ONLINE.linkAction === "connect" ? "上线中…" : "上线大厅";
+      if (button) button.disabled = !!ONLINE.linkAction || !(data && data.writable);
+    } else {
+      if (title) title.textContent = "连上别人的机器，一起下棋打牌";
+      if (note) note.textContent = "在线大厅用一台独立服务器做裁判。填写服务器地址和登录令牌后就能看到在线玩家、开房和聊天；本机的棋桌不用登录。";
+      if (button) button.textContent = "打开连接设置";
+      if (button) button.disabled = false;
+    }
+  }
 }
 
 function initHubTabs() {
@@ -1978,6 +2033,14 @@ function initHubTabs() {
     });
   }
   $("online-connect-open")?.addEventListener("click", () => {
+    const data = ONLINE.data;
+    // Saved credentials but offline: the landing button is 「上线」, so connect
+    // without expanding the drawer. While `active` (already reconnecting) the
+    // button is disabled and the drawer's 「离线」 is the way out.
+    if (data && data.configured && !data.active && !data.connected) {
+      linkControl.connect();
+      return;
+    }
     const card = onlineCard();
     if (!card) return;
     card.open = true;
@@ -4060,9 +4123,11 @@ function renderOnline() {
   if (!card) return;
   const data = ONLINE.data;
   const context = JSON.stringify([
-    onlineSession, data?.configured, data?.connected, data?.writable, data?.base_url,
+    onlineSession, data?.configured, data?.connected, data?.active, data?.writable,
+    data?.autoLogin, data?.base_url,
     data?.profiles?.human?.identity_id, data?.profiles?.agent?.identity_id,
     !!data?.lobby, data?.room?.id, data?.spectatorRoom?.id,
+    ONLINE.linkAction, ONLINE.prefBusy,
   ]);
   if (ONLINE.lobbyMenu || ONLINE.lobbyMention) {
     // 普通大厅更新延迟重绘，保留浮层锚点；切房、断线等变化不能被浮层挡住。
@@ -4075,20 +4140,42 @@ function renderOnline() {
   }
   onlineRenderDeferred = false;
   renderedOnlineContext = context;
-  const state = ONLINE.busy ? "busy" : ONLINE.state;
-  card.dataset.state = state;
-  const label = $("online-state");
-  if (label) label.textContent = stateLabel(state);
-
   const connected = !!(data && data.connected);
-  // 已登记但此刻连不上：后端会一直自动重连，这时再显示登录表单只会换来 409
+  // Registered but offline: credentials stay, re-enrolling would only 409;
+  // offer 「上线」 only.
   const registered = !!(data && data.configured);
+  // active: connection task started (may be reconnecting); connected only means ready.
+  const active = !!(data && data.active);
+  const linkActive = active || connected;
   const writable = data ? data.writable : true;
-  const locked = ONLINE.busy || !writable;
+  const locked = ONLINE.busy || ONLINE.linkAction || ONLINE.prefBusy || !writable;
+  const connecting = !connected && active;
+  const state = ONLINE.busy || ONLINE.linkAction || connecting ? "busy" : ONLINE.state;
+  card.dataset.state = state;
+
+  const label = $("online-state");
+  if (label) {
+    // 「连接中」/「已离线」 only appear with saved credentials; never mix with
+    // a never-logged-in 「未连接」. A read-only deployment can still be connected:
+    // 「只读」 must not read as a normal 「已连接」.
+    label.textContent = connected
+      ? stateLabel(writable ? "ok" : "readonly")
+      : registered
+        ? connecting || ONLINE.linkAction === "connect" ? "· 连接中" : "· 已离线"
+        : stateLabel(state);
+  }
+
   const form = $("online-form");
   const body = $("online-body");
   if (form) form.classList.toggle("hidden", connected || registered);
   if (body) body.classList.toggle("hidden", !connected && !registered);
+
+  // The startup preference is filled from server state only; toggling never caches credentials locally.
+  const autoBox = $("online-auto-login");
+  if (autoBox) {
+    autoBox.checked = data ? data.autoLogin === true : false;
+    autoBox.disabled = locked || !data;
+  }
 
   // 地址：固定服务器时只读展示；否则回填上次的地址（不含任何凭据），令牌框永远空
   const urlInput = $("online-url");
@@ -4115,21 +4202,52 @@ function renderOnline() {
 
   const meta = $("online-meta");
   if (meta) {
+    // With saved credentials the connection state is explained by the landing note below,
+    // so the same sentence is not printed twice.
     meta.textContent = connected
       ? "已连上在线大厅。本机的棋桌和对局照常可用。"
       : registered
-        ? "已登记在线大厅，正在等服务器。本机的棋桌和对局照常可用。"
+        ? "本机的棋桌和对局照常可用。"
         : "连上后可以和别的机器的人同坐一桌；本机棋桌不用登录。";
   }
   const offlineNote = $("online-offline-note");
-  if (offlineNote) offlineNote.classList.toggle("hidden", connected || !registered);
+  if (offlineNote) {
+    offlineNote.classList.toggle("hidden", connected || !registered);
+    offlineNote.textContent = connecting
+      ? "正在用已保存的登录连接在线大厅；连上后就会出现成员、房间和聊天。"
+      : "登录已经保存，当前不在线。点「上线」用已保存的登录重新连接；本机的棋桌和对局照常可用。";
+  }
 
-  // 只读只留一条说明（就在表单顶部），不重复成红色错误
-  if (!ONLINE.busy && ONLINE.state !== "bad") {
+  // `active` (not connected) means the task started: offer 「离线」 to cancel even while reconnecting.
+  const connectNow = $("online-connect-now");
+  if (connectNow) {
+    connectNow.classList.toggle("hidden", !registered || linkActive);
+    connectNow.disabled = locked;
+    connectNow.textContent = ONLINE.linkAction === "connect" ? "上线中…" : "上线";
+  }
+  const disconnect = $("online-disconnect");
+  if (disconnect) {
+    disconnect.classList.toggle("hidden", !linkActive);
+    disconnect.disabled = locked;
+    disconnect.textContent = ONLINE.linkAction === "disconnect" ? "断开中…" : "离线";
+  }
+  // 忘记登录 participates in the same mutex: never let it run (or look runnable)
+  // while another full-state action is adopting.
+  const forget = $("online-forget");
+  if (forget) {
+    forget.disabled = locked;
+    forget.textContent = ONLINE.linkAction === "forget" ? "忘记中…" : "忘记登录";
+  }
+
+  // Keep one read-only explanation (outside the form / saved-login body), not a red error.
+  if (!ONLINE.busy && !ONLINE.linkAction && !ONLINE.prefBusy && ONLINE.state !== "bad") {
     showOnlineError("online-login-err", "");
   } else if (ONLINE.state === "bad" && ONLINE.error) {
     showOnlineError("online-login-err", ONLINE.error);
   }
+  // Saved-credential action failures stay on state: re-applying them here keeps
+  // the message visible after finally's re-render; the next action clears it.
+  if (!ONLINE.linkAction && !ONLINE.prefBusy) showOnlineError("online-link-err", ONLINE.linkError);
 
   const summary = $("online-summary");
   if (summary) {
@@ -4196,6 +4314,8 @@ async function onlineCommand(type, { room = "", payload } = {}) {
     ONLINE.lastCommandErrorCode = "";
     // 命令响应比任何在途 GET 都新：占一个更大的号，旧 GET 回来时会被丢弃。
     onlineLastCmdSeq = ++onlineReqSeq;
+    // Commands may return a non-state result (e.g. lobby chat ack): only a
+    // state-shaped reply is adopted; otherwise refresh from GET /online.
     const looksLikeState = data && typeof data === "object"
       && ["configured", "connected", "lobby", "profiles", "room"].some((key) => key in data);
     if (looksLikeState) {
@@ -4243,7 +4363,7 @@ function resetOnlineSession() {
 
 async function submitOnlineLogin(ev) {
   ev.preventDefault();
-  if (ONLINE.busy) return;
+  if (ONLINE.busy || ONLINE.linkAction || ONLINE.prefBusy) return;
   clearOnlineErrors();
 
   const urlInput = $("online-url");
@@ -4269,16 +4389,20 @@ async function submitOnlineLogin(ev) {
     return;
   }
 
+  // Default false: the body stays {url, token}; only a checked box adds the optional auto_login.
+  const autoLogin = $("online-auto-login")?.checked === true;
+
   ONLINE.busy = true;
   renderOnline();
   try {
-    const data = await hostApi("/online/login", {
+    const reply = await hostApi("/online/login", {
       method: "POST",
-      body: { url, token },
+      body: autoLogin ? { url, token, auto_login: true } : { url, token },
     });
     ONLINE.data = null;
     resetOnlineSession();
-    adoptOnline(data);
+    // Fixed contract: login returns the full state, including auto_login.
+    adoptOnline(reply);
     ONLINE.state = resolveState(ONLINE.data, "ok");
     ONLINE.error = "";
     toast("已登录在线大厅", "ok");
@@ -4296,14 +4420,29 @@ async function submitOnlineLogin(ev) {
 
 async function forgetOnline() {
   if (!ONLINE.data || !ONLINE.data.writable) return;
-  const ok = window.confirm("忘记后要重新输入令牌才能再登录；本机棋桌不受影响。确定忘记吗？");
+  // One full-state action at a time: connect / disconnect / the preference
+  // write / the first login all adopt whole /online snapshots, so their order
+  // must be total. The buttons are also disabled by the same flags.
+  if (ONLINE.busy || ONLINE.linkAction || ONLINE.prefBusy) return;
+  const ok = window.confirm("忘记登录会清掉这台机器保存的凭据（不是临时离线，启动时自动登录的勾选会保留），以后要重新输入令牌。确定忘记吗？");
   if (!ok) return;
+  ONLINE.linkAction = "forget";
+  renderOnline();
   try {
     const data = await hostApi("/online/logout", { method: "POST", body: {} });
+    // The logout reply is newer than any GET launched before it: claim the
+    // sequence so late reads cannot resurrect the logged-in state.
+    onlineLastCmdSeq = ++onlineReqSeq;
     clearTimers();
     ONLINE.data = null;
     resetOnlineSession();
-    if (data && typeof data === "object" && "configured" in data) adoptOnline(data);
+    // Fixed contract: logout returns the full state, which keeps auto_login.
+    if (data && typeof data === "object" && "configured" in data) {
+      const next = adoptOnline(data);
+      ONLINE.lastApplied = next && next.room
+        ? { roomId: next.room.id, version: next.room.version, seq: next.room.seq }
+        : null;
+    }
     ONLINE.state = "idle";
     ONLINE.error = "";
     ONLINE.agentInvited = "";
@@ -4314,10 +4453,12 @@ async function forgetOnline() {
     const tokenInput = $("online-token");
     if (tokenInput) tokenInput.value = "";
     toast("已忘记这台服务器的登录", "ok");
-    renderOnline();
-    scheduleOnlinePoll();
   } catch (err) {
     toast(onlineErrorText(err), "error");
+  } finally {
+    ONLINE.linkAction = "";
+    renderOnline();
+    scheduleOnlinePoll();
   }
   await loadOnline({ quiet: true });
 }
@@ -4331,12 +4472,39 @@ export function initOnlineHub() {
   if (card.dataset.bound === "1") return;
   card.dataset.bound = "1";
 
+  linkControl = createOnlineLinkControl({
+    state: ONLINE,
+    api: hostApi,
+    acceptState(reply) {
+      // A state reply is newer than any in-flight GET: claim a larger request
+      // sequence so the stale GET is dropped.
+      onlineLastCmdSeq = ++onlineReqSeq;
+      const next = adoptOnline(reply);
+      // Keep the applied-room frame in step with onlineCommand: without this,
+      // a disconnect/reconnect cycle could leave lastApplied pointing at a room
+      // version the next poll would (wrongly) discard as stale.
+      ONLINE.lastApplied = next && next.room
+        ? { roomId: next.room.id, version: next.room.version, seq: next.room.seq }
+        : null;
+      return next;
+    },
+    render: renderOnline,
+    schedulePoll: scheduleOnlinePoll,
+    toast,
+    errorText: onlineErrorText,
+    setLinkError: setOnlineLinkError,
+    showOnlineTab: () => showHubTab("online"),
+  });
+
   initHubTabs();
   initRoomDialogs();
   $("online-form").addEventListener("submit", submitOnlineLogin);
   $("online-forget").addEventListener("click", forgetOnline);
   $("online-refresh").addEventListener("click", () => loadOnline({ quiet: true }));
   $("online-hall-refresh")?.addEventListener("click", () => loadOnline({ quiet: true }));
+  $("online-auto-login")?.addEventListener("change", (e) => linkControl.saveAutoLogin(e.currentTarget.checked === true));
+  $("online-connect-now")?.addEventListener("click", () => linkControl.connect());
+  $("online-disconnect")?.addEventListener("click", () => linkControl.disconnect());
 
   $("online-token-eye").addEventListener("click", (e) => {
     const btn = e.currentTarget;

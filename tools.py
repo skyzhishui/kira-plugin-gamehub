@@ -1,7 +1,6 @@
-"""Chat-facing game tools: list / new / state / resign (KiraAI port).
+"""Chat-facing local game and online room tools (KiraAI port).
 
-Four plain coroutines are the whole global tool surface and ``main.py``
-decorates them with ``@register.tool``::
+``main.py`` registers the local and online tools with ``@register.tool``::
 
     game_list(plugin, event, **kwargs) -> str
     game_new(plugin, event, kind, mode=None, role=None, difficulty=None,
@@ -83,6 +82,8 @@ try:  # production: plugin package (``<plugin>.tools``)
     from .engine.match import SOURCE_CHAT
     from .modes import ROLE_TEAMMATE, bound_seat, role_of
     from .naming import host_agent_name
+    from .host.session import LOBBY_SID, ONLINE_ROOM_PREFIX, ONLINE_ROOM_SID
+    from .online import OnlineError
     from .room import resolve_seat_preset
     from .plan import (
         ai_seat_index,
@@ -97,6 +98,8 @@ except ImportError:  # standalone tests import this module as top-level
     from engine.match import SOURCE_CHAT
     from modes import ROLE_TEAMMATE, bound_seat, role_of
     from naming import host_agent_name
+    from host.session import LOBBY_SID, ONLINE_ROOM_PREFIX, ONLINE_ROOM_SID
+    from online import OnlineError
     from room import resolve_seat_preset
     from plan import ai_seat_index, normalize_plan_text, plan_move_count, plan_summary
     from targets import is_private_session
@@ -124,7 +127,37 @@ GAME_STATE_DESCRIPTION = (
     "请使用本回合绑定的 state_<对局ID> 视图。"
     "落子不在本工具里：行动回合须在回复末尾输出 play_<对局ID> 根控制标签，"
     "不使用旧的文本 MOVE 行；具体坐标规则与可用走法以结果中的游戏说明为准。"
+    "以上完整局面说明适用于本地对局。scope=online 查询自己（agent）的游戏房间状态，不含盘面；"
+    "scope=rooms 列出在线大厅房间与可加入状态。普通聊天默认查询本地，在线大厅或游戏房间聊天默认查询在线状态。"
 )
+
+_ONLINE_LOGIN = "尚未登录。"
+_ONLINE_STATUS = {
+    "waiting": "等待中", "starting": "开局中", "playing": "进行中",
+    "settled": "已结束", "archived": "已归档", "abandoned": "已解散",
+}
+
+ROOM_TOOL_SPECS = {
+    "create": (
+        "以自己的 agent 身份创建游戏房间。用户明确请你开在线游戏房间时使用；不代用户入席，登录在 WebUI 完成。",
+        {"kind": {"type": "string", "pattern": "^[a-z0-9_]{1,32}$",
+                  "description": "游戏标识，如 gomoku（五子棋）；可用 game_list 查看标识"}},
+    ),
+    "join": (
+        "以自己的 agent 身份加入指定游戏房间。用户请你去某个游戏房间时使用；不代用户入席。",
+        {"room_id": {"type": "string", "pattern": "^[a-z2-7]{16}$",
+                     "description": "房间 ID；可用 game_state(scope=rooms) 查看房间列表"}},
+    ),
+    "leave": (
+        "以 agent 身份退出自己当前等待中的游戏房间。用户请你离开未开局的房间时使用，不用于认输。",
+        {},
+    ),
+}
+
+
+def room_tool_params(op: str) -> dict[str, Any]:
+    props = ROOM_TOOL_SPECS[op][1]
+    return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
 
 # Bound turn view (``state_<match_id>``): a read-only snapshot scoped to the
 # grant that created this turn. Deliberately separate from
@@ -323,7 +356,7 @@ def _is_notice_event(event: Any) -> bool:
         message = None
     if message is None:
         messages = getattr(event, "messages", None) or ()
-        message = messages[-1] if messages else None
+        return any(getattr(item, "is_notice", False) for item in messages)
     return bool(getattr(message, "is_notice", False))
 
 
@@ -416,6 +449,15 @@ async def _bound_state_text(plugin: Any, bound: dict[str, Any], event: Any) -> s
     loader = getattr(rooms, "get_or_load", None)
     director = getattr(plugin, "_director", None)
     grant = director.grant_of(match_id) if director else None
+    if _event_sid(event) == ONLINE_ROOM_SID or getattr(grant, "session_id", None) == ONLINE_ROOM_SID:
+        try:
+            from .host.prompt import online_request_grant
+        except ImportError:
+            from host.prompt import online_request_grant
+
+        if (grant is None or online_request_grant(plugin, event) is not grant
+                or grant.key != bound.get("grant") or grant.seat != bound.get("seat")):
+            return "本局视角授权已结束，请等待下一次行动回合。"
     room = getattr(grant, "room", None) or (await loader(match_id) if callable(loader) else None)
     if room is None:
         return "通知回合绑定的对局不存在或已结束。"
@@ -458,7 +500,7 @@ async def game_list(plugin: Any, event: Any, **kwargs: Any) -> str:
         )
         lines.append(f"  走子写法：{game['move_help']}")
     lines.append("")
-    lines.append("开局用 game_new()；走子请在对局页面进行（聊天不代你落子）。")
+    lines.append("本地开局用 game_new()；开在线游戏房间用 game_room_create。走子请在对局页面进行（聊天不代你落子）。")
     return "\n".join(lines)
 
 
@@ -658,9 +700,19 @@ async def game_new(
 
 
 async def game_state(
-    plugin: Any, event: Any, match_id: str | None = None, **kwargs: Any
+    plugin: Any, event: Any, match_id: str | None = None, *, scope: str | None = None, **kwargs: Any
 ) -> str:
     """State of the current match (or of ``match_id``) from the caller's seat."""
+    if scope not in (None, "local", "online", "rooms"):
+        return "scope 只能是 local、online 或 rooms。"
+    sid = _event_sid(event)
+    online = scope in ("online", "rooms") or (scope is None and (sid == LOBBY_SID or sid.startswith(ONLINE_ROOM_PREFIX)))
+    if online and _is_notice_turn(event):
+        return _NOTICE_TURN_GAME_STATE_REPLY
+    if _stale_online_room(plugin, event):
+        return "该游戏房间会话已失效。"
+    if online:
+        return _online_state(plugin, list_rooms=scope == "rooms")
     bound = _bound_from_event(event)
     if bound is not None:
         return await _bound_state_text(plugin, bound, event)
@@ -683,6 +735,106 @@ async def game_state(
         return "你现在没有进行中的对局。可以用 game_new 开一局。"
     seat = _viewer_seat(room.match, actor)
     return _state_text(plugin, room.match, seat)
+
+
+def _online_inactive(state):
+    return "当前离线。" if state.get("configured") else _ONLINE_LOGIN
+
+
+def _stale_online_room(plugin, event):
+    sid = _event_sid(event)
+    if not sid.startswith(ONLINE_ROOM_PREFIX):
+        return False
+    try:
+        from .host.prompt import live_online_batch
+    except ImportError:
+        from host.prompt import live_online_batch
+    return sid != ONLINE_ROOM_SID or not live_online_batch(plugin, event)
+
+
+def _online_state(plugin, *, list_rooms):
+    link = getattr(plugin, "online_link", None)
+    if link is None:
+        return "在线大厅暂不可用。"
+    state = link.state(allow_write=False)
+    if not state.get("active"):
+        return _online_inactive(state)
+    if not list_rooms:
+        room = state.get("agent_room")
+        if not room:
+            if link.lobby_agent_scope() is None:
+                return "agent 尚未连接在线大厅，请稍后重试。"
+            return "当前没有可查询的 agent 游戏房间；可以用 game_state(scope=rooms) 查看游戏房间列表。"
+        status = _ONLINE_STATUS.get(room.get("status"), "状态未知")
+        return (f"agent 游戏房间：{room['id']}（{room['kind']}，{status}）"
+                f"\n{'你是房主' if room['owned'] else '你已入席'}。")
+    lobby = state.get("lobby")
+    if lobby is None:
+        return "在线大厅房间列表暂不可用，请稍后重试或在 GameHub WebUI 查看。"
+    rooms = lobby.get("rooms") or []
+    if not rooms:
+        return "在线大厅暂无房间。"
+    lines = ["在线大厅房间（可用 game_room_join 按 ID 入房）："]
+    for room in sorted(rooms, key=lambda room: not room["joinable"])[:30]:
+        status = _ONLINE_STATUS.get(room.get("status"), "状态未知")
+        admission = "可加入" if room["joinable"] else "不可加入"
+        lines.append(f"- {room['room_id']}：{room['kind']}（{status}，{admission}）")
+    if len(rooms) > 30:
+        lines.append(f"共 {len(rooms)} 个房间，其余请在 GameHub WebUI 查看。")
+    return "\n".join(lines)
+
+
+async def game_room_control(plugin, event, op, args):
+    tool = f"game_room_{op}"
+    if _is_notice_turn(event):
+        return f"当前是行动通知回合，{tool} 不可用；请只处理本局行动。"
+    if _stale_online_room(plugin, event):
+        return "该游戏房间会话已失效。"
+    if args.keys() != ROOM_TOOL_SPECS[op][1].keys():
+        return "游戏房间参数不正确，请检查工具要求。"
+    link = getattr(plugin, "online_link", None)
+    if link is None:
+        return "在线大厅暂不可用。"
+    request = {"op": op}
+    if op == "create":
+        request["payload"] = {"kind": args["kind"]}
+        success = "已创建"
+    elif op == "join":
+        request["room"] = args["room_id"]
+        success = "已加入"
+    else:
+        state = link.state(allow_write=False)
+        if not state.get("active"):
+            return _online_inactive(state)
+        if link.lobby_agent_scope() is None:
+            return "agent 尚未连接在线大厅，请稍后重试。"
+        room = state.get("agent_room")
+        if room is None or room.get("status") not in ("waiting", "starting"):
+            return "当前没有可退出的等待中 agent 游戏房间。"
+        request["room"] = room["id"]
+        success = "已退出"
+    try:
+        result = await link.control_agent(request)
+    except OnlineError as exc:
+        if exc.code == "not_configured":
+            return _online_inactive(link.state(allow_write=False))
+        if exc.code == "unauthorized":
+            return _ONLINE_LOGIN
+        if exc.code == "already_in_room":
+            room = f"（{exc.room_id}）" if exc.room_id else ""
+            return f"本机已有游戏房间{room}，请先结束或退出原房间。"
+        detail = {
+            "installation_seated": "本机已有另一身份在该房间入席，不能再占一席。",
+            "invalid_request": "房间参数不正确，请检查游戏标识或房间 ID。",
+            "invalid_kind": "线上服务不支持该游戏。",
+            "room_not_found": "找不到该游戏房间。",
+            "room_full": "房间已满。",
+            "room_not_joinable": "当前房间状态不允许此操作。",
+            "not_in_room": "agent 不在该游戏房间。",
+            "not_connected": "agent 尚未连接在线大厅，请稍后重试。",
+        }.get(exc.code, "在线大厅暂时无法完成该操作，请在 GameHub WebUI 查看。")
+        return f"游戏房间操作失败：{detail}"
+    return f"{success}游戏房间：{result['room_id']}（agent 身份）。"
 
 
 _NOTICE_TURN_GAME_STATE_REPLY = (
@@ -807,9 +959,11 @@ __all__ = [
     "MATCH_PAGE_PATH",
     "NOTICE_ACTOR",
     "PLUGIN_ID",
+    "ROOM_TOOL_SPECS",
     "TURN_KEY",
     "game_list",
     "game_new",
     "game_resign",
     "game_state",
+    "room_tool_params",
 ]

@@ -49,6 +49,9 @@ function harness(initial) {
     lobbyComposer = () => document.createElement("input");
     ({ ONLINE, bind: initOnlineHub });`, {
     ...online, window, navigator, document, hostApi: read, location: { origin: "https://test.invalid" },
+    // This harness exercises polling/catch-up; link control has its own tests.
+    createOnlineLinkControl: () => ({ saveAutoLogin() {}, connect() {}, disconnect() {} }),
+    toast: () => {},
     setTimeout(fn, delay) { timers.set(++timerId, { fn, at: now + delay }); return timerId; },
     clearTimeout: (id) => timers.delete(id), Date: { now: () => now },
     paint: (column) => { rows = column.children[1].children[0].children.filter((n) => n.dataset.msgId); },

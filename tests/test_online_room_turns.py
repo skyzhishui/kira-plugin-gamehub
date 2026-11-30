@@ -11,6 +11,7 @@ import pytest
 from director import TurnDirector
 from engine import games
 from engine.types import CreateContext
+from host.session import ONLINE_ROOM_GROUP, ONLINE_ROOM_SID, ensure_online_room_session
 from online_room import OnlineRooms, room_session_id
 
 
@@ -29,12 +30,19 @@ class Link:
     def __init__(self, room):
         self.room, self.writes = room, []
         self.lifecycle = None
+        self.generation = "agent-1"
 
     def role_view(self, kind):
         return self.room
 
     def agent_room(self):
         return self.lifecycle
+
+    def agent_room_chat_scope(self, room):
+        return self.generation if self.room and self.room["room_id"] == room else None
+
+    def room_chat_scope(self, room):
+        return None
 
     def agent_move_mode(self, room):
         return "delegate" if room.get("delegate") else "own"
@@ -71,6 +79,7 @@ async def test_online_uses_shared_director_and_independent_session(delegate):
         await asyncio.sleep(0)
         grant = director.grant_of(data["room_id"])
         assert grant.session_id == room_session_id(data["room_id"])
+        assert grant.session_id == ONLINE_ROOM_SID and grant.shared_session
         assert grant.kind == ("delegated_human" if delegate else "nori_turn")
         from context import build_game_state_context
         block = build_game_state_context(plugin, grant.session_id, match_id=grant.match_id)
@@ -89,19 +98,17 @@ async def test_online_uses_shared_director_and_independent_session(delegate):
 
 @pytest.mark.asyncio
 async def test_notice_enters_online_session_with_shared_play_surface():
-    from core.chat.session import Session
     from host.session import adapter_info
     from host.notices import send_notice
     from host.group_chat import route_group_message
 
     data = snapshot()
     sid = room_session_id(data["room_id"])
-    session = Session(adapter_name="gamehub", session_type="gm", session_id="onlineroom-" + data["room_id"])
     link = Link(data)
     link.agent_room_chat_scope = lambda room: "connection-1"
     link.room_chat_scope = lambda room: None
     plugin = SimpleNamespace(online_link=link, settings=SimpleNamespace(), ctx=SimpleNamespace(
-        session_mgr=SimpleNamespace(resolve_session=lambda _: session), publish_notice=AsyncMock(),
+        session_mgr=SimpleNamespace(resolve_session=AsyncMock()), publish_notice=AsyncMock(),
         adapter_mgr=SimpleNamespace(get_adapter=lambda _: SimpleNamespace(info=adapter_info())),
         event_bus=SimpleNamespace(publish=AsyncMock())))
     from host.remote_chat import OnlineChat, remote_scope
@@ -110,8 +117,67 @@ async def test_notice_enters_online_session_with_shared_play_surface():
     event = plugin.ctx.event_bus.publish.await_args.args[0]
     assert str(event.session) == sid
     assert event.is_notice and remote_scope(event).room == data["room_id"]
+    assert event.message.group.group_id == ONLINE_ROOM_GROUP
+    plugin.ctx.session_mgr.resolve_session.assert_not_awaited()
     await route_group_message(plugin, event)
     assert event.process_strategy == "flush"
+
+
+@pytest.mark.asyncio
+async def test_room_session_provisioning_is_single_flight_and_retries_failure():
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def provision(*args, **kwargs):
+        entered.set()
+        await release.wait()
+
+    save = AsyncMock(side_effect=RuntimeError("database unavailable"))
+    plugin = SimpleNamespace(ctx=SimpleNamespace(db=SimpleNamespace(save_chat_session=save)))
+    with pytest.raises(RuntimeError):
+        await ensure_online_room_session(plugin)
+    save.side_effect = provision
+    first = asyncio.create_task(ensure_online_room_session(plugin))
+    await entered.wait()
+    second = asyncio.create_task(ensure_online_room_session(plugin))
+    release.set()
+    assert await asyncio.gather(first, second) == [ONLINE_ROOM_SID, ONLINE_ROOM_SID]
+    assert await ensure_online_room_session(plugin) == ONLINE_ROOM_SID
+    assert [call.args[0] for call in save.await_args_list] == [ONLINE_ROOM_SID] * 2
+
+
+@pytest.mark.asyncio
+async def test_room_reconnect_and_switch_revoke_old_grants_without_reprovisioning():
+    data = snapshot()
+    save = AsyncMock()
+    plugin = SimpleNamespace(stopping=False, settings=SimpleNamespace(), rooms=None,
+                             ctx=SimpleNamespace(db=SimpleNamespace(save_chat_session=save)))
+    director = plugin._director = TurnDirector(plugin)
+    director._run_turn = AsyncMock()
+    link = Link(data)
+    online = OnlineRooms(plugin, link)
+    try:
+        await online._receive(data)
+        old = director.grant_of(data["room_id"])
+        link.generation = "reconnected"
+        assert not (await old.room.turn_snapshot(old.seat))["active"]
+        await online._receive(data)
+        reconnected = director.grant_of(data["room_id"])
+        assert reconnected.key != old.key
+        assert not (await director.submit_play(old.match_id, old.key, "H8")).ok
+        link.room = other = {**data, "room_id": "b" * 16}
+        await online._receive(other)
+        await online._receive(data)  # A queued stale frame must not reclaim the slot.
+        assert list(online.rooms) == [other["room_id"]]
+        assert not (await reconnected.room.turn_snapshot(old.seat))["active"]
+        assert director.grant_of(other["room_id"]).session_id == old.session_id == ONLINE_ROOM_SID
+        link.room = None
+        await online._receive(None)
+        assert online.rooms == {} and online._seen == {}
+        save.assert_awaited_once()
+        assert not link.writes
+    finally:
+        await online.close()
+        await director.stop()
 
 
 def waiting(status="waiting"):

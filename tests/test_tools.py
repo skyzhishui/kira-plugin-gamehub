@@ -472,11 +472,12 @@ async def test_resign_by_id_refuses_a_teammate_match_before_resigning():
 # ----------------------------------------------------------------------
 #  Tool surface
 # ----------------------------------------------------------------------
-def test_module_exposes_exactly_four_chat_tools():
-    """The global surface stays four read/lifecycle functions.
+def test_module_exposes_local_chat_tool_functions():
+    """The global module exports the four local read/lifecycle functions.
 
     Moves ride the ``play_<match>`` tag and plans are data-only (deferred),
     so no ``game_move`` / ``play`` / ``game_plan`` tool may reappear.
+    Kira registers the online wrappers in main.py, not through this export list.
     """
     assert callable(tools_module.game_list)
     names = [name for name in tools_module.__all__ if name.startswith("game_")]

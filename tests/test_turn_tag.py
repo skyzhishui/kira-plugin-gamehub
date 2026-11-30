@@ -181,7 +181,7 @@ async def test_online_play_keeps_normal_reply_delivery_and_removes_control_tag()
     line = _Chain("这一手我来了")
     actions = [_TagAction(play_tool_name(grant.match_id), "H8"), line]
     result = await submit_play_from_actions(plugin, director, grant, actions,
-                                           "gamehub:gm:onlineroom-aaaaaaaaaaaaaaaa", event)
+                                            "gamehub:gm:onlineroom-shared", event)
     assert result is True and not event.stopped
     assert actions == [line]
     assert director.calls == [(grant.match_id, grant.key, "H8", None, False)]

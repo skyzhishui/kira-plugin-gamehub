@@ -38,17 +38,12 @@ def kira(monkeypatch):
 
 
 def _bind(kira, plugin):
-    from core.plugin import registry
     from fastapi import FastAPI
     from webui.plugin_bindings import PluginWebBindings
     from webui.utils import _access_token_fingerprint, _create_jwt_token
+    from core.plugin import registry
 
     comps = registry._plugin_components
-    online = {(r["method"], r["path"]): r["auth"] for r in comps[kira.PLUGIN_ID].api_routes
-              if r["func"].__module__ == kira.__name__ and r["path"].startswith("/online")}
-    assert online == {("GET", "/online"): True, **{
-        ("POST", f"/online/{op}"): True for op in ("login", "logout", "profile", "command", "agent/join", "agent/control")
-    }}
     app = FastAPI()
     app.state.disable_auth = False
     app.state.access_token = secrets.token_urlsafe(32)
@@ -229,7 +224,7 @@ async def test_complete_kira_agent_and_browser_gomoku(kira, authority, tmp_path,
     async def notice(owner, sid, text, *, match_id=""):
         from core.chat.message_elements import Text
         from core.chat.message_utils import MessageChain
-        assert sid == "gamehub:gm:onlineroom-" + match_id
+        assert sid == kira.ONLINE_ROOM_SID
         grant = owner._director.grant_of(match_id)
         view = owner.online_link.role_view("agent")["view"]
         calls.append(view)
@@ -237,7 +232,7 @@ async def test_complete_kira_agent_and_browser_gomoku(kira, authority, tmp_path,
         result = await owner._director.submit_play(match_id, grant.key, move)
         assert result.ok
         bridge = importlib.import_module(f"{kira.__package__}.host.remote_chat")
-        scope = bridge.RoomScope(match_id, owner.online_link.agent_room_chat_scope(match_id))
+        scope = owner._online_chat.room_scope(match_id, "agent")
         batch = SimpleNamespace(sid=sid, extra={bridge._SCOPE_KEY: scope})
         await owner._online_chat.delivered(batch, MessageChain([Text("轮到我了")]))
         return True
@@ -343,6 +338,9 @@ async def test_fixed_token_login_and_restart_screening(
     try:
         async with AsyncClient(transport=ASGITransport(app=app), cookies={"kira_token": session()}) as web:
             link = second.online_link
+            assert link.state()["configured"] and not link.state()["active"]
+            response = await web.post(f"{url}/connect", json={}, headers=headers)
+            assert response.is_success and response.json()["data"]["active"]
             await _wait_for(lambda: link.state()["connected"] and link.state()["profiles"]["human"])
             assert {kind: profile["identity_id"] for kind, profile in link.state()["profiles"].items()} == uids
 

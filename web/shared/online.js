@@ -1692,6 +1692,12 @@ export function normalizeOnlineStateNori(raw) {
     configured: data.configured === true,
     connected,
     writable,
+    // `active` 是连接任务已启动（可能正在重连）；`connected` 只是已就绪。
+    // 两者都不代表「已保存凭据」——那是 configured。
+    active: data.active === true,
+    // 启动时自动登录是「已保存凭据」的偏好，不是当前连接状态：临时离线时它仍然为真。
+    // 旧后端没有这个字段时按 false 处理（不在启动时隐式联网）。
+    autoLogin: data.auto_login === true,
     base_url: redactServerUrl(data.base_url || ""),
     profiles: normalizeProfiles(data.profiles),
     lobby,
@@ -1737,6 +1743,10 @@ export function normalizeOnlineStateKira(raw) {
     configured: data.configured === true,
     connected,
     writable,
+    // 与 Nori 同口径：active=连接任务已启动，connected=已就绪。
+    active: data.active === true,
+    // 与 Nori 同口径：只归一已存凭据的启动偏好，旧后端缺席按 false。
+    autoLogin: data.auto_login === true,
     base_url: redactServerUrl(data.base_url || ""),
     server_url: fixedServerUrl(data),
     profiles: normalizeProfiles(data.profiles),

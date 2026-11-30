@@ -4191,6 +4191,34 @@ html.dark .aero-frost rect { opacity: .12; }
 .online[data-state="idle"] .id-dot { background: var(--sky-light); animation: none; }
 
 .online-warn { color: var(--warn); }
+
+/* Startup preference: one checkbox + one note inside the login card, shown
+   before login and while credentials are saved. The checkbox must override
+   the full-width / 34px rule that .identity input applies to text fields. */
+.online-pref {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  background: var(--sky-pale);
+}
+.online-pref .online-toggle { font-size: 12px; color: var(--ink); }
+.online-pref .identity-note { margin: 0; }
+.identity .online-pref input[type="checkbox"] {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border-radius: 3px;
+  background: transparent;
+  box-shadow: none;
+  accent-color: var(--pink);
+}
+
 .online-fixed { color: var(--sky-dark); }
 #online-form { display: flex; flex-direction: column; gap: 8px; }
 #online-form .id-field { margin: 2px 0 0; }

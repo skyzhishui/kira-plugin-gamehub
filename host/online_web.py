@@ -80,7 +80,8 @@ class OnlineWeb:
         # A no-auth sentinel must not see a previously configured account.
         link = self._plugin.online_link if getattr(request.app.state, "disable_auth", True) is False else None
         return _response(link.state(allow_write=_can_write(request)) if link is not None else {
-            "configured": False, "connected": False, "writable": False, "base_url": None,
+            "configured": False, "active": False, "auto_login": False, "connected": False,
+            "writable": False, "base_url": None,
             "profiles": {"human": None, "agent": None}, "lobby": None, "room": None, "installation_seated_rooms": [],
         })
 
@@ -92,11 +93,23 @@ class OnlineWeb:
             if link is None:
                 raise OnlineError("online_unavailable", 503)
             body = await _body(request)
-            if operation == "login" and body.keys() == {"url", "token"}:
+            if operation == "login" and {"url", "token"} <= body.keys() <= {"url", "token", "auto_login"}:
+                options = {}
+                if "auto_login" in body:
+                    if type(body["auto_login"]) is not bool:
+                        raise OnlineError("invalid_request")
+                    options["auto_login"] = body["auto_login"]
                 await link.login(body["url"], body["token"], displays={
                     kind: await self._plugin.api.online_local_display(kind) for kind in ("human", "agent")
-                })
+                }, **options)
                 await link.wait_connected()
+            elif operation == "preferences" and body.keys() == {"auto_login"}:
+                await link.set_auto_login(body["auto_login"])
+            elif operation == "connect" and not body:
+                await link.connect()
+                await link.wait_connected()
+            elif operation == "disconnect" and not body:
+                await link.disconnect()
             elif operation == "logout" and not body:
                 await link.logout()
             elif operation == "profile" and body.keys() == {"kind", "display"}:
@@ -122,7 +135,7 @@ class OnlineWeb:
                 room_chat = command == "room.chat" and isinstance(room, str)
                 if room_chat and (terminal := link.terminal_chat_scope(room)) is not None:
                     return _response(await self._plugin._online_chat.terminal(link, room, terminal, payload, body.get("rid")))
-                scope = link.room_chat_scope(room) if room_chat else None
+                scope = self._plugin._online_chat.room_scope(room, "human") if room_chat else None
                 if command == "lobby.chat":
                     return _response(await link.command(command, room=room, payload=payload, rid=body.get("rid"),
                                                         local_lobby_chat=True))

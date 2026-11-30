@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 from aiohttp import WSMsgType
 
-from online import EgressPolicy, OnlineLink, _read_resume
+from online import EgressPolicy, OnlineLink, _read_resume, _write_local_json
 
 ROOM = "a" * 16
 HUMAN = "id_" + "h" * 22
@@ -129,12 +129,14 @@ async def wait_for(check, timeout=5):
     return await asyncio.wait_for(_wait(), timeout)
 
 
-def start_link(tmp_path, monkeypatch, resume, sockets):
+def start_link(tmp_path, monkeypatch, resume, sockets, *, auto_login=True):
     from online import _Install
 
     install = _Install("https://authority.example", "install:" + "i" * 22,
                        {"human": HUMAN, "agent": AGENT}, "ghn_" + "n" * 43)
     install.persist(tmp_path / "online-install.json")
+    if auto_login:
+        _write_local_json(tmp_path / "online-preferences.json", {"auto_login": True})
     (tmp_path / "online-resume.json").write_text(json.dumps(resume), encoding="utf-8")
     link = OnlineLink(tmp_path, EgressPolicy(dev_loopback=True))
     transport = FakeTransport(sockets)
@@ -153,15 +155,20 @@ async def activate(link, transport):
 
 
 @pytest.mark.asyncio
-async def test_restart_resubscribes_rooms_and_delegation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("auto_login", [True, False])
+async def test_restart_resubscribes_rooms_and_delegation(tmp_path, monkeypatch, auto_login):
     human = FakeSocket(HUMAN, [welcome(HUMAN), lobby_state(), player_view(delegate=True)])
     agent = FakeSocket(AGENT, [welcome(AGENT), player_view(delegate=True)])
     link, transport = start_link(tmp_path, monkeypatch,
                                   {"rooms": {"human": ROOM, "agent": ROOM},
                                    "delegation": [ROOM, 0, 7]},
-                                  {"human": human, "agent": agent})
+                                  {"human": human, "agent": agent}, auto_login=auto_login)
     try:
-        await activate(link, transport)
+        await link.start()
+        if not auto_login:
+            assert not link.state()["active"]
+            await link.connect()
+        link._transport = transport
         for socket in (human, agent):
             await wait_for(lambda s=socket: any(f["type"] == "room.subscribe" and f.get("room") == ROOM
                                                 for f in s.sent))
@@ -176,6 +183,49 @@ async def test_restart_resubscribes_rooms_and_delegation(tmp_path, monkeypatch):
     finally:
         await link.close()
     assert (tmp_path / "online-resume.json").is_file()
+
+
+async def test_manual_reconnect_keeps_resume_intent_after_a_write_failure(tmp_path, monkeypatch):
+    human = FakeSocket(HUMAN, [welcome(HUMAN), lobby_state()])
+    agent = FakeSocket(AGENT, [welcome(AGENT)])
+    human2 = FakeSocket(HUMAN, [welcome(HUMAN), lobby_state(), player_view()])
+    agent2 = FakeSocket(AGENT, [welcome(AGENT)])
+    link, transport = start_link(tmp_path, monkeypatch, {},
+                                 {"human": [human, human2], "agent": [agent, agent2]})
+    events = []
+    link.subscribe_room("human", events.append)
+
+    def fail_write(*args, **kwargs):
+        raise OSError("resume write failed")
+
+    try:
+        await activate(link, transport)
+        for kind in ("human", "agent"):
+            await link.wait_connected(kind=kind)
+        old_role = link._roles["human"]
+        old_generation = old_role.lobby_generation
+        assert old_generation is not None
+        old_role.room_id = ROOM
+        link._set_room(old_role, {"room_id": ROOM})
+        with monkeypatch.context() as patch:
+            patch.setattr("online.tempfile.mkstemp", fail_write)
+            link._remember_resume()
+        assert _read_resume(tmp_path / "online-resume.json") == {}
+
+        events.clear()
+        await link.disconnect()
+        # The real reader's finally has also run when disconnect returns.
+        assert old_role.task.done() and old_role.lobby_generation is None and human.closed
+        assert events == [None]
+        await link.connect()
+        link._transport = transport
+        await wait_for(lambda: link.role_view("human"))
+        new_generation = link._roles["human"].lobby_generation
+        assert new_generation and new_generation != old_generation
+        assert not link.lobby_ingress_live("human", old_generation)
+        assert any(frame["type"] == "room.subscribe" and frame["room"] == ROOM for frame in human2.sent)
+    finally:
+        await link.close()
 
 
 @pytest.mark.asyncio

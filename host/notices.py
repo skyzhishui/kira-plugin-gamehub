@@ -14,7 +14,7 @@ from __future__ import annotations
 import inspect
 from typing import Any
 
-from .session import GAME_SID
+from .session import GAME_SID, ONLINE_ROOM_GROUP, ONLINE_ROOM_SID
 
 try:  # production: KiraAI host logging (AGENTS.md)
     from core.plugin import logger
@@ -74,7 +74,26 @@ async def send_notice(plugin: Any, sid: str, text: str, *, match_id: str = "") -
         logger.warning("send_notice: empty session or text (sid=%r)", sid)
         return False
 
+    scope = grant = None
+    if sid == ONLINE_ROOM_SID:
+        bridge = getattr(plugin, "_online_chat", None)
+        scope = bridge.room_scope(match_id, "agent") if bridge is not None and match_id else None
+        director = getattr(plugin, "_director", None)
+        grant = director.grant_of(match_id) if director is not None else None
+        if scope is None or (director is not None and (grant is None or grant.session_id != sid
+                            or grant.state != "active" or not grant.room.turn_is_current())):
+            return False
+
     ctx = getattr(plugin, "ctx", None)
+    if scope is not None:
+        # The fixed session was already provisioned by the turn receiver.
+        # Building the native event does not require another session lookup.
+        try:
+            await _publish_game_notice(plugin, body, None, match_id, scope=scope, grant=grant)
+        except Exception:
+            logger.warning("send_notice: publish failed for %r", sid, exc_info=True)
+            return False
+        return True
     session_mgr = getattr(ctx, "session_mgr", None)
     publish = getattr(ctx, "publish_notice", None)
     resolver = getattr(session_mgr, "resolve_session", None)
@@ -92,7 +111,7 @@ async def send_notice(plugin: Any, sid: str, text: str, *, match_id: str = "") -
 
     try:
         chain = MessageChain([Text(body)])
-        if match_id and (sid == GAME_SID or sid.startswith("gamehub:gm:onlineroom-")):
+        if match_id and sid == GAME_SID:
             await _publish_game_notice(plugin, body, session, match_id)
         else:
             await publish(session, chain, is_mentioned=True)
@@ -103,7 +122,7 @@ async def send_notice(plugin: Any, sid: str, text: str, *, match_id: str = "") -
     return True
 
 
-async def _publish_game_notice(plugin: Any, body: str, session: Any, match_id: str) -> None:
+async def _publish_game_notice(plugin: Any, body: str, session: Any, match_id: str, *, scope=None, grant=None) -> None:
     """Publish a game-session notice with ``extra["match_id"]`` (host-only path).
 
     Mirrors ``ctx.publish_notice`` for the internal adapter, but keeps the
@@ -111,14 +130,14 @@ async def _publish_game_notice(plugin: Any, body: str, session: Any, match_id: s
     """
     from .group_chat import build_notice_event
 
-    event = await build_notice_event(plugin, body, match_id=match_id)
-    if str(session).startswith("gamehub:gm:onlineroom-"):
-        from .remote_chat import RoomScope, _SCOPE_KEY
+    event = await build_notice_event(plugin, body, match_id=match_id,
+                                     group_id=ONLINE_ROOM_GROUP if scope is not None else "room")
+    if scope is not None:
+        from .remote_chat import ONLINE_NOTICE_GRANT_KEY, _SCOPE_KEY
 
-        link = plugin.online_link
-        generation = link.agent_room_chat_scope(match_id) or link.room_chat_scope(match_id)
-        event.message.group.group_id = "onlineroom-" + match_id
-        event.supported_elements = ["text", "at", "reply", "img", "record", "sticker"]
-        event.extra[_SCOPE_KEY] = RoomScope(match_id, generation)
-    event.session = session
+        event.extra[_SCOPE_KEY] = scope
+        if grant is not None:
+            event.extra[ONLINE_NOTICE_GRANT_KEY] = grant.key
+    if session is not None:
+        event.session = session
     await plugin.ctx.event_bus.publish(event)

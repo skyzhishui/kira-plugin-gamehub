@@ -6,7 +6,7 @@ import time
 import uuid
 from typing import Any
 
-from .session import GAME_SID
+from .session import GAME_SID, ONLINE_ROOM_GROUP, ONLINE_ROOM_SID
 
 
 def _build_event(
@@ -31,13 +31,14 @@ def _build_event(
         raise RuntimeError("Game Hub adapter is unavailable")
     now = int(time.time())
     supported = (["text", "at", "reply", "img", "record", "sticker"]
-                 if group_id == "lobby" or group_id.startswith("onlineroom-") else ["text"])
+                 if group_id in ("lobby", ONLINE_ROOM_GROUP) else ["text"])
     return KiraMessageEvent(
         adapter=adapter.info, supported_elements=supported, timestamp=now,
         message=KiraIMMessage(
             message_id=message_id or uuid.uuid4().hex, self_id=self_id, timestamp=now,
             sender=User(user_id=uid, nickname=name),
-            group=Group(group_id=group_id, group_name="游戏大厅" if group_id == "lobby" else "游戏房间"),
+            group=Group(group_id=group_id, group_name={"lobby": "游戏大厅", ONLINE_ROOM_GROUP: "在线游戏房间"}
+                        .get(group_id, "游戏房间")),
             chain=MessageChain([Text(text), *(references or ())]),
             is_notice=is_notice,
             is_mentioned=mentioned if mentioned is not None else is_notice or role == "player",
@@ -55,7 +56,7 @@ async def _buffer_event(plugin, event) -> None:
             buffer.pop(buffer.get_length() - 100)
 
 
-async def build_notice_event(plugin, text: str, *, match_id: str = ""):
+async def build_notice_event(plugin, text: str, *, match_id: str = "", group_id: str = "room"):
     """Build a notice for the shared game session, carrying its match in ``extra``.
 
     Mirrors ``ctx.publish_notice`` (system sender, mentioned, notice flag) but
@@ -63,7 +64,7 @@ async def build_notice_event(plugin, text: str, *, match_id: str = ""):
     """
     return _build_event(
         plugin, "unknown", "system", text, role="notice",
-        match_id=match_id, is_notice=True,
+        match_id=match_id, is_notice=True, group_id=group_id,
     )
 
 
@@ -152,34 +153,45 @@ async def route_group_message(plugin, event):
     own batches.
     """
     sid = str(event.session)
-    online = sid.startswith("gamehub:gm:onlineroom-")
+    online = sid == ONLINE_ROOM_SID
     if sid != GAME_SID and not online:
         return
     extra = event.extra or {}
     from .remote_chat import remote_scope
 
     scope = remote_scope(event)
-    if scope is not None:
-        if online and event.is_notice:
-            bridge = getattr(plugin, "_online_chat", None)
-            if bridge is not None and bridge.is_live(scope):
-                event.flush(force=True, filter_fn=lambda item: remote_scope(item) == scope)
-            else:
-                event.stop()
+    if online:
+        bridge = getattr(plugin, "_online_chat", None)
+        if scope is None or bridge is None or not bridge.is_live(scope):
+            event.stop()
             return
         message = event.message
         sender = getattr(message.sender, "user_id", None)
-        if (extra.get("gamehub_role") != "player" or event.is_notice
-                or not sender or sender == message.self_id):
+        notice = event.is_notice and scope.source == "agent"
+        if not notice and (event.is_notice or extra.get("gamehub_role") != "player"
+                           or not sender or sender == message.self_id):
+            event.stop()
             return
-        bridge = getattr(plugin, "_online_chat", None)
-        # Before and after play, leave replies to the stock lobby-style gate.
-        # Only a playing game partner force-flushes, and only its own scope.
-        if bridge is None or not bridge.is_live(scope):
-            return
-        if not bridge.room_playing(scope):
-            return
-        event.flush(force=True, filter_fn=lambda item: remote_scope(item) == scope)
+        owner = scope.owner_key()
+
+        def same_owner(item):
+            previous = remote_scope(item)
+            return previous is not None and previous.owner_key() == owner
+
+        # The stock waiting/terminal debounce flush is unfiltered, so remove
+        # obsolete entries before it sees the shared session's buffer.
+        if callable(getattr(plugin.ctx, "get_buffer", None)):
+            buffer = plugin.ctx.get_buffer(sid)
+            async with buffer.lock:
+                if not bridge.is_live(scope):
+                    event.stop()
+                    return
+                buffer.flush(filter_fn=lambda item: not same_owner(item))
+        if notice or bridge.room_playing(scope):
+            event.flush(force=True, filter_fn=same_owner)
+        return
+    if scope is not None:
+        event.stop()
         return
 
     # Explicit local match-page lines and diagnostic notices retain the
