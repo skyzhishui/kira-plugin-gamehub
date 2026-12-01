@@ -77,7 +77,7 @@ import {
   stateLabel,
   waitingReadiness,
 } from "./shared/online-core.js?v=k43";
-import { createOnlineLinkControl } from "./online-link-control.js?v=k1";
+import { createOnlineLinkControl } from "./online-link-control.js?v=k2";
 
 const $ = (id) => document.getElementById(id);
 

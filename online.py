@@ -630,6 +630,9 @@ class OnlineLink:
         self._fixed_fingerprint: tuple[int, bytes] | None = None
         self._control: dict | None = None
         self._control_revision = 0
+        self._driver_wanted: dict[str, tuple[tuple[str, int, int], bool]] = {}
+        self._driver_active: set[str] = set()
+        self._driver_tasks: set[asyncio.Task] = set()
         self._takeover_fence: tuple[str, int, int] | None = None
         self._pair_tasks: dict[str, asyncio.Task] = {}
         self._resume: dict | None = None
@@ -849,8 +852,10 @@ class OnlineLink:
         self._control_revision += 1
         tasks = [role.task for role in roles.values() if role.task is not None] + list(self._pair_tasks.values())
         self._pair_tasks.clear()
-        driver_tasks = list(getattr(self, "_driver_tasks", set()))
+        driver_tasks = list(self._driver_tasks)
         self._driver_tasks = set()
+        self._driver_wanted.clear()
+        self._driver_active.clear()
         tasks.extend(driver_tasks)
         for task in tasks:
             task.cancel()
@@ -1217,28 +1222,48 @@ class OnlineLink:
     def _publish_driver(self, room: str, binding: tuple[str, int, int], driving: bool) -> None:
         """Publish who acts for this seat (display hint, best effort).
 
-        The authority still authorizes by chair ownership / the paired agent;
-        the local toggle must not fail when the announcement cannot be sent.
+        The human's own socket carries every change, so a rapid on→off cannot
+        be reordered across two connections; a per-room serial loop coalesces
+        intermediate toggles and always sends the last desired state last. The
+        authority still resolves the paired agent and re-checks the chair.
         """
-        # Turning delegation off must not depend on the agent connection: the
-        # human's own socket can clear the published driver. Turning it on is
-        # only meaningful while the agent is connected and able to act.
-        role = self._roles.get("agent" if driving else "human")
-        if role is None or role.socket is None or role.socket.closed:
-            return
-        payload = {"seat": binding[1], "expected_chair_epoch": binding[2], "driving": driving}
+        self._driver_wanted[room] = (binding, driving)
+        if room not in self._driver_active:
+            self._start_driver_loop(room)
 
-        async def announce() -> None:
+    def _start_driver_loop(self, room: str) -> None:
+        self._driver_active.add(room)
+        task = asyncio.create_task(self._driver_loop(room), name=f"gamehub-driver-{room}")
+        self._driver_tasks.add(task)
+        task.add_done_callback(lambda done: self._driver_done(room, done))
+
+    def _driver_done(self, room: str, done: asyncio.Task) -> None:
+        self._driver_tasks.discard(done)
+        self._driver_active.discard(room)
+        if room in self._driver_wanted:
+            self._start_driver_loop(room)
+
+    async def _driver_loop(self, room: str) -> None:
+        while True:
+            item = self._driver_wanted.pop(room, None)
+            if item is None:
+                return
+            binding, driving = item
+            human = self._roles.get("human")
+            if human is None or not human.ready.is_set() or human.socket is None or human.socket.closed:
+                continue
+            if driving:
+                agent = self._roles.get("agent")
+                if agent is None or not agent.ready.is_set() or agent.socket is None or agent.socket.closed:
+                    # No executor can act: never publish a misleading AI driver.
+                    continue
+            payload = {"seat": binding[1], "expected_chair_epoch": binding[2], "driving": driving}
             try:
-                await self._socket_command(role, "room.driver", payload, room, uuid4().hex)
+                await self._socket_command(human, "room.driver", payload, room, uuid4().hex)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - display hint; never breaks the local toggle
                 _LOG.debug("GameHub driver announcement failed", exc_info=True)
-
-        task = asyncio.create_task(announce(), name="gamehub-driver-announce")
-        self._driver_tasks = getattr(self, "_driver_tasks", set()) | {task}
-        task.add_done_callback(lambda done: getattr(self, "_driver_tasks", set()).discard(done))
 
     def room_chat_scope(self, room: str) -> str | None:
         """Opaque local selection scope; not a remote authentication credential."""
