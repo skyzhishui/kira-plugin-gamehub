@@ -208,6 +208,24 @@ test("roomMatch：权威 driver 公开到对手席，卡面换成 AI 的昵称�
   assert.equal(match.me, 0, "我们自己的座位不受影响");
 });
 
+test("roomMatch：本机停掉代下后自己这一席忽略尚未清掉的权威 driver", () => {
+  const driver = person({ identity_id: "id_c", display: "诺里", kind: "agent", avatar_url: "" });
+  const room = playingRoom({
+    seats: [
+      { seat: 0, occupied: true, ready: true, person: person(), driver },
+      { seat: 1, occupied: true, ready: true, person: person({ identity_id: "id_b", display: "搭档", kind: "human" }) },
+    ],
+  });
+  const mine = roomMatch(room, { driverSeat: null, driverPerson: null, aiSeated: false })
+    .seats.find((seat) => seat.seat === 0);
+  assert.equal(mine.person.identity_id, "id_a", "本地已可出手：回到椅主");
+  assert.equal(mine.kind, "human");
+  assert.equal(mine.actingAi, undefined);
+  const rival = roomMatch({ ...room, seat: 1 }, { driverSeat: null, driverPerson: null, aiSeated: false })
+    .seats.find((seat) => seat.seat === 0);
+  assert.equal(rival.person.identity_id, "id_c", "对手席仍按权威 driver 画 AI");
+});
+
 test("humanTurn：代下/代打期间人类不出手，停掉后恢复", () => {
   const driving = normalizeRoom({
     room_id: "room-1", kind: "gomoku", status: "playing", viewer_role: "player",

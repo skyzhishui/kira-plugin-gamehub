@@ -112,13 +112,17 @@ export function roomMatch(room, {
         };
       }
       // 权威公开的执子者优先于椅主：对手 AI 代下/代打时，卡面也要换人。
-      const shown = row?.driver || row?.person || null;
+      // 本机已停掉代下时权威帧可能还在广播旧 driver（上报是 best-effort），
+      // 自己这一席信本地状态、立即回退椅主，与 humanTurn 的可落子口径一致。
+      const staleLocalDriver = index === room.seat && room.agentDriving === false;
+      const authoritative = row?.driver && !staleLocalDriver ? row.driver : null;
+      const shown = authoritative || row?.person || null;
       return {
         ...seat,
         seat: index,
         person: shown,
-        ...(row?.driver && row.driver.kind === "agent"
-          ? { kind: "ai", name: row.driver.display || seat.name, actingAi: true }
+        ...(authoritative && authoritative.kind === "agent"
+          ? { kind: "ai", name: authoritative.display || seat.name, actingAi: true }
           : {}),
       };
     });
