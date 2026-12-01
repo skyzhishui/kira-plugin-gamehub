@@ -33,9 +33,9 @@ class RoomScope(NamedTuple):
     peer_generation: str | None
 
     def owner_key(self):
-        human, agent = ((self.peer_generation, self.generation) if self.source == "agent"
+        human, agent = ((self.peer_generation, self.generation) if self.source in {"agent", "agent_terminal"}
                         else (self.generation, self.peer_generation))
-        return id(self.link), self.room, human, agent, self.source == "terminal"
+        return id(self.link), self.room, human, agent, self.source in {"terminal", "agent_terminal"}
 
 
 class LobbyOrigin(NamedTuple):
@@ -119,7 +119,9 @@ class OnlineChat:
         human = link.room_chat_scope(room)
         agent = link.agent_room_chat_scope(room)
         if source == "terminal":
-            own, peer = link.terminal_chat_scope(room), agent
+            own, peer = link.terminal_chat_scope(room), None
+        elif source == "agent_terminal":
+            own, peer = link.terminal_chat_scope(room, kind="agent"), None
         elif source == "agent":
             own, peer = agent, human
         elif source == "human":
@@ -139,6 +141,34 @@ class OnlineChat:
     def room_playing(self, scope: RoomScope) -> bool:
         return (scope.source == "human" and self.is_live(scope)
                 and (scope.link.role_view("human") or {}).get("status") == "playing")
+
+    async def spectator(self, link, room: str, payload: dict) -> None:
+        if link is not self._plugin.online_link or not self._enabled():
+            return
+        sender, text = payload.get("sender"), payload.get("text")
+        if not isinstance(sender, dict) or not isinstance(text, str) or not text.strip():
+            return
+        if not isinstance(sender.get("identity_id"), str) or not isinstance(sender.get("display"), str):
+            return
+        from .group_chat import append_spectator_history
+
+        # Both readers may see the same authority broadcast. Reserve one entry
+        # by room/seq, not by the receiving role or subscription generation.
+        key = (link, room, payload["seq"])
+        if key in self._seen:
+            return
+        self._seen[key] = None
+        if len(self._seen) > _MAX_SEEN:
+            self._seen.popitem(last=False)
+        try:
+            await ensure_online_room_session(self._plugin)
+            if link is self._plugin.online_link:
+                await append_spectator_history(self._plugin, sender["identity_id"], sender["display"], text,
+                                               match_id=room, group_id=ONLINE_ROOM_GROUP,
+                                               message_id=payload.get("msg_id") or f"{room}:{payload['seq']}")
+        except Exception:
+            from core.plugin import logger
+            logger.warning("GameHub spectator message could not enter host history")
 
     async def accepted(self, link, command, room, payload, result, *, generation=None):
         """Mirror authenticated room writes; the lobby has a separate live contract."""
@@ -359,7 +389,7 @@ class OnlineChat:
         try:
             if sid == ONLINE_ROOM_SID:
                 scope = room_batch_scope(batch)
-                if scope is None or scope.source == "terminal" or not self.is_live(scope):
+                if scope is None or scope.source in {"terminal", "agent_terminal"} or not self.is_live(scope):
                     return
                 # An element that cannot become a valid attachment must not
                 # degrade into a text-only send (same contract as the lobby).

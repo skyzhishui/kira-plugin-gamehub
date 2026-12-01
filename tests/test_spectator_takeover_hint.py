@@ -12,16 +12,16 @@ async def watch(link, human, *, preview=None, status="playing", seq=2):
     human.spectator_id = ROOM
     await link._on_frame(human, {"type": "room.state", "room": ROOM, "seq": seq, "payload": {
         "status": status, "viewer_role": "spectator", "seat": None, "chair_epoch": None, "chairs": [],
-        "takeover": preview, "takeover_available": True, "chat": {"messages": ["private"]},
+        "takeover": preview, "takeover_available": True, "chat": {"seq": 0, "events": []},
         "view": {"kind": "uno", "hand": ["private"]},
     }}, ws=human.socket)
 
 
-async def follow_agent(link, agent, *, room=ROOM, uid=AGENT, epoch=2, delegated=False):
+async def follow_agent(link, agent, *, room=ROOM, uid=AGENT, epoch=2, seat=0, viewer_role="player"):
     agent.room_id = room
     await link._on_frame(agent, {"type": "room.state", "room": room, "seq": 1, "payload": {
-        "status": "playing", "viewer_role": "player", "seat": 0, "chair_epoch": epoch,
-        "delegate": delegated, "view": {"kind": "uno"},
+        "status": "playing", "viewer_role": viewer_role, "seat": seat,
+        "chair_epoch": epoch if seat is not None else None, "view": {"kind": "uno"},
         "chairs": [{"seat": 0, "occupied": True, "profile": occupant(uid)["profile"]}],
     }}, ws=agent.socket)
 
@@ -37,7 +37,7 @@ async def test_hint_matches_live_agent_even_when_spectator_update_arrives_first(
         state = link.state()
         watched = state["spectator_room"]
         assert watched["takeover_available"] is True
-        assert "takeover" not in watched and "chat" not in watched and "hand" not in watched["view"]
+        assert "takeover" not in watched and watched["chat"]["events"] == [] and "hand" not in watched["view"]
         assert "takeover_available" not in state["agent_room"]
     link._request.assert_not_awaited()
 
@@ -62,8 +62,7 @@ async def test_hint_matches_live_agent_even_when_spectator_update_arrives_first(
     (TARGET, "waiting", {}),
     (TARGET, "playing", {"room": OTHER_ROOM}),
     (TARGET, "playing", {"uid": FOREIGN}),
-    (TARGET, "playing", {"epoch": 3}),
-    (TARGET, "playing", {"delegated": True}),
+    (TARGET, "playing", {"seat": None, "viewer_role": "spectator"}),
 ])
 async def test_hint_fails_closed_for_unverified_preview_or_agent_view(tmp_path, preview, status, agent_fields):
     link, human, agent = make_link(tmp_path)

@@ -141,7 +141,7 @@ test("轮询稳定：房间帧签名 + 单调守卫 + 未变化不重画", async
   const shared = await import("../shared/online.js");
   const room = {
     id: "r1", kind: "uno", status: "playing", version: 3, seq: 9,
-    viewerRole: "player", seat: 0, chairEpoch: 1, host: "", delegated: false,
+    viewerRole: "player", seat: 0, chairEpoch: 1, host: "", agentDriving: false,
     turn: { seat: 0, turnId: 4, phase: "" }, chatSeq: 4, chat: [], outcome: null,
     seats: [{ seat: 0, occupied: true, ready: true, person: null }],
   };
@@ -207,4 +207,36 @@ test("评审修复：tab/弹窗/头部/Enter/断点/同名/隐藏挂载", () => 
   // W-M8：隐藏宿主（宽度 0）不挂棋盘，等它可见再挂（下一帧重试）。
   assert.match(hub, /if \(shell\.boardShell\.clientWidth \|\| shell\.boardTries > 0 \|\| typeof requestAnimationFrame !== "function"\)/);
   assert.match(hub, /requestAnimationFrame\(\(\) => \{/);
+});
+
+test("AI 在席房：本方玩家入口是「加入游戏」，不是观战", () => {
+  const hub = readFileSync(new URL("../online-hub.js", import.meta.url), "utf8");
+  assert.match(hub, /function pairedAgentRoom\(roomId\)/);
+  assert.match(hub, /function joinPairedRoom\(roomId\)/);
+  assert.match(hub, /ONLINE_COMMAND\.roomSubscribe, \{ room: id \}/);
+  assert.match(hub, /id: "online-agent-join-seat"/);
+  // 游玩中的 AI 房不再给本方玩家「观战」入口（第三方仍从大厅观战）。
+  assert.doesNotMatch(hub, /watch\.addEventListener\("click", \(\) => spectateRoom\(info\.id\)\)/);
+  // 加入是订阅，不是接管：牌面上不出现 takeover/control 写命令。
+  const join = hub.slice(hub.indexOf("async function joinPairedRoom"), hub.indexOf("/** 退出观战"));
+  assert.doesNotMatch(join, /roomTakeover|roomControl|room\.takeover|room\.control/);
+});
+
+test("AI 在等待房占席：本方入口是加入游戏，成员动作按真实 occupancy", () => {
+  const hub = readFileSync(new URL("../online-hub.js", import.meta.url), "utf8");
+  // 等待/开局/对局中的 AI 房都只给「加入游戏」，本方不再出现观战。
+  assert.match(hub, /const pairedLive = paired && \["waiting", "starting", "playing"\]\.includes\(card\.status\)/);
+  assert.match(hub, /playable && pairedLive && !ONLINE\.data\.room && !ONLINE\.data\.spectatorRoom/);
+  assert.match(hub, /!pairedLive && capability\("spectate"\)/);
+  // 等待房的 AI 占用按权威 occupants 识别（此时还没有 chairs）。
+  assert.match(hub, /\.\.\.\(room\.occupants \|\| \[\]\)\.map\(\(row\) => row && row\.profile\)/);
+  // 准备按钮只给真实成员；follower 只拿换席说明。
+  assert.match(hub, /if \(waitingMember\) \{/);
+  assert.match(hub, /if \(!waitingMember && transfer\) hint =/);
+  // agent 面板等待分支同样给「加入游戏」，不再给本方观战。
+  const waitingPanel = hub.slice(hub.indexOf('if (info.status === "waiting"'), hub.indexOf('if (info.status === "playing"'));
+  assert.match(waitingPanel, /online-agent-join-seat/);
+  assert.doesNotMatch(waitingPanel, /spectateRoom\(/);
+  // 等待中的 AI 房卡片（不在大厅列表时）也走加入游戏。
+  assert.match(hub, /online-agentcard-join-\$\{info\.id\}/);
 });

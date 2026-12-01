@@ -246,7 +246,7 @@ async def test_disconnect_invalidates_roles_and_notifies_before_transport_cleanu
             assert all(role.socket is None and not role.ready.is_set() for role in roles.values())
 
         authority.instances[0].close.side_effect = close_transport
-        assert link.role_view("human") == room
+        assert link.role_view("human") == {**room, "agent_driving": False}
         await link.disconnect()
         await link.disconnect()
         assert events == [("human", None, False), ("agent", None, False)]

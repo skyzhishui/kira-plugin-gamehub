@@ -31,7 +31,7 @@ const AGENT = { identity_id: "agent-1", display: "AI", kind: "agent", avatar_url
 const ROOM = "gm3k5m7p4r2tqv6x";
 const VIEW = { board: ".".repeat(64), legal: [], turn: "b" };
 
-let scenario = "hidden"; // hidden | shown | string | waiting
+let scenario = "hidden"; // hidden | shown | string | waiting | join
 let revision = 3;
 let seq = 10;
 const commands = [];
@@ -69,8 +69,8 @@ function currentState() {
     lobby: { roster: [], rooms: [], events: [] },
     room: null,
     agent_room: { id: ROOM, kind: "gomoku", status: waiting ? "waiting" : "playing",
-      owned: true, ready: true, can_start: false },
-    spectator_room: waiting ? waitingRoom : vacancy,
+      owned: true, ready: true, can_start: false, seated: true, agent_driving: true },
+    spectator_room: scenario === "join" ? null : waiting ? waitingRoom : vacancy,
     installation_seated_rooms: [ROOM],
   };
 }
@@ -225,6 +225,7 @@ async function measure() {
       transferText: (document.getElementById("online-seat-transfer")?.textContent || "").trim(),
       note: (document.querySelector("#online-room .online-note")?.textContent || "").trim(),
       actionIds: [...document.querySelectorAll("#online-room .action-row .btn")].map((b) => b.id),
+      joinText: (document.getElementById("online-agent-join-seat")?.textContent || "").trim(),
     })`);
 
     const apply = async (name, ready) => {
@@ -248,9 +249,11 @@ async function measure() {
     assert.ok(shown.actionIds.includes("online-spectate-takeover"), "shown: button is inside the room action band");
 
     await cdp.eval(`document.getElementById("online-spectate-takeover").click(); true`);
-    await waitFor(cdp, "takeover command", `fetch("/__commands").then((r) => r.json()).then((c) => c.length >= 1)`, 6000);
-    const takeoverCommand = (await (await fetch(`http://127.0.0.1:${port}/__commands`)).json())[0];
-    assert.equal(takeoverCommand.type, "room.takeover", "takeover sends room.takeover");
+    await waitFor(cdp, "takeover command",
+      `fetch("/__commands").then((r) => r.json()).then((c) => c.some((x) => x.type === "room.takeover"))`, 6000);
+    const takeoverCommand = (await (await fetch(`http://127.0.0.1:${port}/__commands`)).json())
+      .find((c) => c.type === "room.takeover");
+    assert.ok(takeoverCommand, "takeover sends room.takeover");
     assert.equal(takeoverCommand.room, ROOM, "takeover names the room");
     assert.ok(!Object.prototype.hasOwnProperty.call(takeoverCommand, "payload"), "takeover payload must be absent");
     for (const key of ["seat", "chair_epoch", "expected_chair_epoch", "expected_version", "version"]) {
@@ -268,8 +271,10 @@ async function measure() {
     assert.equal(waiting.hasTakeover, false, "waiting: no playing takeover entry");
     assert.match(waiting.transferText, /换我入座|交给 AI 入座/, "waiting: transfer label");
     await cdp.eval(`document.getElementById("online-seat-transfer").click(); true`);
-    await waitFor(cdp, "transfer command", `fetch("/__commands").then((r) => r.json()).then((c) => c.length >= 2)`, 6000);
-    const transferCommand = (await (await fetch(`http://127.0.0.1:${port}/__commands`)).json())[1];
+    await waitFor(cdp, "transfer command",
+      `fetch("/__commands").then((r) => r.json()).then((c) => c.some((x) => x.type === "room.seat.transfer"))`, 6000);
+    const transferCommand = (await (await fetch(`http://127.0.0.1:${port}/__commands`)).json())
+      .find((c) => c.type === "room.seat.transfer");
     assert.equal(transferCommand.type, "room.seat.transfer", "waiting sends room.seat.transfer");
     assert.equal(transferCommand.room, ROOM, "transfer names the room");
     assert.deepEqual(transferCommand.payload, { owner: "human" }, "transfer payload is only owner");
@@ -279,7 +284,25 @@ async function measure() {
     await sleep(120);
     const waitingShot = await cdp.send("Page.captureScreenshot", { format: "png" });
     await writeFile(join(OUT, `spectate-waiting-${HOST_TAG}.png`), Buffer.from(waitingShot.data, "base64"));
-    const evidence = { hidden, shown, coerced, waiting, takeoverCommand, transferCommand };
+
+    // 本方玩家在 AI 在席房的入口是「加入游戏」：订阅同一席，不是观战，
+    // 也不发 takeover/control。
+    const joinView = await apply("join", `!!document.getElementById("online-agent-join-seat")`);
+    assert.equal(joinView.joinText, "加入游戏", "join: the entry is 加入游戏, not 观战");
+    const beforeJoin = (await (await fetch(`http://127.0.0.1:${port}/__commands`)).json()).length;
+    await cdp.eval(`document.getElementById("online-agent-join-seat").click(); true`);
+    await waitFor(cdp, "join command",
+      `fetch("/__commands").then((r) => r.json()).then((c) => c.length > ${beforeJoin})`, 6000);
+    const joinCommands = (await (await fetch(`http://127.0.0.1:${port}/__commands`)).json()).slice(beforeJoin);
+    const joinCommand = joinCommands.find((c) => c.type === "room.subscribe");
+    assert.ok(joinCommand, "join subscribes to the same room");
+    assert.equal(joinCommand.room, ROOM, "join subscribes to the same room");
+    assert.ok(!Object.prototype.hasOwnProperty.call(joinCommand, "payload"), "join is a read subscription");
+    for (const forbidden of ["room.takeover", "room.control", "room.join"]) {
+      assert.ok(!joinCommands.some((c) => c.type === forbidden), `join must not send ${forbidden}`);
+    }
+
+    const evidence = { hidden, shown, coerced, waiting, join: joinView, takeoverCommand, transferCommand, joinCommand };
     await writeFile(join(OUT, `spectate-takeover-${HOST_TAG}.json`), `${JSON.stringify(evidence, null, 2)}\n`);
     return evidence;
   } finally {

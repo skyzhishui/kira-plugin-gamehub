@@ -134,7 +134,6 @@ test("the moves capability bit is tri-state, like every other optional bit", () 
   assert.equal(normalizeCapabilities({}).moves, null);
   assert.equal(normalizeCapabilities({ moves: "yes" }).moves, null);
   assert.equal(normalizeCapabilities(null).moves, null);
-  assert.equal(normalizeCapabilities({ delegate: true }).delegate, true);
 });
 
 test("roomToMatchView passes the log rows and their cursor through to renderLog", () => {
@@ -201,16 +200,14 @@ test("occupied chairs without profiles still render as taken seats (spectator co
   assert.equal(empty.seats[0].joined, false);
 });
 
-test("a delegated opponent seat shows the driving agent, own seat keeps its owner", () => {
+test("local AI control preserves both occupants on seat cards", () => {
   const wire = {
-    room_id: room, kind: "gomoku", status: "playing", viewer_role: "player", seat: 0,
+    room_id: room, kind: "gomoku", status: "playing", viewer_role: "player", seat: 0, agent_driving: true,
     chairs: [
-      { seat: 0, occupied: true, ready: true, delegated: true,
-        profile: { identity_id: "id_" + "h".repeat(22), kind: "human", display: "me" },
-        delegate_profile: { identity_id: "id_" + "a".repeat(22), kind: "agent", display: "my AI" } },
-      { seat: 1, occupied: true, ready: true, delegated: true,
-        profile: { identity_id: "id_" + "o".repeat(22), kind: "human", display: "opp" },
-        delegate_profile: { identity_id: "id_" + "b".repeat(22), kind: "agent", display: "opp AI" } },
+      { seat: 0, occupied: true, ready: true,
+        profile: { identity_id: "id_" + "h".repeat(22), kind: "human", display: "me" } },
+      { seat: 1, occupied: true, ready: true,
+        profile: { identity_id: "id_" + "b".repeat(22), kind: "agent", display: "opp AI" } },
     ],
     view: { stones: [] },
   };

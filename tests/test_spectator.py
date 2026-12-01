@@ -234,7 +234,7 @@ async def test_temporary_identity_scoped_history_chat_and_expiry(spectator, monk
     async def publish(plugin, uid, name, text, **kwargs):
         calls.append((uid, name, text, kwargs))
 
-    monkeypatch.setattr("host.group_chat.publish_chat", publish)
+    monkeypatch.setattr("host.group_chat.append_spectator_history", publish)
     identity = await enter(client, match_id, token)
     repeated = await enter(client, match_id, token)
     uid = server.visitors[identity["credential"]]["uid"]
@@ -247,7 +247,7 @@ async def test_temporary_identity_scoped_history_chat_and_expiry(spectator, monk
     assert response.status == 200
     message = (await response.json())["data"]["message"]
     assert message["role"] == "spectator" and message["sender"] == "观众甲"
-    assert calls[-1][0] == uid and calls[-1][3]["role"] == "spectator"
+    assert calls[-1][0] == uid and calls[-1][3]["match_id"] == match_id
     before_ms = int(time.time() * 1000)
     history = await client.get(f"{base}/chat?match_id={match_id}", headers=headers)
     assert history.status == 200
@@ -275,6 +275,7 @@ async def test_chat_projects_ownership_across_response_history_and_sockets(spect
     async def publish(*args, **kwargs):
         pass
 
+    monkeypatch.setattr("host.group_chat.append_spectator_history", publish)
     monkeypatch.setattr("host.group_chat.publish_chat", publish)
     join_url = client.make_url("/spectator/join")
     chat_url = client.make_url(f"/api/plugin/kira-plugin-gamehub/chat?match_id={match_id}")

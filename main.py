@@ -256,7 +256,8 @@ class GamehubPlugin(BasePlugin):
         if self.data_dir is None or self.online_link is not None:
             return
         try:
-            link = OnlineLink(Path(self.data_dir), on_lobby_chat=self._online_chat.lobby)
+            link = OnlineLink(Path(self.data_dir), on_lobby_chat=self._online_chat.lobby,
+                              on_spectator_chat=self._online_chat.spectator)
         except OnlineError:
             logger.warning("GameHub online host policy is invalid; online play disabled")
             return

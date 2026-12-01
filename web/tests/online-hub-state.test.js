@@ -68,6 +68,7 @@ async function setup(t) {
   const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Unexpected fetch"); });
   // Exercise the real controller without exposing its internals in the browser module.
   const code = `${source}\nexport { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, pickMention, closeChatMenu,
+    joinPairedRoom, roomChatEnabled, agentSeated,
     lobbyComposer, mentionFromRoster, openChatMenu, publishAgentAvatar, resignButton, renderRoom, roomSeatAvatar };\n// ${t.name}`;
   const hub = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
   const toasts = () => document.body.children.find((node) => node.className === "toast-root")?.children ?? [];
@@ -425,7 +426,7 @@ test("room seat avatars pass an allowed URL to the shared renderer and fall back
   assert.deepEqual(avatar("https://untrusted.example/avatar.png"), { fallback: true, agent: true });
 });
 
-test("polling refreshes a delegated opponent card and pause status without a board version change", async (t) => {
+test("polling refreshes local control and pause without a board version change", async (t) => {
   const { ONLINE, renderRoom } = await setup(t);
   const slot = globalThis.document.createElement("div");
   const initial = {
@@ -441,19 +442,18 @@ test("polling refreshes a delegated opponent card and pause status without a boa
   ONLINE.moveRoom = room;
   renderRoom(slot, initial);
   const shell = ONLINE.roomShell;
-  const delegateLabel = () => shell.actionRow.children.find((node) => node.id === "online-delegate").textContent;
+  const delegateLabel = () => shell.actionRow.children.filter((node) => node.id === "online-delegate").at(-1).textContent;
   assert.equal(delegateLabel(), "让AI 队友代出");
 
   renderRoom(slot, { ...initial, seq: 6, turn: { ...initial.turn, phase: "grace" } });
   assert.equal(shell.room, initial, "non-visible changes do not repaint the room");
 
-  const next = { ...initial, seq: 7, turn: { ...initial.turn, phase: "paused" }, seats: [
-    initial.seats[0], { ...initial.seats[1], driver: { kind: "agent", display: "Driver" } },
-  ] };
+  const next = { ...initial, seq: 7, agentDriving: true, turn: { ...initial.turn, phase: "paused" } };
   const delegated = { ...next, turn: initial.turn };
   renderRoom(slot, delegated);
   assert.equal(ONLINE.roomShell, shell);
-  assert.equal(shell.seatsHost.children.at(-1).dataset.identity, "agent");
+  assert.equal(shell.seatsHost.children.at(-1).dataset.identity, "human");
+  assert.equal(delegateLabel(), "停止AI 队友代出");
 
   renderRoom(slot, next);
   assert.equal(shell.statusLine.textContent, "回合已暂停，等房主处理");
@@ -464,7 +464,7 @@ test("房间壳跨轮询复用：聊天面板与输入框不被重绘，新消�
   ONLINE.historyTried.add(room); // 跳过首帧自动回填（否则会去拉聊天历史）
   const roomView = { id: room, kind: "gomoku", status: "waiting", version: 3, seq: 5,
     seats: [], occupants: [], participants: [], chat: [], chatSeq: 0, chatTruncated: false, seat: null,
-    viewerRole: "spectator", host: "id_host", delegated: false, chairEpoch: null, turn: null, outcome: null, notice: null };
+    viewerRole: "spectator", host: "id_host", agentDriving: false, chairEpoch: null, turn: null, outcome: null, notice: null };
   const lobby = { roster: [], rooms: [{ id: room, kind: "gomoku", status: "waiting", title: "" }], events: [] };
   ONLINE.data = { configured: true, connected: true, writable: true, profiles: { human: null, agent: null },
     lobby, room: roomView, spectatorRoom: null, agentRoom: null, installationSeatedRooms: [] };
@@ -530,4 +530,82 @@ test("终局帧不重建房间壳；换房才换壳且不串上一间的消息",
   assert.notEqual(ONLINE.roomShell, shell, "换房必须换壳");
   assert.equal(shell.chat.state().list.length, 0, "旧壳的面板不再收新消息");
   assert.equal(ONLINE.roomShell.chat.state().list.length, 0);
+});
+
+test("加入游戏＝订阅本安装同一席，不发接管/执子命令，AI 归属与执子状态不变", async (t) => {
+  const { ONLINE, joinPairedRoom, fetch } = await setup(t);
+  const agentFields = { id: room, kind: "gomoku", status: "playing", owned: true, ready: true,
+    can_start: false, agent_driving: true, seated: true };
+  const view = {
+    configured: true, connected: true, writable: true,
+    profiles: { human: null, agent: { identity_id: "id_agent", display: "AI" } },
+    agent_room: agentFields, room: null, spectator_room: null,
+    installation_seated_rooms: [room], lobby: { roster: [], rooms: [] },
+  };
+  ONLINE.data = { ...view, agentRoom: { id: room, kind: "gomoku", status: "playing", owned: true,
+    ready: true, canStart: false, agentDriving: true, seated: true }, room: null, spectatorRoom: null };
+  fetch.mock.mockImplementationOnce(async () => reply(view));
+  await joinPairedRoom(room);
+  assert.equal(fetch.mock.callCount(), 1);
+  const body = JSON.parse(fetch.mock.calls[0].arguments[1].body);
+  assert.equal(body.type, "room.subscribe");
+  assert.equal(body.room, room);
+  assert.equal(body.payload, undefined, "加入只订阅，不送座位/代次/执子开关");
+  // 加入不是接管：AI 仍在席、仍在执子，本地控制状态没有被命令改写。
+  assert.equal(ONLINE.data.agentRoom.seated, true);
+  assert.equal(ONLINE.data.agentRoom.agentDriving, true);
+});
+
+test("加入 AI 在席房后：房间操作区给接管入口，视角仍是玩家而不是观战", async (t) => {
+  const { ONLINE, renderRoom } = await setup(t);
+  const slot = globalThis.document.createElement("div");
+  const view = {
+    id: room, kind: "gomoku", status: "playing", version: 3, seq: 5, seat: 0, chairEpoch: 7,
+    viewerRole: "player", participants: [], chat: [], chatSeq: 0, chatTruncated: false, agentDriving: true,
+    takeover: { seat: 0, expectedChairEpoch: 7 },
+    turn: { seat: 1, turnId: 1, phase: "active" },
+    seats: [
+      { seat: 0, occupied: true, person: { identity_id: "id_agent", kind: "agent", display: "AI" } },
+      { seat: 1, occupied: true, person: { identity_id: "id_other", kind: "human", display: "Opponent" } },
+    ],
+  };
+  ONLINE.data = { writable: true, room: view, spectatorRoom: null,
+    profiles: { human: { identity_id: "id_human" }, agent: { identity_id: "id_agent", display: "AI" } },
+    agentRoom: { id: room, kind: "gomoku", status: "playing", owned: true, ready: true,
+      canStart: false, agentDriving: true, seated: true } };
+  renderRoom(slot, view);
+  const shell = ONLINE.roomShell;
+  const ids = shell.actionRow.children.map((node) => node.id).filter(Boolean);
+  assert.equal(shell.watch, false, "加入不是观战");
+  assert.ok(ids.includes("online-takeover"), "同一席可以显式接管");
+  assert.ok(!ids.includes("online-delegate"), "AI 仍在席时不给执子开关：加入 ≠ 接管，接管后才出现");
+  assert.equal(ONLINE.roomFrame.includes("drive"), true, "执子状态参与重绘签名");
+});
+
+test("等待房：follower 没有 occupancy 时不摆准备/发言死入口，AI 占用按 occupants 识别", async (t) => {
+  const { ONLINE, roomChatEnabled, agentSeated } = await setup(t);
+  const agent = { identity_id: "id_agent", display: "AI", kind: "agent" };
+  const follower = { id: room, kind: "uno", status: "waiting", viewerRole: "spectator", seat: null,
+    host: "id_agent", occupants: [{ identity_id: "id_agent", seat: null, ready: false, profile: agent }],
+    participants: [], seats: [], chat: [], seatTransfer: { owner: "human", expectedVersion: 4 } };
+  ONLINE.data = { writable: true, room: follower, spectatorRoom: null,
+    agentRoom: { id: room, kind: "uno", status: "waiting", owned: true, ready: false, canStart: false,
+      agentDriving: false, seated: true },
+    profiles: { human: { identity_id: "id_human" }, agent } };
+  ONLINE.admittedRooms = new Set([room]); // 旧会话残留不能把 follower 当成成员
+  assert.equal(agentSeated(follower), true, "等待房以 occupants 识别 AI 占用");
+  assert.equal(roomChatEnabled(follower), true, "已订阅的配对 follower 可发言（服务端按配对 follower 放行）");
+
+  const member = { ...follower, host: "id_human",
+    occupants: [{ identity_id: "id_human", seat: null, ready: false, profile: { identity_id: "id_human", kind: "human", display: "Me" } }] };
+  assert.equal(roomChatEnabled(member), true, "真实 occupancy 可发言");
+
+  ONLINE.data.room = null;
+  ONLINE.data.spectatorRoom = { ...follower, id: follower.id };
+  assert.equal(roomChatEnabled(follower), true, "观战订阅在活跃等待房可发言");
+  ONLINE.data.spectatorRoom = null;
+
+  const playingDriver = { ...follower, status: "playing", viewerRole: "player", seat: 0, chairEpoch: 3, occupants: [] };
+  ONLINE.data.room = playingDriver;
+  assert.equal(roomChatEnabled(playingDriver), true, "持席 driver 可发言");
 });

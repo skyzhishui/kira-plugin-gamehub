@@ -13,7 +13,7 @@ test("命令帧：只有 type、room、payload、rid，不透传座位字段和�
   }), { type: "room.start", room: ROOM, payload: { mode: "casual" }, rid: "c-1" });
 });
 
-test("房间投影：AI 房只暴露六个安全标量，观战去掉私有状态", () => {
+test("房间投影：AI 房只暴露安全标量，观战去掉私有状态", () => {
   const { agentRoom } = normalizeOnlineState({
     connected: true,
     agent_room: {
@@ -26,7 +26,7 @@ test("房间投影：AI 房只暴露六个安全标量，观战去掉私有状�
     view: { discard: "R1", hand: ["G5"], legal: ["play G5"], you: 0 },
   });
   assert.deepEqual(agentRoom, {
-    id: ROOM, kind: "uno", status: "playing", owned: true, ready: true, canStart: false,
+    id: ROOM, kind: "uno", status: "playing", owned: true, ready: true, canStart: false, agentDriving: false, seated: false,
   });
   assert.equal(spectatorRoom.viewerRole, "spectator");
   assert.equal(spectatorRoom.seat, null);
@@ -44,10 +44,12 @@ test("观战（生产归一）：spectator_room 的私有字段被剥掉，公�
     spectator_room: {
       room_id: ROOM, kind: "uno", status: "playing", seq: 9, version: 4,
       viewer_role: "player", seat: 0, chair_epoch: 3,
-      member: true, delegate: true, notice: { code: "turn_final", deadline: 4102444800 },
+      member: true, agent_driving: true, notice: { code: "turn_final", deadline: 4102444800 },
       chairs: [{ seat: 0, occupied: true, ready: true, profile: { identity_id: "u1", kind: "human", display: "A" } }],
       turn: { seat: 0, turn_id: 5, deadline: 100 },
       view: privateView,
+      chat: { seq: 1, events: [{ seq: 1, text: "你好", role: "spectator",
+        sender: { identity_id: "guest", kind: "human", display: "旁观者" } }] },
     },
   });
 
@@ -58,8 +60,10 @@ test("观战（生产归一）：spectator_room 的私有字段被剥掉，公�
   assert.equal(spectatorRoom.seat, null);
   assert.equal(spectatorRoom.chairEpoch, null);
   assert.equal(spectatorRoom.member, false);
-  assert.equal(spectatorRoom.delegated, false);
+  assert.equal(spectatorRoom.agentDriving, false);
   assert.equal(spectatorRoom.notice, null);
+  assert.equal(spectatorRoom.chat[0].role, "spectator");
+  assert.equal(spectatorRoom.chatSeq, 1);
   // 私有盘面字段绝不外泄。
   assert.deepEqual(spectatorRoom.view, { kind: "uno", top: "R5", counts: [2, 3] });
   // 公开状态保留：棋盘照常渲染（本人 = -1），座位名/回合/版本都还在。

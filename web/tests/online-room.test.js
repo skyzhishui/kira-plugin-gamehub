@@ -47,7 +47,7 @@ const playingRoom = (over = {}) => ({
   view: { size: 15, toPlay: 1, cells: [] },
   turn: { seat: 0, turnId: 3, phase: "active" },
   chat: [], chatSeq: 0, chatTruncated: false,
-  outcome: null, delegate: false, delegated: false, notice: null,
+  outcome: null, agentDriving: false, notice: null,
   ...over,
 });
 
@@ -62,29 +62,10 @@ test("roomMatch：座位带上座位号与权威 person，观战人称折成 -1"
   assert.equal(match.seats[0].person.display, "阿空", "座位卡只认权威 person");
   assert.equal(match.seats[1].kind, "ai", "agent 座位按 kind 归类");
   assert.equal(match.spectator, false);
-  assert.equal(match.delegated, false);
 
   const watching = roomMatch(playingRoom({ viewerRole: "spectator", seat: null }));
   assert.equal(watching.me, -1, "观战用 -1（本地渲染层的人称口径）");
   assert.equal(watching.spectator, true);
-});
-
-test("roomMatch uses the opponent driver's avatar profile and keeps the own-seat owner", () => {
-  const room = playingRoom();
-  const ownOwner = room.seats[0].person;
-  const opponentOwner = person({ identity_id: "id_b", display: "Opponent" });
-  const driver = person({ identity_id: "id_d", display: "Driver", kind: "agent", avatar_url: "https://lobby.example/v1/avatars/d" });
-  room.seats[0].driver = driver;
-  room.seats[1] = { ...room.seats[1], person: opponentOwner, driver };
-
-  const match = roomMatch(room);
-  assert.equal(match.seats[0].person, ownOwner);
-  assert.equal(match.seats[1].name, driver.display);
-  assert.equal(match.seats[1].kind, "ai");
-  assert.equal(match.seats[1].person, driver);
-
-  room.seats[1].driver = { ...driver, display: " " };
-  assert.equal(roomMatch(room).seats[1].person, opponentOwner);
 });
 
 test("roomMatch：座位顺序从本人座位起环绕，换座只是镜像", () => {
@@ -96,7 +77,7 @@ test("roomMatch：座位顺序从本人座位起环绕，换座只是镜像", ()
   assert.deepEqual(seatOrderFromViewer({ seat: 9 }, 2), [0, 1], "越界座位不猜");
 });
 
-test("roomMatch：终局文案进 matchLike，代下标记两个历史字段名都认", () => {
+test("roomMatch：终局文案进 matchLike", () => {
   const settled = roomMatch(playingRoom({ status: "settled", outcome: { winners: [1] }, seat: 0 }));
   assert.equal(settled.status.resultText, "本局结束：搭档 胜");
   assert.equal(settledText(playingRoom({ status: "settled", outcome: { winners: [0] } })), "本局结束：阿空 胜");
@@ -104,8 +85,6 @@ test("roomMatch：终局文案进 matchLike，代下标记两个历史字段名�
   assert.equal(settledText(playingRoom({ status: "settled" })), "本局结束");
   assert.equal(settledText(playingRoom()), "", "未终局不编造结果");
 
-  assert.equal(roomMatch(playingRoom({ delegate: true })).delegated, true);
-  assert.equal(roomMatch(playingRoom({ delegated: true })).delegated, true);
 });
 
 test("roomMatch：走子日志原样透传（行模型由 movesToLog 归一）", () => {
@@ -148,7 +127,7 @@ test("roomMatch：等待房按权威成员铺座位卡，没绑椅子的人不�
       { identity_id: "id_b", seat: null, ready: true, profile: person({ identity_id: "id_b", display: "搭档", kind: "agent" }) },
     ],
     view: null, chat: [], chatSeq: 0, chatTruncated: false, outcome: null,
-    delegate: false, delegated: false,
+    agentDriving: false,
   });
   assert.equal(waiting.seats.length, 2, "两个成员各一张卡");
   assert.deepEqual(waiting.seats.map((seat) => seat.joined), [true, true]);
@@ -214,6 +193,13 @@ test("roomEmptyLog：旧服务端如实说明，等待/归档各有说法，其�
 });
 
 /* ---------------- 聊天（双词表已在 online-room-chat-media 里覆盖） ---------------- */
+
+test("chatMessages：观战者发言保持 spectator 角色，不冒充玩家", () => {
+  const [row] = chatMessages([{ seq: 3, uid: "id_guest", display: "观众甲", text: "好棋", role: "spectator" }]);
+  assert.equal(row.role, "spectator");
+  assert.equal(row.sender, "观众甲");
+  assert.equal(row.mine, false);
+});
 
 test("chatMessages：房间聊天行 → 面板消息（纯附件行也是消息）", () => {
   const rows = normalizeEvents([
@@ -349,20 +335,13 @@ test("在线房间：日志面板接 room.move.history，旧服务端优雅降�
   assert.match(hub, /markUnsupported\("moves"\)/, "旧服务端 → 收起入口并给说明");
   assert.match(hub, /\[404, 405, 501\]\.includes\(status\)/);
   assert.match(hub, /capability\("moves"\)/);
-  // 观战席服务端不给记录：不自动拉，也不留死按钮。
-  assert.match(hub, /if \(ctx\.watch\) return;.*观战席/s);
-  assert.match(hub, /more\.classList\.add\("hidden"\)/);
   // 分页在面板底部，与本地面板同一行高节奏。
   assert.match(read("app.css"), /\.online-room \.log-more \{[^}]*min-height/);
 });
 
-test("在线房间：观战/本房拒绝时日志区文案与分页入口按裁决收敛", () => {
-  // 观战 / 本房拒绝 / 服务器无接口 三种情况分别接线，不能互相顶替。
-  assert.match(hub, /watching: shell\.watch/);
+test("在线房间：仅在本房被拒或无接口时隐藏日志分页入口", () => {
   assert.match(hub, /denied: ONLINE\.moveDenied === shell\.room\.id/);
   assert.match(hub, /more\.classList\.toggle\("hidden", !supported \|\| denied\)/);
-  // 观战席不再自动拉、也不留死按钮。
-  assert.match(hub, /if \(ctx\.watch\) return; \/\/ 观战席服务端不给走子记录/);
   // 403/409 只影响本房：不走会话级 markUnsupported。
   const deniedBranch = hub.slice(hub.indexOf('} else if (status === 403 || status === 409) {'),
     hub.indexOf('    } else {', hub.indexOf('} else if (status === 403 || status === 409) {')));

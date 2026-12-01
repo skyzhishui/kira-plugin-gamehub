@@ -50,14 +50,13 @@ test("normalizes waiting occupants, roomVersion, and validated seatTransfer", ()
   assert.equal(badOwner.seatTransfer, null);
 });
 
-test("spectator waiting clears private/chat fields but keeps public occupants and transfer", () => {
+test("spectator waiting keeps public occupants, transfer and chat", () => {
   const room = normalizeSpectatorRoom({ ...waitingRaw, viewer_role: "spectator", seat: null, chair_epoch: null });
   assert.equal(room.viewerRole, "spectator");
   assert.equal(room.seat, null);
   assert.equal(room.chairEpoch, null);
-  assert.equal(room.host, "");
   assert.deepEqual(room.chat, []);
-  assert.equal(room.chatSeq, 0);
+  assert.equal(room.chatSeq, 3);
   assert.equal(room.occupants.length, 2);
   assert.deepEqual(room.seatTransfer, { owner: "human", expectedVersion: 7 });
 });

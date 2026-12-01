@@ -276,9 +276,9 @@ class SpectatorServer:
         if now - self.last_send.get(visitor["uid"], -1e9) < 1:
             raise ApiError(429, "发言过快", "rate_limited")
         self.last_send[visitor["uid"]] = now
-        from .group_chat import publish_chat
+        from .group_chat import append_spectator_history
 
-        await publish_chat(self.plugin, visitor["uid"], visitor["name"], text, role="spectator", match_id=room.match.id)
+        await append_spectator_history(self.plugin, visitor["uid"], visitor["name"], text, match_id=room.match.id)
         store = await self.plugin.api.chat_store()
         line = await store.chat_append("spectator", visitor["name"], text, match_id=room.match.id, uid=visitor["uid"])
         await ws_hub.broadcast(room.match.id, {"type": "chat_message", **line})

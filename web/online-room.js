@@ -83,8 +83,7 @@ export function roomMatch(room, { log = null, logNext = null, logTruncated = nul
     : base.seats.map((seat, index) => {
       const row = rawSeats[index];
       // The mirrored view exposes name and kind, but not the profile used for avatars.
-      const driving = row.driver && room.seat !== row.seat && String(row.driver.display || "").trim();
-      return { ...seat, seat: index, person: (driving ? row.driver : row.person) || null };
+      return { ...seat, seat: index, person: row?.person || null };
     });
   // 走子记录：调用方显式传入优先，其次读调用方写回房间的字段（契约 ②：
   // 「写回 room.log / logNext / logTruncated」，任何走 roomToMatchView 的地方都拿得到）。
@@ -97,8 +96,6 @@ export function roomMatch(room, { log = null, logNext = null, logTruncated = nul
     me: room.seat === null || room.seat === undefined ? -1 : room.seat,
     order: seatOrderFromViewer(room, seats.length),
     status: { ...base.status, resultText: settledText(room) },
-    // 代下标记两个历史字段名都认（normalizeRoom 同时落 delegated/delegate）。
-    delegated: room.delegate === true || room.delegated === true,
     spectator: room.viewerRole !== "player",
     log: rows,
     logNext: next,
@@ -159,12 +156,10 @@ export function roomSeatChips(room) {
 
 /**
  * 对局记录为空时的说明：先区分「为什么看不到」，再回落到棋种文案。
- * - watching：观战席服务端不给走子记录（403），这是权限不是缺能力；
  * - denied：本房明确拒绝（403/409），换房/换视角不影响；
  * - supported=false：这间服务器根本没有这个接口（会话级 markUnsupported）。
  */
-export function roomEmptyLog(room, { supported = true, match = null, watching = false, denied = false } = {}) {
-  if (watching) return "观战看不到对局记录。";
+export function roomEmptyLog(room, { supported = true, match = null, denied = false } = {}) {
   if (denied) return "这间房没有提供对局记录。";
   if (!supported) return "这间服务器还没有对局记录接口。";
   if (room && room.status === "waiting") return "开局后这里会显示每一手。";
@@ -213,7 +208,7 @@ export function chatMessages(rows, { myId = "" } = {}) {
     out.push({
       id: `room:${row.msgId || row.key || row.seq || index}`,
       ts: row.ts, // 秒级时间戳，chat-panel 自己折算毫秒
-      role: row.kind === "agent" ? "agent" : "player",
+      role: row.role === "spectator" ? "spectator" : row.kind === "agent" ? "agent" : "player",
       sender: String(row.display || "").trim(),
       text,
       mine: !!(myId && row.uid && row.uid === myId),

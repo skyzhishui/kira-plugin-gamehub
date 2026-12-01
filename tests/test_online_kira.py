@@ -81,7 +81,7 @@ async def test_browser_resign_payload_and_installation_error(kira, tmp_path):
         link.command.side_effect = kira.OnlineError("installation_seated", 409)
         denied = await web.post(f"{url}/command", json={"type": "room.join", "room": room})
         assert denied.status_code == 409 and denied.json()["code"] == "installation_seated"
-        assert all(word in denied.json()["error"] for word in ("观战", "接管", "代打"))
+        assert all(word in denied.json()["error"] for word in ("加入同一席", "接管", "执子"))
         link.command.side_effect = kira.OnlineError("not_playing", 409)
         rejected = await web.post(f"{url}/command", json=body)
         assert (rejected.status_code, rejected.json()["code"]) == (409, "not_playing")

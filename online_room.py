@@ -31,13 +31,15 @@ class OnlineRoom:
         self.owner = owner
         self.room_id = snapshot["room_id"]
         self.session_id = ONLINE_ROOM_SID
-        self.generation = owner.link.agent_room_chat_scope(self.room_id)
+        self.generation = owner._generation(self.room_id)
+        self.control_revision = owner.link.control_revision
         self.match = None
         self.fence = None
         self.deadline = 0.0
         self._pending = None
         self._write_lock = asyncio.Lock()
         self._applied = None
+        self.last_talk_ts = 0.0
         self.update(snapshot)
 
     def update(self, snapshot):
@@ -60,25 +62,18 @@ class OnlineRoom:
                 total = max(total, len(view[key]))
                 break
         seats = [SeatInfo(kind="human", name=f"座位{i}", token="") for i in range(total)]
+        owned = self.owner.link.owns_agent_seat(snapshot)
+        self.teammate_seat = None if owned else seat
         self.mode = self.owner.link.agent_move_mode(snapshot)
-        seats[seat].kind = "human" if self.mode == "delegate" else "ai"
-        # Use the opponent's driver even when occupants repeats the same seat.
-        # Our own delegated seat still represents its occupant, not our agent.
-        drivers: dict[int, dict] = {}
-        for row in chairs:
-            if not isinstance(row, dict):
-                continue
-            index, driver = row.get("seat"), row.get("delegate_profile")
-            if (type(index) is int and index != seat and isinstance(driver, dict)
-                    and str(driver.get("display") or "").strip()):
-                drivers[index] = driver
+        self.status = "active" if snapshot.get("status") == "playing" else "over"
+        seats[seat].kind = "ai" if owned else "human"
         for row in [*chairs, *(snapshot.get("occupants") or [])]:
             if not isinstance(row, dict):
                 continue
             index = row.get("seat")
             if type(index) is int and 0 <= index < total:
                 profile = row.get("profile")
-                shown = drivers.get(index) or (profile if isinstance(profile, dict) else {})
+                shown = profile if isinstance(profile, dict) else {}
                 seats[index].name = str(shown.get("display") or seats[index].name)
                 kind = shown.get("kind")
                 if kind is not None or (index != seat and shown):
@@ -86,21 +81,22 @@ class OnlineRoom:
         now = int(time.time() * 1000)
         self.match = Match(id=self.room_id, kind=module.kind, created_at=now, updated_at=now,
                            version=snapshot["version"], seats=seats, state=state,
-                           mode_options=({"mode": "bot", "role": "teammate", "driver": "bot", "delegation": True}
-                                         if self.mode == "delegate" else
-                                         {"mode": "nori", "role": "opponent", "driver": "turn", "nori_seat": seat}))
+                           mode_options=({"mode": "nori", "role": "opponent", "driver": "turn", "nori_seat": seat}
+                                         if owned else {"mode": "bot", "role": "teammate", "driver": "bot",
+                                                        "delegation": self.mode == "teammate", "human_seat": seat}))
         # 在线房间不带走子日志：权威只发结构化 view（投影白名单里没有 log 数组），
         # 所以 match.log 恒为空、move_count 恒为 0，两端一致因而判定始终通过。
         # 本回合真正的 CAS 是 fence（turn_id/chair_epoch/version）+ _applied/_pending；
         # 局面本身完全以 view 为准，不依赖日志重建。
         turn = snapshot.get("turn") or {}
+        self.position = (turn.get("turn_id"), snapshot.get("chair_epoch"), snapshot.get("version"))
         deadline = turn.get("deadline")
-        valid = (snapshot.get("status") == "playing" and self.mode is not None
+        valid = (snapshot.get("status") == "playing"
                  and turn.get("seat") == seat and turn.get("phase") in ("active", "reminder", "final")
                  and all(type(v) is int and v >= 0 for v in
                          (turn.get("turn_id"), snapshot.get("chair_epoch"), snapshot.get("version")))
                  and type(deadline) in (int, float) and math.isfinite(deadline))
-        self.fence = (turn["turn_id"], snapshot["chair_epoch"], snapshot["version"]) if valid else None
+        self.fence = self.position if valid else None
         if self._pending is not None and self._pending[0] != self.fence:
             self._pending = None
         self.deadline = time.monotonic() + max(0.0, deadline - time.time()) if valid else 0.0
@@ -111,10 +107,11 @@ class OnlineRoom:
         return (not self.owner.closed and self.owner.rooms.get(self.room_id) is self
                 and getattr(self.owner.plugin, "online_link", self.owner.link) is self.owner.link
                 and self.generation is not None
-                and self.owner.link.agent_room_chat_scope(self.room_id) == self.generation)
+                and self.owner._generation(self.room_id) == self.generation)
 
     def turn_is_current(self):
-        if not self.is_current() or self.fence is None or self.deadline <= time.monotonic():
+        if (not self.is_current() or self.mode is None or self.fence is None or self.deadline <= time.monotonic()
+                or self.control_revision != self.owner.link.control_revision):
             return False
         live = self.owner.link.role_view("agent")
         turn = (live or {}).get("turn") or {}
@@ -154,7 +151,7 @@ class OnlineRoom:
 
             try:
                 result = await self.owner.link.command(
-                    "room.action", room=self.room_id, kind="agent", rid=rid, own_agent_move=True,
+                    "room.action", room=self.room_id, kind="agent", rid=rid,
                     on_agent_dispatch=current,
                     payload={"seat": seat, "expected_chair_epoch": fence[1], "turn_id": fence[0],
                              "expected_version": fence[2], "action": {"type": "move", "move": move}})
@@ -178,10 +175,9 @@ class OnlineRoom:
         return await self.apply_ai_move(seat, move, **kwargs)
 
     async def disable_delegation(self, *, reason=""):
-        if self.mode != "delegate" or not self.is_current():
+        if self.mode != "teammate" or not self.turn_is_current():
             return False
-        await self.owner.link.command("room.delegate", room=self.room_id, payload={"delegate": False})
-        return True
+        return self.owner.link.stop_agent_driving(self.room_id)
 
 
 class OnlineRooms:
@@ -190,6 +186,7 @@ class OnlineRooms:
         self.closed = False
         self.rooms = {}
         self._seen = {}
+        self._observed = {}
         self._tasks = set()
         self._unsubscribe = None
         self._admission = asyncio.Lock()
@@ -203,7 +200,9 @@ class OnlineRooms:
 
     def _changed(self, snapshot):
         if not self.closed:
-            task = asyncio.create_task(self._receive(snapshot), name="gamehub-online-room")
+            room_id = (snapshot or {}).get("room_id")
+            generation = self._generation(room_id) if room_id else None
+            task = asyncio.create_task(self._receive(snapshot, generation=generation), name="gamehub-online-room")
             self._tasks.add(task)
             task.add_done_callback(self._completed)
 
@@ -213,19 +212,22 @@ class OnlineRooms:
             from core.plugin import logger
             logger.warning("Online room event failed")
 
-    async def _receive(self, snapshot):
+    async def _receive(self, snapshot, *, generation=None):
         async with self._receive_lock:
             if not self.closed:
-                await self._receive_snapshot(snapshot)
+                await self._receive_snapshot(snapshot, source_generation=generation)
 
-    async def _receive_snapshot(self, snapshot):
+    def _generation(self, room_id):
+        return self.link.agent_room_chat_scope(room_id) or self.link.terminal_chat_scope(room_id, kind="agent")
+
+    async def _receive_snapshot(self, snapshot, *, source_generation=None):
         director = self.plugin._director
         if director is None or getattr(self.plugin, "online_link", self.link) is not self.link:
             return
         live = self.link.role_view("agent")
         room_id = (live or {}).get("room_id")
         status = (live or {}).get("status")
-        generation = self.link.agent_room_chat_scope(room_id) if room_id else None
+        generation = self._generation(room_id) if room_id else None
         # A queued disconnect or switch may run after the next subscription;
         # invalidate by the actual live generation without admitting that frame.
         for other in tuple(self.rooms):
@@ -233,25 +235,34 @@ class OnlineRooms:
                 director.cancel_match(other, "online_room_changed" if room_id else "online_disconnected")
                 self.rooms.pop(other)
                 self._seen.pop(other, None)
-        if live is None or snapshot != live:
+                self._observed.pop(other, None)
+        if (live is None or snapshot is None or snapshot.get("room_id") != room_id
+                or source_generation is not None and source_generation != generation):
             return
-        if status != "playing":
+        if snapshot != live and source_generation is None:
+            return
+        status = snapshot.get("status")
+        if status not in ("playing", "settled", "archived", "abandoned"):
             if room_id in self.rooms:
-                director.cancel_match(room_id, "online_finished" if status in ("settled", "archived", "abandoned")
-                                      else "online_turn_changed")
+                director.cancel_match(room_id, "online_turn_changed")
                 self.rooms.pop(room_id, None)
                 self._seen.pop(room_id, None)
         if status in ("waiting", "starting") and generation is not None:
+            self._observed[room_id] = snapshot
             await self._room_lifecycle(room_id)
-        if status != "playing" or generation is None:
+        if status not in ("playing", "settled", "archived", "abandoned") or generation is None:
             return
         room = self.rooms.get(room_id)
         previous_room = room
+        prior_snapshot = self._observed.get(room_id)
+        self._observed[room_id] = snapshot
         previous = room.fence if room else None
         turn = snapshot.get("turn") or {}
         incoming = (turn.get("turn_id"), snapshot.get("chair_epoch"), snapshot.get("version"))
-        if room is not None and (room.fence != incoming or room.mode != self.link.agent_move_mode(snapshot)
-                                 or room.seat != snapshot.get("seat")):
+        if room is not None and (room.position != incoming or room.status != ("active" if status == "playing" else "over")
+                                  or room.mode != self.link.agent_move_mode(snapshot)
+                                  or room.control_revision != self.link.control_revision
+                                  or room.seat != snapshot.get("seat")):
             room = None
         if room is None:
             room = OnlineRoom(self, snapshot)
@@ -260,6 +271,8 @@ class OnlineRooms:
                 self.rooms.pop(room_id, None)
                 self._seen.pop(room_id, None)
                 return
+            if previous_room is not None:
+                room.last_talk_ts = previous_room.last_talk_ts
             self.rooms[room_id] = room
         elif not room.update(snapshot):
             director.cancel_match(room_id, "online_view_unavailable")
@@ -269,18 +282,45 @@ class OnlineRooms:
         if room.fence != previous or (previous_room is not None and room is not previous_room):
             director.cancel_match(room_id, "online_turn_changed")
             self._seen.pop(room_id, None)
-        if room.fence is None or self._seen.get(room_id) == room.fence:
+        await self._dispatch_event(room, prior_snapshot, snapshot)
+        if (snapshot != live or room.fence is None or self._seen.get(room_id) == room.fence
+                or not room.turn_is_current()):
             return
         await ensure_online_room_session(self.plugin)
         if not room.turn_is_current():
             return
         grant = await director.grant_turn(room, room.seat,
-                                          "delegated_human" if room.mode == "delegate" else "nori_turn",
+                                          "delegated_human" if room.mode == "teammate" else "nori_turn",
                                           reason="online_turn")
         if grant is not None:
             # The director's local default only recognizes GAME_SID as shared.
             grant.shared_session = True
             self._seen[room_id] = room.fence
+
+    async def _dispatch_event(self, room, prior, current):
+        dispatcher = getattr(getattr(self.plugin, "runtime", None), "dispatch_online_event", None)
+        if dispatcher is None or prior is None:
+            return
+        if current["status"] == "playing" and prior["status"] in ("waiting", "starting"):
+            event = {"type": "start"}
+        elif prior["status"] == "playing" and current["status"] in ("settled", "archived", "abandoned"):
+            event = {"type": "over", "over": True}
+            outcome = current.get("outcome") or {}
+            if isinstance(outcome.get("text"), str):
+                event["result_text"] = outcome["text"]
+        elif (prior["status"] == current["status"] == "playing"
+              and type(prior.get("version")) is int and current.get("version") == prior["version"] + 1):
+            previous_turn = prior.get("turn") or {}
+            mover = previous_turn.get("seat")
+            if (previous_turn.get("turn_id") != prior["version"]
+                    or type(mover) is not int or not 0 <= mover < len(room.match.seats)):
+                return
+            event = {"type": "move", "seat": mover}
+        else:
+            return
+        await ensure_online_room_session(self.plugin)
+        if room.is_current():
+            await dispatcher(room, {**event, "match": room.match})
 
     async def _room_lifecycle(self, room_id):
         """The paired AI auto-readies on entry; the owner also starts when ready.
@@ -290,7 +330,7 @@ class OnlineRooms:
         happens: the AI only chats and never gets a move grant.
         """
         info = self.link.agent_room()
-        if info is None or info.get("id") != room_id:
+        if info is None or info.get("id") != room_id or not info.get("seated"):
             return
         try:
             if not info.get("ready"):
@@ -330,3 +370,4 @@ class OnlineRooms:
             await asyncio.gather(*tasks, return_exceptions=True)
         self.rooms.clear()
         self._seen.clear()
+        self._observed.clear()

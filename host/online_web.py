@@ -13,7 +13,7 @@ from ..online import OnlineError, _decode, _resign_payload
 
 _BODY_LIMIT = 20 * 1024
 _ERROR_TEXT = {
-    "installation_seated": "同一安装的玩家和 AI 在同一房间只能占一个席位。可以改为观战、接管或代打。",
+    "installation_seated": "同一安装的玩家和 AI 在同一房间只能占一个席位。可以改为加入同一席、接管或让 AI 执子。",
     "not_playing": "只有进行中的对局可以认输。",
     "invalid_origin": "请输入有效的在线服务地址。",
     "origin_blocked": "宿主不允许连接此在线服务地址。",

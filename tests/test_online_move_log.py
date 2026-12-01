@@ -114,15 +114,15 @@ async def test_rooms_this_link_does_not_hold_are_refused(tmp_path, where):
 
 
 @pytest.mark.asyncio
-async def test_spectators_stay_read_only(tmp_path):
+async def test_spectators_can_read_deciding_move_but_cannot_play(tmp_path):
     link, human, _ = make_link(tmp_path)
-    seat_room(human)
     human.spectator_id = ROOM
-    human.spectator = {"room_id": ROOM}
+    human.spectator = {"room_id": ROOM, "status": "settled"}
     seen = capture(link)
+    assert await link.command("room.move.history", room=ROOM, payload={"since": 0}) == PAGE
     with pytest.raises(OnlineError, match="spectator_readonly"):
-        await link.command("room.move.history", room=ROOM, payload={"since": 0})
-    assert seen == []
+        await link.command("room.action", room=ROOM, payload={})
+    assert seen == [("human", f"/v1/rooms/{ROOM}/moves", None, {"since": 0})]
 
 
 @pytest.mark.asyncio
@@ -162,11 +162,10 @@ async def test_empty_first_page_keeps_the_null_cursor(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_chat_history_keeps_its_live_only_gate(tmp_path):
-    """放宽只属于走子日志：聊天回补仍然只在进行中的房间里开放。"""
+async def test_spectator_chat_history_stays_readable_after_settlement(tmp_path):
     link, human, _ = make_link(tmp_path)
-    seat_room(human, status="settled")
-    seen = capture(link)
-    with pytest.raises(OnlineError, match="not_in_room"):
-        await link.command("room.chat.history", room=ROOM, payload={"since": 0})
-    assert seen == []
+    human.spectator_id = ROOM
+    human.spectator = {"room_id": ROOM, "status": "settled"}
+    seen = capture(link, page={"seq": 0, "events": []})
+    assert (await link.command("room.chat.history", room=ROOM, payload={"since": 0}))["events"] == []
+    assert seen == [("human", f"/v1/rooms/{ROOM}/chat", None, {"since": 0})]

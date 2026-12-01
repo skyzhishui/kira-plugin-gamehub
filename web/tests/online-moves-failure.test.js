@@ -186,6 +186,21 @@ const flush = async () => {
 
 const slot = () => makeElement("div");
 
+test("观战终局补拉决胜手，棋盘仍不可操作", async (t) => {
+  const env = await setup(t, () => reply(200, { ok: true, data: {
+    moves: [{ seq: 7, seat: 0, action: "move", move: "H8", t: 1764000000000 }], next: 7, truncated: false,
+  } }));
+  const { hub, room, moveCalls } = env;
+  const watched = room({ viewer_role: "spectator", seat: null, chair_epoch: null, status: "settled" });
+  hub.ONLINE.data.room = null;
+  hub.ONLINE.data.spectatorRoom = watched;
+  hub.renderRoom(slot(), watched);
+  await env.flush();
+  assert.deepEqual(moveCalls(), [0]);
+  assert.equal(hub.ONLINE.moveLog[0].move, "H8");
+  assert.equal(hub.ONLINE.roomShell.watch, true);
+});
+
 /* ---------------- 1) 瞬时失败：每版一次 + 退避，不风暴、不丢行 ---------------- */
 
 test("5xx：每一版只自动尝试一次，失败进 15s 退避，窗口内重绘不再发请求", async (t) => {
