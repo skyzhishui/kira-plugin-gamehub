@@ -169,3 +169,37 @@ async def test_spectator_chat_history_stays_readable_after_settlement(tmp_path):
     seen = capture(link, page={"seq": 0, "events": []})
     assert (await link.command("room.chat.history", room=ROOM, payload={"since": 0}))["events"] == []
     assert seen == [("human", f"/v1/rooms/{ROOM}/chat", None, {"since": 0})]
+
+
+@pytest.mark.asyncio
+async def test_driver_announcement_parks_until_the_paired_agent_is_ready(tmp_path):
+    """Turning delegation on before the agent reconnects must not drop the hint."""
+    import asyncio
+
+    link, human, agent = make_link(tmp_path)
+    agent.ready.clear()
+    sent = []
+
+    async def command(role, typ, payload, room, rid):
+        sent.append((role.kind, typ, payload))
+        return {}
+
+    link._socket_command = command
+    link._publish_driver(ROOM, (ROOM, 0, 1), True)
+    await asyncio.sleep(0.05)
+    assert sent == [], "no executor yet: keep the hint parked, do not publish a ghost AI"
+    agent.ready.set()
+    link._flush_driver()
+    await asyncio.sleep(0.05)
+    assert sent == [("human", "room.driver",
+                     {"seat": 0, "expected_chair_epoch": 1, "driving": True})]
+
+    # An older cancelled loop must not clear the replacement loop's marker.
+    link._driver_wanted[ROOM] = ((ROOM, 0, 1), False)
+    link._start_driver_loop(ROOM)
+    replacement = link._driver_current[ROOM]
+    stale = asyncio.create_task(asyncio.sleep(0))
+    link._driver_done(ROOM, stale)
+    assert link._driver_current.get(ROOM) is replacement
+    replacement.cancel()
+    await asyncio.gather(replacement, return_exceptions=True)
