@@ -406,10 +406,10 @@ def _board_last_move(kind: str, state: dict) -> tuple[int, str] | None:
 
 def _chess_situation(
     match: Any, seat: int, names: list[str]
-) -> tuple[str, str, str]:
+) -> tuple[str | None, str, str]:
     """The public event that triggered this chess (gomoku/reversi) turn.
 
-    Returns ``(fact, turn_prefix, turn_suffix)``: the fact sentence and the
+    Returns ``(fact, turn_prefix, turn_suffix)``: the optional fact and the
     turn-phrase pieces (``现在``/``仍`` plus an optional suffix such as
     ``先行``), so the notice folds the actor into one
     "…，现在轮到你（<agent>，执<label>）" clause instead of a second
@@ -431,8 +431,9 @@ def _chess_situation(
         if previous is None or not 0 <= previous[0] < len(names):
             count_key = "plies" if kind == "chess" else "moves"
             count = move_state.get(count_key)
-            opening = type(count) is int and count == 0 and move_state.get("last") is None
-            return "对局开始", "现在", "先行" if seat == 0 and opening else ""
+            if type(count) is int and count == 0 and move_state.get("last") is None:
+                return "对局开始", "现在", "先行" if seat == 0 else ""
+            return None, "现在", ""
         mover, move = previous
     mover_name = names[mover] if 0 <= mover < len(names) else "对手"
     if mover == seat:
@@ -542,9 +543,10 @@ def build_turn_notice(
         f"若缺失，先调用 {state_tool} 查看局面再行动。"
     )
     situation, prefix, suffix = _chess_situation(match, seat, names)
+    turn = _turn_phrase(prefix, suffix=suffix)
+    event = f"{situation}，{turn}" if situation else turn
     return (
-        f"[System: 对局通知 · {move_count} 手：{situation}，"
-        f"{_turn_phrase(prefix, suffix=suffix)}。{fallback_line}]"
+        f"[System: 对局通知 · {move_count} 手：{event}。{fallback_line}]"
     )
 
 

@@ -274,10 +274,10 @@ def test_chess_first_move_folds_the_actor_into_one_clause():
 
 
 @pytest.mark.parametrize(("last", "to_play", "seat", "move_fact"), [
-    (0, 2, 1, "Human 刚落子 A15"),
-    (None, 2, 0, "对局开始"),
-    (225, 2, 0, "对局开始"),
-    (0, 3, 0, "对局开始"),
+    (0, 2, 1, "Human 刚落子 A15，"),
+    (None, 2, 0, ""),
+    (225, 2, 0, ""),
+    (0, 3, 0, ""),
 ])
 def test_logless_gomoku_notice_uses_valid_coordinates_only(last, to_play, seat, move_fact):
     match = _gomoku_match("m-gomoku", moves=[(0, "A15")])
@@ -287,8 +287,40 @@ def test_logless_gomoku_notice_uses_valid_coordinates_only(last, to_play, seat, 
     text = build_turn_notice(match, seat=seat, kind="nori_turn", move_count=0)
     # Logless matches take the count from the board projection, not the caller's
     # always-zero online snapshot count.
-    assert f"{match.state['moves']} 手：{move_fact}，现在轮到你" in text
+    assert text.startswith(f"[System: 对局通知 · 1 手：{move_fact}现在轮到你（")
     assert "先行" not in text
+
+
+@pytest.mark.parametrize(("plies", "last", "opening"), [
+    (0, None, True),
+    (0, {}, False),
+    (2, None, False),
+    (2, {}, False),
+])
+def test_logless_chess_notice_only_claims_opening_with_zero_plies_and_no_last(
+    plies, last, opening,
+):
+    module = games.get("chess")
+    state = module.create(SimpleNamespace(seed=1, options={}))
+    if plies:
+        state = module.apply(state, 0, "e2e4").state
+        state = module.apply(state, 1, "e7e5").state
+    state.pop("last", None)
+    if last is not None:
+        state["last"] = last
+    match = Match(
+        id="m-chess", kind="chess", created_at=0, updated_at=0, version=1,
+        state=state,
+        seats=[SeatInfo(kind="ai", name="AI", token=""),
+               SeatInfo(kind="human", name="Human", token="")],
+    )
+
+    text = build_turn_notice(match, seat=0, kind="nori_turn", move_count=0, plugin=_plugin())
+
+    turn_clause = "现在轮到你（汐祈（Seki），执白方）"
+    if opening:
+        turn_clause = f"对局开始，{turn_clause}先行"
+    assert text.startswith(f"[System: 对局通知 · {plies} 手：{turn_clause}。盘面")
 
 
 def test_logless_online_notice_uses_state_move_count():
