@@ -605,9 +605,9 @@ test("座位卡显示谁在执子：代下时画 AI 且不标「你」，AI 在�
   });
   const profiles = { human, agent };
   // 每次换一个槽位：壳随之重建（桩 DOM 里 textContent="" 不清 children，不能跨帧比对）。
-  const render = (roomView) => {
+  const render = (roomView, profileOverrides = profiles) => {
     const slot = globalThis.document.createElement("div");
-    ONLINE.data = { writable: true, room: roomView, spectatorRoom: null, profiles,
+    ONLINE.data = { writable: true, room: roomView, spectatorRoom: null, profiles: profileOverrides,
       agentRoom: { id: room, kind: "gomoku", status: "playing", owned: true, ready: true,
         canStart: false, agentDriving: roomView.agentDriving, seated: false } };
     renderRoom(slot, roomView);
@@ -646,6 +646,17 @@ test("座位卡显示谁在执子：代下时画 AI 且不标「你」，AI 在�
   }));
   assert.ok(textOf(chairOnly).includes("AI 队友"));
   assert.equal(classOf(chairOnly).includes("pill you"), false, "椅子是本机 AI 时也不标「你」");
+
+  // 5) 本机拿不到 agent 身份，房里却有别人的 AI：不能把别人 AI 当成本机在席，
+  //    玩家自己的座位仍是他本人 +「你」，不折成观战。
+  const otherAgent = { identity_id: "id_other_agent", kind: "agent", display: "别人的 AI", avatar_url: "" };
+  const noLocalAgent = render(
+    view({ participants: [human, otherAgent] }),
+    { human, agent: { kind: "agent", display: "AI 队友" } },
+  );
+  assert.ok(textOf(noLocalAgent).includes("阿空"), "无本机 agent 身份时本席仍画玩家");
+  assert.ok(classOf(noLocalAgent).includes("pill you"), "本席仍标「你」");
+  assert.equal(textOf(noLocalAgent).includes("别人的 AI"), false, "不把别人的 AI 画成本席");
 });
 
 test("等待房：follower 没有 occupancy 时不摆准备/发言死入口，AI 占用按 occupants 识别", async (t) => {

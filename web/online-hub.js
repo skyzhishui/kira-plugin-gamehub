@@ -2621,8 +2621,11 @@ function agentSeated(room) {
  */
 function roomSeatIdentity(room) {
   const agent = (ONLINE.data && ONLINE.data.profiles && ONLINE.data.profiles.agent) || null;
-  // 椅子本身也能说明「AI 在席」（对局帧不一定带 participants），两条依据取并集。
-  const aiSeated = agentSeated(room) || ownsAiSeat(room);
+  const agentId = agent && agent.identity_id ? agent.identity_id : "";
+  // 只有确知本机 AI 占着这间房的椅子才算 aiSeated：椅子本身（ownsAiSeat）或参与者/
+  // 占用者与本机 agent 的 identity_id 匹配。本机 agent 身份拿不到时按 false 兜底，
+  // 不能把公共房里别人的 AI 当成本机 AI，否则会把玩家自己的座位折成观战。
+  const aiSeated = !!agentId && (ownsAiSeat(room) || agentSeated(room));
   const driving = room.agentDriving === true && !aiSeated;
   return {
     driverSeat: driving && Number.isInteger(room.seat) ? room.seat : null,
