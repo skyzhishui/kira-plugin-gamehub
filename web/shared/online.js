@@ -955,7 +955,7 @@ export function seatCardRow(row, { seat = null, actingAgent = null } = {}) {
   return {
     seat: row ? row.seat : null,
     kind: shown && shown.kind === "agent" ? "ai" : "human",
-    name: shown ? shown.display : (occupied ? `座位 ${row.seat + 1}` : "空位"),
+    name: (shown && shown.display) || (occupied ? `座位 ${row.seat + 1}` : "空位"),
     joined: occupied,
     ready: row ? row.ready === true : false,
     person: shown,

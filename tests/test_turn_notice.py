@@ -285,8 +285,19 @@ def test_logless_gomoku_notice_uses_valid_coordinates_only(last, to_play, seat, 
     match.state.update(last=last, toPlay=to_play)
 
     text = build_turn_notice(match, seat=seat, kind="nori_turn", move_count=0)
-    assert f"0 手：{move_fact}，现在轮到你" in text
+    # Logless matches take the count from the board projection, not the caller's
+    # always-zero online snapshot count.
+    assert f"{match.state['moves']} 手：{move_fact}，现在轮到你" in text
     assert "先行" not in text
+
+
+def test_logless_online_notice_uses_state_move_count():
+    """Online rooms carry no log; the header must still say the real move count."""
+    match = _gomoku_match("m-online", moves=[(0, "H8"), (1, "A1")])
+    match.log.clear()
+    text = build_turn_notice(match, seat=0, kind="nori_turn", move_count=0, plugin=_plugin())
+    assert "2 手：" in text
+    assert "汐祈（Seki） 刚落子 A1" in text
 
 
 def test_every_turn_notice_has_the_same_short_shape():
@@ -361,6 +372,27 @@ def test_logless_reversi_notice_attributes_last_move_after_auto_pass():
     )
 
     text = build_turn_notice(match, seat=1, kind="nori_turn", move_count=0)
+    assert "你刚落子 C8；对手无合法落点已自动过手，仍轮到你" in text
+
+
+def test_logless_reversi_notice_attributes_own_move_when_first_player_keeps_turn():
+    """The other auto-pass direction: seat 0 keeps the turn after seat 1 passes."""
+    module = games.get("reversi")
+    state = module.create(SimpleNamespace(seed=1, options={}))
+    for move in "D6 C6 B6 B7 F4 A6 A8 C8".split():
+        state = module.apply(state, state["toPlay"] - 1, move).state
+    state = dict(state)
+    # `passed` is the 1-based passing colour (engine invariant), not a bool/count.
+    assert type(state["passed"]) is int and state["passed"] == 1
+    state["passed"], state["toPlay"] = 2, 1
+    match = Match(
+        id="m-rev-own", kind="reversi", created_at=0, updated_at=0, version=2,
+        state=state,
+        seats=[SeatInfo(kind="human", name="Human", token=""),
+               SeatInfo(kind="ai", name="AI", token="")],
+    )
+
+    text = build_turn_notice(match, seat=0, kind="nori_turn", move_count=0)
     assert "你刚落子 C8；对手无合法落点已自动过手，仍轮到你" in text
 
 

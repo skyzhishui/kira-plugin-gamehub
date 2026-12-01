@@ -75,6 +75,25 @@ except ImportError:  # standalone tests outside the host: a plain stdlib logger
 
     logger = logging.getLogger(__name__)
 
+def move_count_of(match: Any) -> int:
+    """Move count for online and offline matches.
+
+    Offline matches keep a real ``log``. Online rooms intentionally carry no
+    log mirror (the authority only sends a structured view), so fall back to
+    the authoritative count already present in the reconstructed board state.
+    """
+    log = getattr(match, "log", None) or ()
+    if log:
+        return len(log)
+    state = getattr(match, "state", None)
+    if isinstance(state, dict):
+        key = "plies" if getattr(match, "kind", "") == "chess" else "moves"
+        count = state.get(key)
+        if type(count) is int and count >= 0:
+            return count
+    return 0
+
+
 # Same target, multiple matches: list at most this many (rest = count only).
 # Defensive only — both entry paths (chat ``game_new`` and the WebUI lobby)
 # enforce one active match per actor.
@@ -560,7 +579,7 @@ def _full_payload_block(
     names = [str(getattr(s, "name", "") or "") for s in seats]
     match_id = _safe(getattr(match, "id", "") or "")
     version = getattr(match, "version", 0)
-    move_count = len(getattr(match, "log", None) or [])
+    move_count = move_count_of(match)
 
     lines = _header_lines(plugin, match, grant=grant)
 
@@ -658,7 +677,7 @@ def _assistance_sections(
 
 def _minimal_block(room: Any) -> str:
     match = room.match
-    move_count = len(getattr(match, "log", None) or [])
+    move_count = move_count_of(match)
     version = getattr(match, "version", 0)
     return "\n".join(
         [
@@ -779,7 +798,7 @@ def _header_lines(plugin: Any, match: Any, *, grant: Any = None) -> list[str]:
     except Exception:
         game_name = str(getattr(match, "kind", "") or "游戏")
     status = status_of(match)
-    move_count = len(getattr(match, "log", None) or [])
+    move_count = move_count_of(match)
     version = getattr(match, "version", 0)
     match_id = _safe(getattr(match, "id", "") or "")
 
@@ -881,7 +900,7 @@ def _describe_room(
         viewer_seat = _viewer_seat_of(match)
     match_id = _safe(getattr(match, "id", "") or "")
     version = getattr(match, "version", 0)
-    move_count = len(getattr(match, "log", None) or [])
+    move_count = move_count_of(match)
 
     lines = _header_lines(plugin, match, grant=grant)
 

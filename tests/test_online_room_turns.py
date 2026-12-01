@@ -100,6 +100,14 @@ def test_same_kind_online_chess_chairs_use_local_role_in_context(profile_kind, s
     assert "对手：WhitePlayer" in block
 
 
+def test_online_room_marks_authority_occupied_seats_as_joined():
+    from engine.match import describe_match
+
+    _plugin, room = _online_chess(1, "human")
+    assert all(seat.joined for seat in room.match.seats)
+    assert "not joined yet" not in describe_match(room.match, 1)
+
+
 @pytest.mark.parametrize(("seat", "move_fact", "side"), [
     (0, "你刚落子 Nbc3，仍", "白方"),
     (1, "WhitePlayer 刚落子 Nbc3，现在", "黑方"),

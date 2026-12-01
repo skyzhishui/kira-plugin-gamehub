@@ -76,7 +76,7 @@ import {
   shortUid,
   stateLabel,
   waitingReadiness,
-} from "./shared/online-core.js?v=k41";
+} from "./shared/online-core.js?v=k42";
 import { createOnlineLinkControl } from "./online-link-control.js?v=k1";
 
 const $ = (id) => document.getElementById(id);

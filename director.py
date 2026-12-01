@@ -78,12 +78,15 @@ except ImportError:  # standalone tests outside the host: a plain stdlib logger
     logger = logging.getLogger(__name__)
 
 try:  # production: plugin package (``<plugin>.context``)
-    from .context import note_stage_event as _note_stage_event
+    from .context import move_count_of, note_stage_event as _note_stage_event
 except ImportError:  # standalone tests import modules as top-level
     try:
-        from context import note_stage_event as _note_stage_event
+        from context import move_count_of, note_stage_event as _note_stage_event
     except ImportError:  # pragma: no cover - context unavailable
         _note_stage_event = None  # type: ignore[assignment]
+
+        def move_count_of(match):  # pragma: no cover - context unavailable
+            return len(getattr(match, "log", None) or ())
 
 # Grant states.
 ST_ACTIVE = "active"
@@ -477,6 +480,9 @@ def build_turn_notice(
     tag name and a legal example) lives in the context requirements section.
     """
     agent = _agent_name(plugin)
+    # Online rooms have no log mirror; use the board projection's authoritative
+    # count instead of the caller's always-zero online snapshot count.
+    move_count = move_count_of(match)
     state_tool = state_tool_name(str(getattr(match, "id", "") or ""))
     seats = list(getattr(match, "seats", ()) or ())
     names = [_seat_name(s, i, agent) for i, s in enumerate(seats)]
