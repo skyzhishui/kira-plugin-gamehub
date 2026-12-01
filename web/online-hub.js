@@ -38,7 +38,7 @@ import {
   roomSeatChips,
   roomStatusOverride,
   settledText,
-} from "./online-room.js?v=k9";
+} from "./online-room.js?v=k10";
 import {
   BOARD_KINDS,
   MAX_CHAT_MENTIONS,
@@ -76,8 +76,8 @@ import {
   shortUid,
   stateLabel,
   waitingReadiness,
-} from "./shared/online-core.js?v=k42";
-import { createOnlineLinkControl } from "./online-link-control.js?v=k1";
+} from "./shared/online-core.js?v=k43";
+import { createOnlineLinkControl } from "./online-link-control.js?v=k2";
 
 const $ = (id) => document.getElementById(id);
 
@@ -2510,7 +2510,7 @@ function renderAgentPanel() {
         onClick: () => joinPairedRoom(info.id),
       }));
     } else if (ONLINE.data.room && ONLINE.data.room.id === info.id) {
-      actions.appendChild(el("span", "online-note", "你已在同一席；可以手动出手，也可以接管席位或交给 AI"));
+      actions.appendChild(el("span", "online-note", "你已在同一席；接管席位可自己出手，或交给 AI 代下"));
     }
     // 观战页（服务端给出显式 takeover 预览）沿用同一接管入口；加入后由房间操作区提供。
     if (takeoverOfferNow()) {
@@ -3224,17 +3224,18 @@ function renderRoomActions(row, room, ctx) {
   } else {
     const verb = turnVerb(room);
     const aiSeat = ownsAiSeat(room);
-    hint = aiSeat
-      ? room.agentDriving === true
-        ? `${agentName()}在席执子，你也可以手动${verb}`
-        : `${agentName()}在席，这一手由你${verb}`
-      : myTurn(room)
-        ? room.agentDriving === true ? `${agentName()}正在执子，你也可以手动${verb}` : `轮到你${verb}`
-        : "等对手行动";
+    // 与 humanTurn（棋盘是否可点）同一口径：本机已能出手就别再要求接管。
+    hint = humanTurn(room)
+      ? `轮到你${verb}`
+      : aiSeat
+        ? `${agentName()}在席执子；接管席位后由你上场`
+        : myTurn(room)
+          ? `${agentName()}正在执子；停掉代下后由你${verb}`
+          : "等对手行动";
     // 未坐下：说明只能看，不给落子文案
     if (room.viewerRole !== "player" || room.seat === null) hint = "观战中：只能看，不能出手";
 
-    // 只切本机主 AI 的执子模式；不改变席位或人类手动权限。
+    // 只切本机主 AI 的执子模式：代下期间人类不出手，停掉后恢复。
     // 加入 ≠ 接管：AI 仍在席时先给「接管这一席」，接管后才出现执子开关。
     if (room.viewerRole === "player" && room.seat !== null && !ownsAiSeat(room)) {
       const delegated = room.agentDriving === true;

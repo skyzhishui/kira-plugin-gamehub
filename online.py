@@ -630,6 +630,10 @@ class OnlineLink:
         self._fixed_fingerprint: tuple[int, bytes] | None = None
         self._control: dict | None = None
         self._control_revision = 0
+        self._driver_wanted: dict[str, tuple[tuple[str, int, int], bool]] = {}
+        self._driver_current: dict[str, asyncio.Task] = {}
+        self._driver_parked: set[str] = set()
+        self._driver_tasks: set[asyncio.Task] = set()
         self._takeover_fence: tuple[str, int, int] | None = None
         self._pair_tasks: dict[str, asyncio.Task] = {}
         self._resume: dict | None = None
@@ -849,6 +853,12 @@ class OnlineLink:
         self._control_revision += 1
         tasks = [role.task for role in roles.values() if role.task is not None] + list(self._pair_tasks.values())
         self._pair_tasks.clear()
+        driver_tasks = list(self._driver_tasks)
+        self._driver_tasks = set()
+        self._driver_wanted.clear()
+        self._driver_current.clear()
+        self._driver_parked.clear()
+        tasks.extend(driver_tasks)
         for task in tasks:
             task.cancel()
         # Invalidate views and notify subscribers before waiting for transport cleanup.
@@ -1207,8 +1217,96 @@ class OnlineLink:
         if control != self._control:
             self._control = control
             self._control_changed(room)
+            self._publish_driver(room, binding, control["agent_driving"])
         self._schedule_pair(human)
         return {"applied": True, "room_id": room, **payload}
+
+    def _publish_driver(self, room: str, binding: tuple[str, int, int], driving: bool) -> None:
+        """Publish who acts for this seat (display hint, best effort).
+
+        The human's own socket carries every change, so a rapid on→off cannot
+        be reordered across two connections; a per-room serial loop coalesces
+        intermediate toggles and always sends the last desired state last. The
+        authority still resolves the paired agent and re-checks the chair.
+        """
+        self._driver_wanted[room] = (binding, driving)
+        # A new target may be sendable even when the parked one was not.
+        self._driver_parked.discard(room)
+        if room not in self._driver_current:
+            self._start_driver_loop(room)
+
+    def _start_driver_loop(self, room: str) -> None:
+        task = asyncio.create_task(self._driver_loop(room), name=f"gamehub-driver-{room}")
+        self._driver_current[room] = task
+        self._driver_tasks.add(task)
+        task.add_done_callback(lambda done: self._driver_done(room, done))
+
+    def _driver_done(self, room: str, done: asyncio.Task) -> None:
+        self._driver_tasks.discard(done)
+        # An older cancelled loop must not clear the marker of the loop that
+        # replaced it: only its own task may release the room.
+        if self._driver_current.get(room) is not done:
+            return
+        self._driver_current.pop(room, None)
+        if room in self._driver_parked:
+            return  # A pending state waits for the connection that can carry it.
+        if room in self._driver_wanted:
+            self._start_driver_loop(room)
+
+    def _flush_driver(self) -> None:
+        """A connection became ready: send any state parked for it."""
+        for room in list(self._driver_parked):
+            self._driver_parked.discard(room)
+            if room in self._driver_wanted and room not in self._driver_current:
+                self._start_driver_loop(room)
+
+    async def _driver_loop(self, room: str) -> None:
+        failures = 0
+        last: tuple | None = None
+        while True:
+            item = self._driver_wanted.pop(room, None)
+            if item is None:
+                return
+            if item != last:
+                # A different target gets a fresh retry budget; failures left
+                # by the previous one must not starve it.
+                failures = 0
+                last = item
+            binding, driving = item
+            human = self._roles.get("human")
+            agent = self._roles.get("agent") if driving else None
+            if (human is None or not human.ready.is_set() or human.socket is None or human.socket.closed
+                    or (driving and (agent is None or not agent.ready.is_set()
+                                     or agent.socket is None or agent.socket.closed))):
+                # Keep the last desired state until the connection that must
+                # carry it is ready; `_flush_driver` re-kicks on a ready edge.
+                self._driver_wanted.setdefault(room, item)
+                self._driver_parked.add(room)
+                return
+            payload = {"seat": binding[1], "expected_chair_epoch": binding[2], "driving": driving}
+            try:
+                await self._socket_command(human, "room.driver", payload, room, uuid4().hex)
+                failures = 0
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - display hint; never breaks the local toggle
+                _LOG.debug("GameHub driver announcement failed", exc_info=True)
+                failures += 1
+                if failures <= 2:
+                    # Retry transient socket failures; never overwrite a newer
+                    # toggle that arrived while this one was in flight.
+                    await asyncio.sleep(0.5)
+                    self._driver_wanted.setdefault(room, (binding, driving))
+                else:
+                    pending = (binding, driving)
+                    if self._driver_wanted.get(room) is None:
+                        self._driver_wanted[room] = pending
+                    # A newer toggle that landed while this attempt was in
+                    # flight must be picked up at once by `_driver_done`;
+                    # only the exhausted latest state waits for a ready edge.
+                    if self._driver_wanted.get(room) == pending:
+                        self._driver_parked.add(room)
+                    return
 
     def room_chat_scope(self, room: str) -> str | None:
         """Opaque local selection scope; not a remote authentication credential."""
@@ -1392,6 +1490,7 @@ class OnlineLink:
                 elif role.spectator_id is not None:
                     await self._send(ws, "spectate.subscribe", {}, room=role.spectator_id, rid=uuid4().hex)
                 role.ready.set()
+                self._flush_driver()
                 if role.kind == "agent" and (human := self._roles.get("human")) is not None:
                     self._schedule_pair(human)
                 delay = 1
@@ -2175,6 +2274,10 @@ class OnlineLink:
                 if kind != "human":
                     raise OnlineError("forbidden", 403)
                 return await self._human_extension(role, typ, room, payload, rid)
+            if local_lobby_chat and kind == "human" and typ == "lobby.chat":
+                # The public lobby is not the watched room: watching must not
+                # silence lobby speech, and the authority accepts it.
+                return await self._socket_command(role, typ, payload, None, rid, local_chat=True)
             if role.spectator_id is not None:
                 if typ == "room.chat" and room == role.spectator_id:
                     if role.spectator is None or role.spectator.get("status") not in _LIVE:
@@ -2182,8 +2285,6 @@ class OnlineLink:
                         raise OnlineError("not_in_room", 409)
                     return await self._socket_command(role, typ, payload, room, rid)
                 raise OnlineError("spectator_readonly", 403)
-            if local_lobby_chat and kind == "human" and typ == "lobby.chat":
-                return await self._socket_command(role, typ, payload, None, rid, local_chat=True)
             if kind == "agent" and typ == "room.action":
                 if revision != self._control_revision:
                     raise OnlineError("stale_turn", 409)

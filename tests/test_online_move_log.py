@@ -5,6 +5,8 @@
 （settled/archived/abandoned 回放是重点），鉴权与状态由服务端裁决、错误透传。
 """
 
+import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -169,3 +171,82 @@ async def test_spectator_chat_history_stays_readable_after_settlement(tmp_path):
     seen = capture(link, page={"seq": 0, "events": []})
     assert (await link.command("room.chat.history", room=ROOM, payload={"since": 0}))["events"] == []
     assert seen == [("human", f"/v1/rooms/{ROOM}/chat", None, {"since": 0})]
+
+
+@pytest.mark.asyncio
+async def test_driver_announcement_parks_until_the_paired_agent_is_ready(tmp_path):
+    """Turning delegation on before the agent reconnects must not drop the hint."""
+    link, human, agent = make_link(tmp_path)
+    agent.ready.clear()
+    sent = []
+
+    async def command(role, typ, payload, room, rid):
+        sent.append((role.kind, typ, payload))
+        return {}
+
+    link._socket_command = command
+    link._publish_driver(ROOM, (ROOM, 0, 1), True)
+    await asyncio.sleep(0.05)
+    assert sent == [], "no executor yet: keep the hint parked, do not publish a ghost AI"
+    agent.ready.set()
+    link._flush_driver()
+    await asyncio.sleep(0.05)
+    assert sent == [("human", "room.driver",
+                     {"seat": 0, "expected_chair_epoch": 1, "driving": True})]
+
+    # An older cancelled loop must not clear the replacement loop's marker.
+    link._driver_wanted[ROOM] = ((ROOM, 0, 1), False)
+    link._start_driver_loop(ROOM)
+    replacement = link._driver_current[ROOM]
+    stale = asyncio.create_task(asyncio.sleep(0))
+    link._driver_done(ROOM, stale)
+    assert link._driver_current.get(ROOM) is replacement
+    replacement.cancel()
+    await asyncio.gather(replacement, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_driver_retry_budget_resets_for_a_new_target_and_parks_on_exhaustion(tmp_path):
+    """A newer toggle gets a fresh retry budget; exhausted retries stay pending."""
+    link, human, _ = make_link(tmp_path)
+    attempts = []
+
+    async def command(role, typ, payload, room, rid):
+        attempts.append(payload["driving"])
+        raise RuntimeError("transient socket failure")
+
+    link._socket_command = command
+    link._publish_driver(ROOM, (ROOM, 0, 1), True)
+    await asyncio.sleep(0.65)  # first target has already failed once or twice
+    link._publish_driver(ROOM, (ROOM, 2, 1), False)
+    deadline = time.monotonic() + 4
+    while ROOM not in link._driver_parked and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert ROOM in link._driver_parked, "exhausted retries must park the last target"
+    assert attempts[-3:] == [False, False, False], "new target gets three attempts, not one"
+    assert link._driver_wanted.get(ROOM) == ((ROOM, 2, 1), False)
+
+
+@pytest.mark.asyncio
+async def test_driver_new_target_during_final_attempt_is_not_parked(tmp_path):
+    """A newer toggle arriving mid-final-retry restarts at once, without a ready edge."""
+    link, _, _ = make_link(tmp_path)
+    attempts = []
+
+    async def command(role, typ, payload, room, rid):
+        attempts.append(payload["driving"])
+        if len(attempts) == 3:
+            link._publish_driver(ROOM, (ROOM, 4, 1), False)
+        raise RuntimeError("transient socket failure")
+
+    link._socket_command = command
+    link._publish_driver(ROOM, (ROOM, 0, 1), True)
+    deadline = time.monotonic() + 5
+    while len(attempts) < 4 and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert attempts[:4] == [True, True, True, False], attempts
+    assert ROOM not in link._driver_parked, "a newer target must not wait for a ready edge"
+    task = link._driver_current.get(ROOM)
+    if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
