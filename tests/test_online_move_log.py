@@ -176,8 +176,6 @@ async def test_spectator_chat_history_stays_readable_after_settlement(tmp_path):
 @pytest.mark.asyncio
 async def test_driver_announcement_parks_until_the_paired_agent_is_ready(tmp_path):
     """Turning delegation on before the agent reconnects must not drop the hint."""
-    import asyncio
-
     link, human, agent = make_link(tmp_path)
     agent.ready.clear()
     sent = []

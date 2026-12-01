@@ -94,3 +94,12 @@ test("AI 入席房号：轮询重渲染从内存回填，并记住焦点/选区�
   assert.match(hub, /input\.setSelectionRange\(draft\.start/, "重渲染后恢复选区");
   assert.doesNotMatch(hub, /\b(?:localStorage|sessionStorage)\s*\.\s*setItem\b/, "草稿只进内存");
 });
+
+test("AI 在席房的状态行提示与 humanTurn 同口径", () => {
+  const hub = readFileSync(new URL("../online-hub.js", import.meta.url), "utf8");
+  const start = hub.indexOf("hint = humanTurn(room)");
+  assert.ok(start > 0, "提示要先看本机能不能出手");
+  const hint = hub.slice(start, hub.indexOf("// 未坐下", start));
+  assert.match(hint, /轮到你\$\{verb\}/, "能出手时直接写轮到你");
+  assert.doesNotMatch(hint, /hint = aiSeat\s*\?/, "不再让 AI 在席掩盖已可出手");
+});

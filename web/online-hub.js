@@ -3224,11 +3224,14 @@ function renderRoomActions(row, room, ctx) {
   } else {
     const verb = turnVerb(room);
     const aiSeat = ownsAiSeat(room);
-    hint = aiSeat
-      ? `${agentName()}在席执子；接管席位后由你上场`
-      : myTurn(room)
-        ? room.agentDriving === true ? `${agentName()}正在执子；停掉代下后由你${verb}` : `轮到你${verb}`
-        : "等对手行动";
+    // 与 humanTurn（棋盘是否可点）同一口径：本机已能出手就别再要求接管。
+    hint = humanTurn(room)
+      ? `轮到你${verb}`
+      : aiSeat
+        ? `${agentName()}在席执子；接管席位后由你上场`
+        : myTurn(room)
+          ? `${agentName()}正在执子；停掉代下后由你${verb}`
+          : "等对手行动";
     // 未坐下：说明只能看，不给落子文案
     if (room.viewerRole !== "player" || room.seat === null) hint = "观战中：只能看，不能出手";
 

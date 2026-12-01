@@ -951,13 +951,16 @@ export function seatOccupied(row) {
  * 状态。卡面跟着「正在出手的身份」走：`actingAgent` 只由调用方在
  * 「agent_driving 且椅主不是本机 AI」时传入，且只作用于 `seat` 这一席；
  * 传空时退回椅主。`actingAi` 让渲染层收起「你」——这一席此刻是 AI 在执子。
+ * `localDriving` 传本机的 `agentDriving`：明确为 false 时，自己这一席不认
+ * 尚未被 best-effort 上报清掉的权威 driver，立刻回退椅主，与可落子状态一致。
  */
-export function seatCardRow(row, { seat = null, actingAgent = null } = {}) {
+export function seatCardRow(row, { seat = null, actingAgent = null, localDriving = null } = {}) {
   const occupied = seatOccupied(row);
   const chair = (row && row.person) || null;
   // 权威公开的执子者优先于椅主（对手也能看到 AI 代下）；本机刚切换、权威帧
   // 还没到时，`actingAgent` 只补我们这一席，绝不外溢到对手。
-  const driver = (row && row.driver) || null;
+  const mine = seat !== null && row && row.seat === seat;
+  const driver = (row && row.driver) && !(mine && localDriving === false) ? row.driver : null;
   const acting = actingAgent && row && seat !== null && row.seat === seat ? actingAgent : null;
   const shown = acting || driver || chair;
   return {
