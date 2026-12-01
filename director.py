@@ -45,6 +45,7 @@ from typing import Any
 try:  # production: plugin package (``<plugin>.director``)
     from . import modes
     from .engine import games
+    from .engine.coords import COLUMNS, to_gtp
     from .engine.match import bot_move, status_of
     from .room import is_gone_move_error, is_stale_move_error
     from .tools import NOTICE_ACTOR
@@ -52,6 +53,7 @@ try:  # production: plugin package (``<plugin>.director``)
 except ImportError:  # standalone tests import these modules as top-level
     import modes
     from engine import games
+    from engine.coords import COLUMNS, to_gtp
     from engine.match import bot_move, status_of
     from room import is_gone_move_error, is_stale_move_error
     from tools import NOTICE_ACTOR
@@ -378,6 +380,27 @@ def _doudizhu_situation(match: Any, names: list[str]) -> str:
     return "轮到你行动"
 
 
+def _board_last_move(kind: str, state: dict) -> tuple[int, str] | None:
+    """Recover the mover and notation from a logless board projection."""
+    last = state.get("last")
+    if kind == "chess":
+        turn = state.get("turn")
+        if isinstance(last, dict) and turn in ("w", "b"):
+            for text in (last.get("san"), last.get("uci")):
+                if isinstance(text, str) and text.strip():
+                    return (1 if turn == "w" else 0), text.strip()
+    elif kind in ("gomoku", "reversi"):
+        size, to_play = state.get("size"), state.get("toPlay")
+        if (type(size) is int and 0 < size <= len(COLUMNS)
+                and type(last) is int and 0 <= last < size * size
+                and type(to_play) is int and to_play in (1, 2)):
+            # After a Reversi auto-pass the mover keeps the turn.
+            if kind == "reversi" and state.get("passed") == 3 - to_play:
+                return to_play - 1, to_gtp(last, size)
+            return 2 - to_play, to_gtp(last, size)
+    return None
+
+
 def _chess_situation(
     match: Any, seat: int, names: list[str]
 ) -> tuple[str, str, str]:
@@ -392,13 +415,22 @@ def _chess_situation(
     log = list(getattr(match, "log", None) or ())
     state = getattr(match, "state", None)
     auto_pass = bool(state.get("passed")) if isinstance(state, dict) else False
-    if not log:
-        return "对局开始", "现在", "先行"
-    try:
-        mover = int(getattr(log[-1], "seat", -1))
-    except (TypeError, ValueError):
-        mover = -1
-    move = str(getattr(log[-1], "move", "") or "")
+    if log:
+        try:
+            mover = int(getattr(log[-1], "seat", -1))
+        except (TypeError, ValueError):
+            mover = -1
+        move = str(getattr(log[-1], "move", "") or "")
+    else:
+        kind = getattr(match, "kind", "")
+        move_state = state if isinstance(state, dict) else {}
+        previous = _board_last_move(kind, move_state)
+        if previous is None or not 0 <= previous[0] < len(names):
+            count_key = "plies" if kind == "chess" else "moves"
+            count = move_state.get(count_key)
+            opening = type(count) is int and count == 0 and move_state.get("last") is None
+            return "对局开始", "现在", "先行" if seat == 0 and opening else ""
+        mover, move = previous
     mover_name = names[mover] if 0 <= mover < len(names) else "对手"
     if mover == seat:
         if auto_pass:
