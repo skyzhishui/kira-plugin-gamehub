@@ -74,13 +74,15 @@ class OnlineRoom:
                 profile = row.get("profile")
                 shown = profile if isinstance(profile, dict) else {}
                 seats[index].name = str(shown.get("display") or seats[index].name)
+                profile_kind = shown.get("kind")
+                if profile_kind in ("human", "agent"):
+                    seats[index].kind = "ai" if profile_kind == "agent" else "human"
                 # Authority chairs/occupants are the join truth; a reconstructed
                 # SeatInfo must not tell the model every seat is "not joined yet".
                 if row.get("occupied") is not False:
                     seats[index].joined = True
-        # The local Match models our role, not the authority's profile kinds.
-        for index, info in enumerate(seats):
-            info.kind = "ai" if (index == seat) == owned else "human"
+        # Only our seat follows local ownership: delegation keeps it human.
+        seats[seat].kind = "ai" if owned else "human"
         now = int(time.time() * 1000)
         self.match = Match(id=self.room_id, kind=module.kind, created_at=now, updated_at=now,
                            version=snapshot["version"], seats=seats, state=state,
