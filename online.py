@@ -1244,6 +1244,7 @@ class OnlineLink:
             self._start_driver_loop(room)
 
     async def _driver_loop(self, room: str) -> None:
+        failures = 0
         while True:
             item = self._driver_wanted.pop(room, None)
             if item is None:
@@ -1260,10 +1261,17 @@ class OnlineLink:
             payload = {"seat": binding[1], "expected_chair_epoch": binding[2], "driving": driving}
             try:
                 await self._socket_command(human, "room.driver", payload, room, uuid4().hex)
+                failures = 0
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - display hint; never breaks the local toggle
                 _LOG.debug("GameHub driver announcement failed", exc_info=True)
+                failures += 1
+                if failures <= 2:
+                    # Retry transient socket failures; never overwrite a newer
+                    # toggle that arrived while this one was in flight.
+                    await asyncio.sleep(0.5)
+                    self._driver_wanted.setdefault(room, (binding, driving))
 
     def room_chat_scope(self, room: str) -> str | None:
         """Opaque local selection scope; not a remote authentication credential."""
