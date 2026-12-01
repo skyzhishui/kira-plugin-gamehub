@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { normalizeRoom } from "../shared/online.js";
 
 const hubUrl = new URL("../online-hub.js", import.meta.url);
 const source = readFileSync(hubUrl, "utf8").replace(/from "(\.\/[^"\n]+)"/g,
@@ -580,6 +581,184 @@ test("加入 AI 在席房后：房间操作区给接管入口，视角仍是玩�
   assert.ok(ids.includes("online-takeover"), "同一席可以显式接管");
   assert.ok(!ids.includes("online-delegate"), "AI 仍在席时不给执子开关：加入 ≠ 接管，接管后才出现");
   assert.equal(ONLINE.roomFrame.includes("drive"), true, "执子状态参与重绘签名");
+});
+
+test("座位卡显示谁在执子：代下时画 AI 且不标「你」，AI 在席时也不标「你」", async (t) => {
+  const { ONLINE, renderRoom } = await setup(t);
+  const walk = (node, fn) => { fn(node); for (const child of node.children || []) walk(child, fn); };
+  const textOf = (node) => { let out = ""; walk(node, (n) => { out += ` ${n.textContent ?? ""}`; }); return out; };
+  const classOf = (node) => { let out = ""; walk(node, (n) => { out += ` ${n.className ?? ""}`; }); return out; };
+  const human = { identity_id: "id_human", kind: "human", display: "阿空", avatar_url: "" };
+  const opponent = { identity_id: "id_other", kind: "human", display: "对手", avatar_url: "" };
+  const agent = { identity_id: "id_agent", kind: "agent", display: "AI 队友", avatar_url: "" };
+  const view = (over = {}) => ({
+    id: room, kind: "gomoku", status: "playing", version: 3, seq: 5, seat: 0, chairEpoch: 7,
+    viewerRole: "player", participants: [human, opponent], chat: [], chatSeq: 0, chatTruncated: false,
+    agentDriving: false, occupants: [], outcome: null, notice: null,
+    turn: { seat: 0, turnId: 1, phase: "active" },
+    // 不挂棋盘（view=null）：座位卡的断言不需要画布，也免得棋种模块在测试收尾后再跑。
+    view: null,
+    seats: [
+      { seat: 0, occupied: true, person: human },
+      { seat: 1, occupied: true, person: opponent },
+    ],
+    ...over,
+  });
+  const profiles = { human, agent };
+  // 每次换一个槽位：壳随之重建（桩 DOM 里 textContent="" 不清 children，不能跨帧比对）。
+  const render = (roomView, profileOverrides = profiles) => {
+    const slot = globalThis.document.createElement("div");
+    ONLINE.data = { writable: true, room: roomView, spectatorRoom: null, profiles: profileOverrides,
+      agentRoom: { id: room, kind: "gomoku", status: "playing", owned: true, ready: true,
+        canStart: false, agentDriving: roomView.agentDriving, seated: false } };
+    renderRoom(slot, roomView);
+    return ONLINE.roomShell.seatsHost;
+  };
+
+  // 1) 人类持席、没有代下：自己的卡照常是本人 +「你」，没有代下片。
+  const humanSeat = render(view());
+  assert.ok(textOf(humanSeat).includes("阿空"));
+  assert.ok(classOf(humanSeat).includes("pill you"), "真人坐着的本席标「你」");
+  assert.equal(textOf(humanSeat).includes("代下"), false, "没有代下就不挂代下片");
+
+  // 2) 人类持席、本机 AI 代下：这一席显示 AI 的昵称与头像，且不再是「你」。
+  const driving = render(view({ agentDriving: true }));
+  assert.ok(textOf(driving).includes("AI 队友"), "代下时座位卡写 AI 的昵称");
+  assert.ok(classOf(driving).includes("agent-avatar"), "代下时座位卡挂 AI 的头像/首字占位");
+  assert.equal(classOf(driving).includes("pill you"), false, "代下的那一席不是「你」");
+  // 卡面写着 AI 的昵称：同一张卡上补一枚棋种措辞的代下片（共享渲染核心的 extraChipsOf）。
+  assert.ok(textOf(driving).includes("代下"), "代下的那一席挂代下片");
+  assert.ok(classOf(driving).includes("pill accent"), "代下片与本地对局同一套样式");
+  assert.equal(textOf(driving).split("代下").length - 1, 1, "只有代下的那一席挂，对手席不挂");
+
+  // 3) 本机 AI 自己占着椅子：画 AI，人称折成 -1，同样不标「你」。
+  const seated = render(view({
+    agentDriving: true,
+    participants: [agent, opponent],
+    seats: [{ seat: 0, occupied: true, person: agent }, { seat: 1, occupied: true, person: opponent }],
+  }));
+  assert.ok(textOf(seated).includes("AI 队友"));
+  assert.equal(classOf(seated).includes("pill you"), false, "AI 的座位不标「你」");
+  assert.equal(textOf(seated).includes("代下"), false, "AI 自己坐着椅子不算代下，不挂代下片");
+
+  // 4) 对局帧没带 participants，但椅子本身就是本机 AI：照样不算「你」。
+  const chairOnly = render(view({
+    seats: [{ seat: 0, occupied: true, person: agent }, { seat: 1, occupied: true, person: opponent }],
+  }));
+  assert.ok(textOf(chairOnly).includes("AI 队友"));
+  assert.equal(classOf(chairOnly).includes("pill you"), false, "椅子是本机 AI 时也不标「你」");
+
+  // 5) 本机拿不到 agent 身份，房里却有别人的 AI：不能把别人 AI 当成本机在席，
+  //    玩家自己的座位仍是他本人 +「你」，不折成观战。
+  const otherAgent = { identity_id: "id_other_agent", kind: "agent", display: "别人的 AI", avatar_url: "" };
+  const noLocalAgent = render(
+    view({ participants: [human, otherAgent] }),
+    { human, agent: { kind: "agent", display: "AI 队友" } },
+  );
+  assert.ok(textOf(noLocalAgent).includes("阿空"), "无本机 agent 身份时本席仍画玩家");
+  assert.ok(classOf(noLocalAgent).includes("pill you"), "本席仍标「你」");
+  assert.equal(textOf(noLocalAgent).includes("别人的 AI"), false, "不把别人的 AI 画成本席");
+});
+
+test("人称折成 -1 只认权威椅主：AI 只是在房名单里不等于持席", async (t) => {
+  const { ONLINE, renderRoom } = await setup(t);
+  const walk = (node, fn) => { fn(node); for (const child of node.children || []) walk(child, fn); };
+  const textOf = (node) => { let out = ""; walk(node, (n) => { out += ` ${n.textContent ?? ""}`; }); return out; };
+  const classOf = (node) => { let out = ""; walk(node, (n) => { out += ` ${n.className ?? ""}`; }); return out; };
+  const human = { identity_id: "id_human", kind: "human", display: "阿空", avatar_url: "" };
+  const agent = { identity_id: "id_agent", kind: "agent", display: "AI 队友", avatar_url: "" };
+  const opponent = { identity_id: "id_other", kind: "human", display: "对手", avatar_url: "" };
+  const profiles = { human, agent };
+  // 服务端 room.state → normalizeRoom → 渲染：断言走线上真实的数据契约。
+  const render = (raw, profileOverrides = profiles) => {
+    const view = normalizeRoom(raw);
+    assert.ok(view, "夹具必须是可归一的权威房间帧");
+    const slot = globalThis.document.createElement("div");
+    ONLINE.data = { writable: true, room: view, spectatorRoom: null, profiles: profileOverrides,
+      agentRoom: { id: room, kind: view.kind, status: view.status, owned: true, ready: true,
+        canStart: false, agentDriving: view.agentDriving, seated: false } };
+    renderRoom(slot, view);
+    return view;
+  };
+  const seatsOf = () => ONLINE.roomShell.seatsHost;
+  const waiting = {
+    room_id: room, kind: "uno", status: "waiting", viewer_role: "player", seat: 0, room_version: 5,
+  };
+  const chair = (person) => [{ seat: 0, occupied: true, ready: true, profile: person }];
+  const occupant = (person, seat) => ({
+    identity_id: person.identity_id, seat, ready: seat !== null, profile: person,
+  });
+
+  // 1) 本机 AI 只是等待房成员（还没绑椅子），人类已持席：玩家自己的椅子仍是「你」。
+  render({ ...waiting,
+    seat_transfer: { owner: "agent", expected_version: 5 },
+    chairs: chair(human),
+    occupants: [occupant(human, 0), occupant(agent, null)] });
+  assert.ok(textOf(seatsOf()).includes("阿空"), "人类这一席照画玩家");
+  assert.ok(classOf(seatsOf()).includes("pill you"), "AI 仅在房名单里时不能把玩家的座位折成观战");
+  assert.ok(textOf(seatsOf()).includes("AI 队友"), "还没入座的 AI 仍按成员列表显示（准备后入座）");
+
+  // 2) 本机 AI 确实持席（等待房权威 occupants 绑在同一席，可换我入座）：不标「你」。
+  render({ ...waiting,
+    seat_transfer: { owner: "human", expected_version: 5 },
+    chairs: chair(agent),
+    occupants: [occupant(agent, 0)] });
+  assert.ok(textOf(seatsOf()).includes("AI 队友"));
+  assert.equal(classOf(seatsOf()).includes("pill you"), false, "AI 坐着的这一席不标「你」");
+
+  // 3) 等待房还没带椅子资料：只认权威 occupants 里绑在我这一席的本机 AI。
+  render({ ...waiting, chairs: [], occupants: [occupant(agent, 0)] });
+  assert.equal(classOf(seatsOf()).includes("pill you"), false,
+    "occupants 座号与本席一致时，AI 同样算持席");
+
+  // 4) 本机拿不到 agent 身份：房里的 AI 身份不能反推成本机在席。
+  render({ ...waiting,
+    chairs: chair(human),
+    occupants: [occupant(human, 0), occupant(agent, null)] },
+  { human, agent: { kind: "agent", display: "AI 队友" } });
+  assert.ok(classOf(seatsOf()).includes("pill you"), "未知本机 agent 身份时仍标「你」");
+
+  // 5) 人类持席、本机 AI 代下，且 AI 另坐一席（legacy 双席）：代下仍按本席椅主显示。
+  const delegated = render({
+    room_id: room, kind: "gomoku", status: "playing", version: 3, viewer_role: "player",
+    seat: 0, chair_epoch: 2, agent_driving: true,
+    chairs: [
+      { seat: 0, occupied: true, ready: true, profile: human },
+      { seat: 1, occupied: true, ready: true, profile: agent },
+    ],
+    turn: { seat: 0, turn_id: 4, deadline: 9999999999 },
+    view: null,
+  });
+  assert.equal(delegated.agentDriving, true, "夹具确实是本机代下");
+  assert.ok(textOf(seatsOf()).includes("AI 队友"), "代下那一席改画 AI 的昵称");
+  assert.equal(classOf(seatsOf()).includes("pill you"), false, "代下那一席不是「你」");
+  assert.equal(textOf(seatsOf()).split("代下").length - 1, 1, "代下片仍挂在这一席，不被别处的 AI 椅子压掉");
+
+  // 6) 等待房换席给人类之后：权威名单只剩人类，本席照常是「你」，AI 不算在席。
+  render({ ...waiting,
+    chairs: chair(human),
+    occupants: [occupant(human, 0)],
+    seat_transfer: { owner: "agent", expected_version: 5 } });
+  assert.ok(classOf(seatsOf()).includes("pill you"));
+  assert.equal(textOf(seatsOf()).includes("AI 队友"), false, "AI 已换出这一席，不再画成在房");
+
+  // 7) 本席已有权威椅主（人类），旧/冲突的 occupants 还写着本机 AI 同席：椅主优先。
+  render({ ...waiting,
+    chairs: chair(human),
+    occupants: [occupant(human, 0), occupant(agent, 0)] });
+  assert.ok(classOf(seatsOf()).includes("pill you"), "human 持席的椅子不会被同席的旧成员名单覆盖");
+  assert.equal(textOf(seatsOf()).includes("AI 队友"), false, "冲突名单不让 AI 顶替本席");
+
+  // 8) 对局中没有本席椅主资料：成员名单不能代替椅主，occupants 一律不补证。
+  render({
+    room_id: room, kind: "gomoku", status: "playing", version: 3, viewer_role: "player",
+    seat: 0, chair_epoch: 2,
+    chairs: [{ seat: 0, occupied: true, ready: true }],
+    occupants: [occupant(agent, 0)],
+    turn: { seat: 0, turn_id: 4, deadline: 9999999999 },
+    view: null,
+  });
+  assert.ok(classOf(seatsOf()).includes("pill you"), "playing 缺椅主资料时仍按本人座位算，不折人称");
 });
 
 test("等待房：follower 没有 occupancy 时不摆准备/发言死入口，AI 占用按 occupants 识别", async (t) => {

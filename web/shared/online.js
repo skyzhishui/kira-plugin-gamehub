@@ -878,6 +878,9 @@ export function roomFrameKey(room) {
   const seats = (room.seats || []).map((row) => [
     row.seat, row.occupied ? 1 : 0, row.ready ? 1 : 0,
     row.person ? row.person.identity_id : "", row.person ? row.person.avatar_url : "",
+    // 昵称/角色也会单独变（改名、本地代下后座位改画 AI）：只比 UID+头像会让
+    // 这类帧命中旧签名而不重画座位卡。
+    row.person ? row.person.display : "", row.person ? row.person.kind : "",
   ]);
   const turn = room.turn ? [room.turn.seat, room.turn.turnId] : null;
   const roster = (room.participants || []).map((p) => p && p.identity_id);
@@ -934,6 +937,31 @@ function roomSeats(raw) {
  *  的 chairs 不带 profile），此时 occupied 是唯一证据，绝不能渲染成空位。 */
 export function seatOccupied(row) {
   return !!row && (row.occupied === true || !!row.person);
+}
+
+/**
+ * 座位卡上画谁：默认画权威椅主；本机 AI 代下我们这一席时画 AI 的公开资料。
+ *
+ * 椅子的 `profile` 永远是椅主（代下时可能还是人类），谁在出手属于本地执子
+ * 状态。卡面跟着「正在出手的身份」走：`actingAgent` 只由调用方在
+ * 「agent_driving 且椅主不是本机 AI」时传入，且只作用于 `seat` 这一席；
+ * 传空时退回椅主。`actingAi` 让渲染层收起「你」——这一席此刻是 AI 在执子。
+ */
+export function seatCardRow(row, { seat = null, actingAgent = null } = {}) {
+  const occupied = seatOccupied(row);
+  const chair = (row && row.person) || null;
+  const acting = actingAgent && row && seat !== null && row.seat === seat ? actingAgent : null;
+  const shown = acting || chair;
+  return {
+    seat: row ? row.seat : null,
+    kind: shown && shown.kind === "agent" ? "ai" : "human",
+    name: (shown && shown.display) || (occupied ? `座位 ${row.seat + 1}` : "空位"),
+    joined: occupied,
+    ready: row ? row.ready === true : false,
+    person: shown,
+    uid: shown ? shown.identity_id || "" : "",
+    actingAi: !!acting,
+  };
 }
 
 /** 服务端 `chat` 帧 → `{events, seq, truncated}`（兼容裸数组与旧 messages 字段）。 */

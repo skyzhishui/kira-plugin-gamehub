@@ -19,10 +19,10 @@ import {
   movesToLog,
   roomToMatchView,
   seatOccupied,
-} from "./shared/online-core.js?v=k41";
+} from "./shared/online-core.js?v=k42";
 import { normalizeChatMedia, mountChatMedia, disposeChatMedia } from "./shared/kira-media.js?v=k1";
-import { normalizeLobbyMedia, mountLobbyMedia, disposeLobbyMedia } from "./lobby-media.js?v=k41";
-import { emptyLogText } from "./shared/match-render.js?v=k19";
+import { normalizeLobbyMedia, mountLobbyMedia, disposeLobbyMedia } from "./lobby-media.js?v=k42";
+import { delegateWord, emptyLogText } from "./shared/match-render.js?v=k20";
 
 /** 座位显示顺序：从自己的座位起环绕，结构与对端对称；观战/无座位按服务端顺序。 */
 export function seatOrderFromViewer(room, count = 0) {
@@ -72,17 +72,45 @@ export function roomStatusOverride(room) {
  * 本地渲染层（观战 `me = -1`，不是 null）。
  * 等待房还没绑椅子时，座位由权威成员（occupants）铺出来——名单不能因为
  * 服务端还没写 chairs 就消失。
+ *
+ * 两处「谁在打这一席」的覆盖（都由调用方按本地状态判定后传入，本身保持纯函数）：
+ * - `driverSeat` + `driverPerson`：我方人类持席、但本机主 AI 正在代下。这一席的
+ *   卡片换成 AI 的公开资料（昵称/头像/agent 身份），并打上 `actingAi`——它是代理
+ *   出手的那一方，不是「你」。
+ * - `aiSeated`：本机 AI 自己占着椅子。席位卡按 AI 的资料画，人称折成 -1，
+ *   避免把 AI 的座位标成「你」（观战/无席位同一套口径）。
  */
-export function roomMatch(room, { log = null, logNext = null, logTruncated = null } = {}) {
+export function roomMatch(room, {
+  log = null,
+  logNext = null,
+  logTruncated = null,
+  driverSeat = null,
+  driverPerson = null,
+  aiSeated = false,
+} = {}) {
   const base = roomToMatchView(room);
   if (!base) return null;
   const waiting = room.status === "waiting" || room.status === "starting";
   const rawSeats = Array.isArray(room.seats) ? room.seats : [];
+  // 代理出手的那一席：座位号必须对得上，且拿到了 AI 的公开资料才算数。
+  const driving = Number.isInteger(driverSeat) && driverPerson ? driverSeat : null;
   const seats = waiting
     ? waitingSeats(room)
     : base.seats.map((seat, index) => {
-      const row = rawSeats[index];
+      // 按座位号找椅子，不靠数组下标（服务端顺序不保证）。
+      const row = rawSeats.find((item) => item && item.seat === index) || null;
       // The mirrored view exposes name and kind, but not the profile used for avatars.
+      if (index === driving) {
+        const name = String(driverPerson.display || "").trim();
+        return {
+          ...seat,
+          seat: index,
+          person: driverPerson,
+          kind: driverPerson.kind === "agent" ? "ai" : "human",
+          name: name || seat.name,
+          actingAi: true,
+        };
+      }
       return { ...seat, seat: index, person: row?.person || null };
     });
   // 走子记录：调用方显式传入优先，其次读调用方写回房间的字段（契约 ②：
@@ -90,10 +118,12 @@ export function roomMatch(room, { log = null, logNext = null, logTruncated = nul
   const rows = Array.isArray(log) ? log : Array.isArray(room.log) ? room.log : [];
   const next = Number.isInteger(logNext) ? logNext : Number.isInteger(room.logNext) ? room.logNext : 0;
   const truncated = typeof logTruncated === "boolean" ? logTruncated : room.logTruncated === true;
+  // AI 自己坐着椅子时它不是「你」：与观战同一套人称口径（-1）。
+  const me = Number.isInteger(room.seat) && !aiSeated ? room.seat : -1;
   return {
     ...base,
     seats,
-    me: room.seat === null || room.seat === undefined ? -1 : room.seat,
+    me,
     order: seatOrderFromViewer(room, seats.length),
     status: { ...base.status, resultText: settledText(room) },
     spectator: room.viewerRole !== "player",
@@ -145,10 +175,16 @@ function waitingSeats(room) {
 }
 
 /** 等待房的座位状态片：已准备/未准备（和本地对局的「等待加入」同一列）。
- * 还没绑椅子的成员给「准备后入座」——名单不会因为服务端还没写 chairs 就消失。 */
+ * 还没绑椅子的成员给「准备后入座」——名单不会因为服务端还没写 chairs 就消失。
+ * 对局中只给「代下」那一枚：卡面此刻画的是本机 AI 的昵称，用棋种措辞
+ * （代下 / 代打 / 代出）说明这一席是谁在打，不与「等待加入」的席位状态混用。 */
 export function roomSeatChips(room) {
   return ({ seat }) => {
-    if (!room || room.status !== "waiting" || !seat || !seat.joined) return [];
+    if (!room || !seat) return [];
+    if (room.status === "playing" && seat.actingAi) {
+      return [{ cls: "pill accent", text: delegateWord(room) }];
+    }
+    if (room.status !== "waiting" || !seat.joined) return [];
     if (seat.pending) return [{ cls: "pill", text: "准备后入座" }];
     return [{ cls: seat.ready ? "pill is-ready" : "pill", text: seat.ready ? "已准备" : "未准备" }];
   };

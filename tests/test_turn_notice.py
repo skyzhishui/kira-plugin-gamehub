@@ -24,6 +24,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from director import build_nudge_notice, build_stage_notice, build_turn_notice
 from engine import games
 from engine.match import LogEntry, Match, SeatInfo
@@ -271,6 +273,65 @@ def test_chess_first_move_folds_the_actor_into_one_clause():
     )
 
 
+@pytest.mark.parametrize(("last", "to_play", "seat", "move_fact"), [
+    (0, 2, 1, "Human 刚落子 A15，"),
+    (None, 2, 0, ""),
+    (225, 2, 0, ""),
+    (0, 3, 0, ""),
+])
+def test_logless_gomoku_notice_uses_valid_coordinates_only(last, to_play, seat, move_fact):
+    match = _gomoku_match("m-gomoku", moves=[(0, "A15")])
+    match.log.clear()
+    match.state.update(last=last, toPlay=to_play)
+
+    text = build_turn_notice(match, seat=seat, kind="nori_turn", move_count=0)
+    # Logless matches take the count from the board projection, not the caller's
+    # always-zero online snapshot count.
+    assert text.startswith(f"[System: 对局通知 · 1 手：{move_fact}现在轮到你（")
+    assert "先行" not in text
+
+
+@pytest.mark.parametrize(("plies", "last", "opening"), [
+    (0, None, True),
+    (0, {}, False),
+    (2, None, False),
+    (2, {}, False),
+])
+def test_logless_chess_notice_only_claims_opening_with_zero_plies_and_no_last(
+    plies, last, opening,
+):
+    module = games.get("chess")
+    state = module.create(SimpleNamespace(seed=1, options={}))
+    if plies:
+        state = module.apply(state, 0, "e2e4").state
+        state = module.apply(state, 1, "e7e5").state
+    state.pop("last", None)
+    if last is not None:
+        state["last"] = last
+    match = Match(
+        id="m-chess", kind="chess", created_at=0, updated_at=0, version=1,
+        state=state,
+        seats=[SeatInfo(kind="ai", name="AI", token=""),
+               SeatInfo(kind="human", name="Human", token="")],
+    )
+
+    text = build_turn_notice(match, seat=0, kind="nori_turn", move_count=0, plugin=_plugin())
+
+    turn_clause = "现在轮到你（汐祈（Seki），执白方）"
+    if opening:
+        turn_clause = f"对局开始，{turn_clause}先行"
+    assert text.startswith(f"[System: 对局通知 · {plies} 手：{turn_clause}。盘面")
+
+
+def test_logless_online_notice_uses_state_move_count():
+    """Online rooms carry no log; the header must still say the real move count."""
+    match = _gomoku_match("m-online", moves=[(0, "H8"), (1, "A1")])
+    match.log.clear()
+    text = build_turn_notice(match, seat=0, kind="nori_turn", move_count=0, plugin=_plugin())
+    assert "2 手：" in text
+    assert "汐祈（Seki） 刚落子 A1" in text
+
+
 def test_every_turn_notice_has_the_same_short_shape():
     """First and later turns share one identical short shape: event + folded
     actor clause + pointer; no rules/board differences."""
@@ -327,6 +388,44 @@ def test_reversi_auto_pass_continuation_keeps_one_event_line():
         state_tool="state_mrev",
         turn_clause="仍轮到你（汐祈（Seki）",
     )
+
+
+def test_logless_reversi_notice_attributes_last_move_after_auto_pass():
+    module = games.get("reversi")
+    state = module.create(SimpleNamespace(seed=1, options={}))
+    for move in "D6 C6 B6 B7 F4 A6 A8 C8".split():
+        state = module.apply(state, state["toPlay"] - 1, move).state
+    assert state["passed"] == 1 and state["toPlay"] == 2
+    match = Match(
+        id="m-rev", kind="reversi", created_at=0, updated_at=0, version=2,
+        state=state,
+        seats=[SeatInfo(kind="human", name="Human", token=""),
+               SeatInfo(kind="ai", name="AI", token="")],
+    )
+
+    text = build_turn_notice(match, seat=1, kind="nori_turn", move_count=0)
+    assert "你刚落子 C8；对手无合法落点已自动过手，仍轮到你" in text
+
+
+def test_logless_reversi_notice_attributes_own_move_when_first_player_keeps_turn():
+    """The other auto-pass direction: seat 0 keeps the turn after seat 1 passes."""
+    module = games.get("reversi")
+    state = module.create(SimpleNamespace(seed=1, options={}))
+    for move in "D6 C6 B6 B7 F4 A6 A8 C8".split():
+        state = module.apply(state, state["toPlay"] - 1, move).state
+    state = dict(state)
+    # `passed` is the 1-based passing colour (engine invariant), not a bool/count.
+    assert type(state["passed"]) is int and state["passed"] == 1
+    state["passed"], state["toPlay"] = 2, 1
+    match = Match(
+        id="m-rev-own", kind="reversi", created_at=0, updated_at=0, version=2,
+        state=state,
+        seats=[SeatInfo(kind="human", name="Human", token=""),
+               SeatInfo(kind="ai", name="AI", token="")],
+    )
+
+    text = build_turn_notice(match, seat=0, kind="nori_turn", move_count=0)
+    assert "你刚落子 C8；对手无合法落点已自动过手，仍轮到你" in text
 
 
 def test_delegated_chess_notice_keeps_a_short_identity_clause():

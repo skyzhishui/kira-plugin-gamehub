@@ -66,7 +66,6 @@ class OnlineRoom:
         self.teammate_seat = None if owned else seat
         self.mode = self.owner.link.agent_move_mode(snapshot)
         self.status = "active" if snapshot.get("status") == "playing" else "over"
-        seats[seat].kind = "ai" if owned else "human"
         for row in [*chairs, *(snapshot.get("occupants") or [])]:
             if not isinstance(row, dict):
                 continue
@@ -75,9 +74,15 @@ class OnlineRoom:
                 profile = row.get("profile")
                 shown = profile if isinstance(profile, dict) else {}
                 seats[index].name = str(shown.get("display") or seats[index].name)
-                kind = shown.get("kind")
-                if kind is not None or (index != seat and shown):
-                    seats[index].kind = "ai" if kind == "agent" else "human"
+                profile_kind = shown.get("kind")
+                if profile_kind in ("human", "agent"):
+                    seats[index].kind = "ai" if profile_kind == "agent" else "human"
+                # Authority chairs/occupants are the join truth; a reconstructed
+                # SeatInfo must not tell the model every seat is "not joined yet".
+                if row.get("occupied") is not False:
+                    seats[index].joined = True
+        # Only our seat follows local ownership: delegation keeps it human.
+        seats[seat].kind = "ai" if owned else "human"
         now = int(time.time() * 1000)
         self.match = Match(id=self.room_id, kind=module.kind, created_at=now, updated_at=now,
                            version=snapshot["version"], seats=seats, state=state,

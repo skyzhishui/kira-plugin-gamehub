@@ -19,19 +19,19 @@ import {
   normalizeChatQuote,
   normalizeEvents as normalizeSharedEvents,
   normalizeOnlineStateKira,
-} from "./online.js?v=k41";
-import { normalizeLobbyMedia } from "../lobby-media.js?v=k41";
+} from "./online.js?v=k42";
+import { normalizeLobbyMedia } from "../lobby-media.js?v=k42";
 
-export * from "./online.js?v=k41";
+export * from "./online.js?v=k42";
 
 export {
   errorCopyKira as errorCopy,
   canStartKira as canStart,
   noticeTextKira as noticeText,
   waitingReadinessKira as waitingReadiness,
-} from "./online.js?v=k41";
+} from "./online.js?v=k42";
 
-export { disposeLobbyMedia, lobbyMediaKindLabel, lobbyMediaUrl, mountLobbyMedia } from "../lobby-media.js?v=k41";
+export { disposeLobbyMedia, lobbyMediaKindLabel, lobbyMediaUrl, mountLobbyMedia } from "../lobby-media.js?v=k42";
 
 /* ---------------- 观战发言的行角色（Kira 专用补位） ---------------- */
 

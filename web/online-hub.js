@@ -22,7 +22,7 @@ import { toast } from "./shared/toast.js";
 import { GAME_NAMES } from "./shared/matches.js?v=k18";
 import { confettiBurst } from "./shared/confetti.js";
 // 在线房间与本地对局页共用同一套渲染核心与聊天面板。
-import { createMatchRender, delegateWord, turnVerb } from "./shared/match-render.js?v=k19";
+import { createMatchRender, delegateWord, turnVerb } from "./shared/match-render.js?v=k20";
 import { createChatPanel } from "./chat-panel.js?v=k21";
 import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
 import {
@@ -38,7 +38,7 @@ import {
   roomSeatChips,
   roomStatusOverride,
   settledText,
-} from "./online-room.js?v=k7";
+} from "./online-room.js?v=k9";
 import {
   BOARD_KINDS,
   MAX_CHAT_MENTIONS,
@@ -76,7 +76,7 @@ import {
   shortUid,
   stateLabel,
   waitingReadiness,
-} from "./shared/online-core.js?v=k41";
+} from "./shared/online-core.js?v=k42";
 import { createOnlineLinkControl } from "./online-link-control.js?v=k1";
 
 const $ = (id) => document.getElementById(id);
@@ -2601,7 +2601,9 @@ function agentName() {
   return display || "AI 队友";
 }
 
-/** 房间里的 AI 队友是不是已经占席（对局看椅主，等待房看权威 occupants）。 */
+/** 本机 AI 队友是否已在这间房里（对局看椅主，等待房看权威成员名单）。
+ *  注意「在房」≠「持席」：等待房的成员可能还没绑椅子（occupants 的 seat 为 null），
+ *  座位归属判断请用 agentHoldsSeat，不要拿这个函数折人称。 */
 function agentSeated(room) {
   const agentId = ONLINE.data && ONLINE.data.profiles.agent
     ? ONLINE.data.profiles.agent.identity_id
@@ -2611,6 +2613,49 @@ function agentSeated(room) {
     ...(room.occupants || []).map((row) => row && row.profile),
   ];
   return rows.some((p) => p && p.kind === "agent" && (!agentId || p.identity_id === agentId));
+}
+
+/**
+ * 本机主 AI 是否占着我这一席（权威椅主归属；「在房里 / 在名单里」不算持席）。
+ * - 本席已有权威椅主资料：一律按椅主判（是本机 agent 才认，human 持席绝不被
+ *   冲突的旧成员名单覆盖）；
+ * - 只有等待房且本席还没有椅主资料（还没绑椅子）时，才用权威 occupants 里本机
+ *   agent 的行补证：座号必须正好对得上。绝不按昵称、角色或「在不在房间」猜，
+ *   对局/开局中一律不拿成员名单代替椅主。
+ */
+function agentHoldsSeat(room) {
+  const agent = ONLINE.data && ONLINE.data.profiles && ONLINE.data.profiles.agent;
+  const agentId = agent && agent.identity_id ? agent.identity_id : "";
+  // 身份拿不到时不认（不能把别人的 AI 或空资料当成本机在席）。
+  if (!agentId) return false;
+  if (room.viewerRole !== "player" || !Number.isInteger(room.seat)) return false;
+  const seat = mySeat(room);
+  const owner = seat && seat.person ? seat.person : null;
+  if (owner) return owner.identity_id === agentId;
+  if (room.status !== "waiting") return false;
+  return (room.occupants || []).some((row) => (
+    row && row.identity_id === agentId && row.seat === room.seat
+  ));
+}
+
+/**
+ * 座位卡「谁在打这一席」的覆盖参数（交给 online-room.js 的 roomMatch，保持纯函数：
+ * 这里只读本地状态，不改棋盘能否落子）。
+ * - 人类持席但本机主 AI 正在代下：那一席显示 AI 的公开资料，也不再标「你」；
+ * - 本机 AI 自己占着椅子：人称折成 -1，AI 的座位不会被标成「你」。
+ */
+function roomSeatIdentity(room) {
+  const agent = (ONLINE.data && ONLINE.data.profiles && ONLINE.data.profiles.agent) || null;
+  // 只有本机 AI 确实是这一席的椅主才算 aiSeated（见 agentHoldsSeat）：仅仅参与这间房
+  // （等待房名单里还没绑椅子、或另坐别席）不等于持席，否则会把玩家自己的座位折成
+  // 观战，并连带压掉代下片。本机 agent 身份拿不到时按 false 兜底。
+  const aiSeated = agentHoldsSeat(room);
+  const driving = room.agentDriving === true && !aiSeated;
+  return {
+    driverSeat: driving && Number.isInteger(room.seat) ? room.seat : null,
+    driverPerson: agent,
+    aiSeated,
+  };
 }
 
 /**
@@ -2899,6 +2944,7 @@ function updateRoomShell(shell, room, ctx) {
   shell.watch = ctx.watch;
   syncPreGameLayout(shell, room);
   const match = roomMatch(room, {
+    ...roomSeatIdentity(room),
     log: ONLINE.moveRoom === room.id ? ONLINE.moveLog : [],
     logNext: ONLINE.moveNext,
     logTruncated: ONLINE.moveTruncated,
@@ -3328,6 +3374,7 @@ function syncBoard() {
   if (!shell || !shell.renderer || !room) return;
   shell.renderer.setBusy(ONLINE.moveBusy);
   shell.renderer.refresh(roomMatch(room, {
+    ...roomSeatIdentity(room),
     log: ONLINE.moveRoom === room.id ? ONLINE.moveLog : [],
     logNext: ONLINE.moveNext,
     logTruncated: ONLINE.moveTruncated,

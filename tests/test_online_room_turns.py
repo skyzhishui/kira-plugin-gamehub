@@ -8,11 +8,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from director import TurnDirector
+from context import build_game_state_context
+from director import TurnDirector, build_turn_notice
 from engine import games
+from engine.games.chess.rules import chess_from_fen
 from engine.types import CreateContext
 from host.session import ONLINE_ROOM_GROUP, ONLINE_ROOM_SID, ensure_online_room_session
-from online_room import OnlineRooms, room_session_id
+from online_room import OnlineRoom, OnlineRooms, room_session_id
 
 
 def snapshot(teammate=False):
@@ -68,6 +70,148 @@ class Link:
         return {"applied": True}
 
 
+def _online_chess(seat, profile_kind, state=None):
+    module = games.get("chess")
+    if state is None:
+        state = module.create(CreateContext(seed=7, players=2))
+    data = snapshot()
+    data["seat"] = seat
+    data["view"] = {"kind": "chess", **module.view(state, seat)}
+    data["turn"]["seat"] = module.waiting_on(state)[0]
+    for chair, name in zip(data["chairs"], ("WhitePlayer", "BlackPlayer")):
+        chair["profile"] = {"display": name, "kind": profile_kind}
+    plugin = SimpleNamespace()
+    online = plugin._online_agent = OnlineRooms(plugin, Link(data))
+    room = online.rooms[data["room_id"]] = OnlineRoom(online, data)
+    return plugin, room
+
+
+@pytest.mark.parametrize(("profile_kind", "seat_option", "colors"), [
+    ("agent", "nori_seat", "你执黑方，对方执白方"),
+    ("human", "human_seat", "BlackPlayer 执黑方，对手执白方"),
+])
+def test_same_kind_online_chess_chairs_use_local_role_in_context(profile_kind, seat_option, colors):
+    plugin, room = _online_chess(1, profile_kind)
+    assert room.match.mode_options[seat_option] == 1
+    assert [seat.name for seat in room.match.seats] == ["WhitePlayer", "BlackPlayer"]
+    assert [seat.kind for seat in room.match.seats] == ["ai" if profile_kind == "agent" else "human"] * 2
+
+    block = build_game_state_context(plugin, room.session_id, match_id=room.room_id)
+    assert f"- 执色：{colors}" in block
+    assert "对手：WhitePlayer" in block
+    assert "国际象棋 · 白方：WhitePlayer / 黑方：BlackPlayer（你）" in block
+    assert "轮到 WhitePlayer（你）" not in block
+
+
+@pytest.mark.parametrize(("kind", "profiles", "seat", "expected"), [
+    ("doudizhu", ("agent", "human", "agent"), 2, ["ai", "human", "ai"]),
+    ("doudizhu", ("human", "agent", "human"), 2, ["human", "ai", "human"]),
+    ("uno", ("agent", "human", "agent", "human"), 2, ["ai", "human", "ai", "human"]),
+    ("uno", ("human", "human", "agent", "human"), 3, ["human", "human", "ai", "human"]),
+])
+def test_online_multiplayer_seats_preserve_authority_profile_kinds(kind, profiles, seat, expected):
+    module = games.get(kind)
+    state = module.create(CreateContext(seed=7, players=len(profiles)))
+    if kind == "doudizhu":
+        for index in range(seat):
+            state = module.apply(state, index, "pass").state
+    else:
+        state["current"] = seat
+    assert module.waiting_on(state) == [seat]
+    data = snapshot()
+    data["seat"] = seat
+    data["view"] = {"kind": kind, **module.view(state, seat)}
+    data["turn"]["seat"] = seat
+    data["chairs"] = [
+        {"seat": index, "occupied": True, "profile": {"display": f"Player{index}", "kind": profile_kind}}
+        for index, profile_kind in enumerate(profiles)
+    ]
+    plugin = SimpleNamespace()
+    online = plugin._online_agent = OnlineRooms(plugin, Link(data))
+
+    room = online.rooms[data["room_id"]] = OnlineRoom(online, data)
+
+    assert [info.kind for info in room.match.seats] == expected
+    own = profiles[seat] == "agent"
+    if own:
+        assert room.match.mode_options["nori_seat"] == seat
+        assert room.teammate_seat is None and room.mode == "own"
+    else:
+        assert room.match.mode_options["human_seat"] == seat
+        assert room.match.mode_options["delegation"] is True
+        assert room.teammate_seat == seat and room.mode == "teammate"
+
+    if kind == "uno":
+        private_prefix, sep = "你的手牌：", "、"
+        passive_stance = f"操作座位{seat}" if own else f"是座位{seat}「Player{seat}」的队友"
+    else:
+        private_prefix, sep = "Your PRIVATE hand with suits: ", " "
+        passive_stance = "占席参战" if own else "为人类玩家的场边队友"
+    block = build_game_state_context(plugin, room.session_id, match_id=room.room_id)
+    assert passive_stance in block
+    assert private_prefix not in block
+
+    grant = SimpleNamespace(
+        room=room, match_id=room.room_id, seat=seat,
+        kind="nori_turn" if own else "delegated_human", move_count=0,
+        state="active", notice_sent=True, deadline=time.monotonic() + 60,
+    )
+    plugin._director = SimpleNamespace(active_grant_for_match=lambda sid, match_id: grant)
+    block = build_game_state_context(plugin, room.session_id, match_id=room.room_id)
+    identity = f"是座位{seat}「Player{seat}」" if own else f"代 Player{seat} 操作座位{seat}"
+    assert identity in block
+    actor = "你" if own else "你代打"
+    assert f"轮到 Player{seat}（{actor}）" in block
+    if kind == "doudizhu" and not own:
+        assert f"受 Player{seat} 委托代打座位{seat}" in block
+    hand_lines = [line for line in block.splitlines() if line.startswith(private_prefix)]
+    assert hand_lines == [private_prefix + sep.join(data["view"]["hand"])]
+    projected_hands = room.match.state["hands" if kind == "uno" else "cards"]
+    for index, projected in enumerate(projected_hands):
+        if index != seat:
+            assert projected == [None] * data["view"]["counts"][index]
+            assert sep.join(module.view(state, index)["hand"]) not in block
+
+    grant.notice_sent = False
+    block = build_game_state_context(plugin, room.session_id, match_id=room.room_id)
+    assert private_prefix not in block
+    assert "本回合行动授权" not in block
+
+
+def test_online_room_marks_authority_occupied_seats_as_joined():
+    from engine.match import describe_match
+
+    _plugin, room = _online_chess(1, "human")
+    assert all(seat.joined for seat in room.match.seats)
+    assert "not joined yet" not in describe_match(room.match, 1)
+
+
+@pytest.mark.parametrize(("seat", "move_fact", "side"), [
+    (0, "你刚落子 Nbc3，仍", "白方"),
+    (1, "WhitePlayer 刚落子 Nbc3，现在", "黑方"),
+])
+def test_online_chess_turn_notice_reads_last_move_without_log(seat, move_fact, side):
+    module = games.get("chess")
+    before = chess_from_fen("4k3/8/8/8/8/8/4N3/1N2K3 w - - 0 1")
+    state = module.apply(before, 0, "b1c3").state
+    assert state["plies"] > 0 and state["turn"] == "b" and state["last"]["san"] == "Nbc3"
+    _, room = _online_chess(seat, "agent", state)
+    assert not room.match.log
+
+    text = build_turn_notice(room.match, seat=seat, kind="nori_turn", move_count=0)
+    assert f"{move_fact}轮到你（nori，执{side}）" in text
+    assert "对局开始" not in text and "先行" not in text
+
+
+@pytest.mark.parametrize(("seat", "side", "suffix"), [(0, "白方", "先行"), (1, "黑方", "")])
+def test_online_chess_opening_only_first_mover_gets_first_move_suffix(seat, side, suffix):
+    _, room = _online_chess(seat, "agent")
+    assert room.match.state["plies"] == 0 and "last" not in room.match.state
+
+    text = build_turn_notice(room.match, seat=seat, kind="nori_turn", move_count=0)
+    assert f"对局开始，现在轮到你（nori，执{side}）{suffix}。" in text
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("teammate", [False, True])
 async def test_online_uses_shared_director_and_independent_session(teammate):
@@ -91,7 +235,6 @@ async def test_online_uses_shared_director_and_independent_session(teammate):
         assert grant.session_id == room_session_id(data["room_id"])
         assert grant.session_id == ONLINE_ROOM_SID and grant.shared_session
         assert grant.kind == ("delegated_human" if teammate else "nori_turn")
-        from context import build_game_state_context
         block = build_game_state_context(plugin, grant.session_id, match_id=grant.match_id)
         assert block and "未提供完整局面" not in block
         await online._receive(data)

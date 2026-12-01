@@ -528,7 +528,8 @@ export function createMatchRender({
       const nameEl = el("span", "seat-name", name);
       nameEl.title = name;
       idRow.appendChild(nameEl);
-      if (isMine) idRow.appendChild(el("span", "pill you", "你"));
+      // 「你」只属于坐在这一席的人：本机 AI 代下时这张卡显示的是 AI（actingAi）。
+      if (isMine && !seat.actingAi) idRow.appendChild(el("span", "pill you", "你"));
       // 三人桌：身份由名字承担（人设名/进阶对手名/陪练名），不再叠「陪练」小片；
       // 阵营片移到状态行，名字获得完整一行（375px 不挤成「阿…」）。
       // 教练/预设局同样按驱动判定：两席 coach 局的 agent 座位绝不能挂宿主名。

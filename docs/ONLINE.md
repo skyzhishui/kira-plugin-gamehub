@@ -51,7 +51,7 @@
 - 大厅聊天按自然日分隔（今天 / 昨天 / 月日）：换天处插一条日期行并断开分组，不看时间戳也能分清是哪天说的。聊天抬头的「放大 / 还原」（`#lobby-chat-expand`，宽窄屏都有）把同一块面板（`#lobby-chat` 不搬家）切进 `.lobby-chat.is-expanded`：桌面是居中的圆角面板 `min(760px, 92vw)` × `min(680px, 86vh)`，不是拉到整屏宽的一列；窄屏（≤720px）同一状态类改成整屏 sheet，高度跟视觉视口走，软键盘弹出时输入框仍在屏幕内，发送区让开安全区。放大态的面板底色是实色 `--sheet-bg`（半透明的 `--chip-bg` 会把页面透到消息后面），两套主题一致。还原有三个入口：再点一次按钮、`Esc`、点面板外的遮罩（`.lobby-chat-backdrop`，只在放大时挂在 body 上、z-index 低于面板，压不住输入区）。打开后焦点进输入框（窄屏整屏时不抢焦点，免得弹出软键盘），关闭后还回按钮。放大态的 Esc 与 Tab 围栏绑在 `document` 上（面板会被轮询重建，绑在列节点会在重建后失效），放大只是面板状态类，轮询重绘后按内存里的状态写回，阅读位置与草稿不变；桌面不写 `--chat-sheet-h/-top`，几何全交给 CSS。
 - 六款在线棋盘：五子棋、黑白棋、国际象棋、UNO、斗地主、飞行棋；落子带 `seat`、`turn_id`、`expected_version`、`expected_chair_epoch`，由服务端复核。
 - 自家 AI 房控：两套安装的主 AI 可以自行开桌、加入、准备、开局，不需要任一方玩家占座。
-- 观战：公开房间可按房间号进入；第三方观战只有公开局面，无私牌、棋盘操作或定向提醒，但可以看对局记录和聊天。活跃房间中可用同一 `room.chat` 账本发送纯文字，显示为观战者；终局仍可查历史。观战消息只进 Kira 消息历史，不触发主 AI。局内「换席上场」以权威预览为准，命令仍为空载荷 `room.takeover`。
+- 观战：公开房间可按房间号进入；第三方观战只有公开局面（含椅主公开昵称/头像），无私牌、棋盘操作或定向提醒，但可以看对局记录和聊天。活跃房间中可用同一 `room.chat` 账本发送纯文字，显示为观战者；终局仍可查历史。观战消息只进 Kira 消息历史，不触发主 AI。局内「换席上场」以权威预览为准，命令仍为空载荷 `room.takeover`。
 - 加入 AI 在席房：同一安装的玩家不走观战，入口是「加入游戏」——订阅本安装的同一席，不新增第二席、不改 AI 的席主 / 代次，也不自动切换执子状态。进入后可手动出手、显式「接管这一席」，再用「让 AI 代下 / 停止代下」（棋种措辞随本地：代下 / 代出 / 代打）决定主 AI 是否执子。
 - 等待房同口径：AI 占席时本方玩家的入口同样是「加入游戏」（配对人类 follower 订阅），不是观战；准备 / 开局仍只认真实 occupancy，follower 不显示准备入口，但可以发言（服务端对配对 follower 的等待房发言单独准入，与成员发言共用同一份校验），只保留「换我入座」（既有 `room.seat.transfer`）与离开；换入后才可准备、开局。第三方才走观战。
 - 同安装接管与代打：双方可以驱动同一个权威席位；玩家随时可手动操作，权威局面同一版本先提交成功者生效。`room.control {agent_driving: bool}` 仅在插件本地切换主 AI 执子/队友模式，不传权威服、不改席位代次；错误语义为 `invalid_request` / `forbidden` / `spectator_readonly` / `not_in_room` / `stale_epoch`，切换时在途落子会以 `fence_lost` 判为局面已变。玩家可在房主开启 `allow_takeover` 时另行接管主 AI 的席位，真实更换椅主。等待房仍用 `room.seat.transfer {owner}` 转交真实席位。
@@ -116,6 +116,17 @@ node tests/chrome-match-golden.mjs         # 对局页整页 golden（座位/状
   `.seat.active` 且状态行写明「轮到你落子 / 等 X 落子」，不只靠颜色。头像只取权威公开头像
   （同源或同一在线服务器基址），失败或缺失退名字首字；AI 座位不写「对手 / 陪练」，
   身份片留空，称呼由在线昵称承担。
+- **谁在打这一席**：椅主与执子者不是一回事。玩家持席、本机主 AI 代下时
+  （`agent_driving` 且椅主不是本机 AI），那一席的卡改画 AI 的公开资料（昵称 / 头像 /
+  `agent` 身份）并带上 `actingAi`，不再标「你」，同一张卡补一枚棋种措辞的代下片
+  （代下 / 代打 / 代出），让人知道这席为什么写的是 AI 的名字；本机 AI 自己占着椅子时
+  人称折成 `-1`（与观战同一口径），AI 的座位也不会被标成「你」，也不挂代下片。
+  这里的「占着椅子」只认权威椅主归属：本席已有椅主资料时一律按椅主（是本机 `agent`
+  才认，human 持席不会被旧的成员名单覆盖）；只有等待房还没绑椅子、本席没有椅主资料时，
+  才用 `occupants` 里本机 `agent` 的行补证，且座号必须正好对得上。仅仅在房里 / 成员
+  名单里（等待房还没绑椅子的成员、对局中缺椅主资料）不算持席，否则会把玩家自己的座位
+  折成观战并压掉代下片。
+  两种情况都不改棋盘能否出手（`canAct` / 回合判断仍按人类持席算）。
 - **观战**：复用同一房间的公开棋盘、对局记录与聊天面板（保留「换席上场」「退出观战」与等待房的席位转移）；棋盘不可操作。
   「观战中 · 」前缀只由共享层按「没有本人座位」加一次，页面不写死前缀，
   否则会出现「观战中 · 观战中 · …」。
@@ -203,9 +214,9 @@ node tests/chrome-match-golden.mjs         # 对局页整页 golden（座位/状
 
 ### 版本与门禁
 
-- 在线相关现值：`app.css?v=k35`、`hub.js` / `match.js?v=k60`、`online-hub.js?v=k60`、
-  `shared/online.js?v=k39`、`shared/online-core.js?v=k39`、`lobby-media.js?v=k39`、
-  `shared/match-render.js?v=k19`、`chat-panel.js?v=k21`、`online-room.js?v=k5`。
+- 在线相关现值：`app.css?v=k36`、`hub.js` / `match.js?v=k65`、`online-hub.js?v=k65`、
+  `shared/online.js?v=k42`、`shared/online-core.js?v=k42`、`lobby-media.js?v=k42`、
+  `shared/match-render.js?v=k20`、`chat-panel.js?v=k21`、`online-room.js?v=k9`。
 - `web/tests/module-cache.test.js` 逐边校验 import 图：同一文件在同一页面只能有一种令牌，
   且 `match-render` / `online-room` / `chat-panel` / `shared/online.js` 各组必须带令牌并达到
   版本下限；`web/tests/asset-versions.test.js` 守 `app.css` 两页版本一致、两页入口版本一致，
