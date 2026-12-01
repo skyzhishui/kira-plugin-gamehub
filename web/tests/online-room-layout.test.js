@@ -147,6 +147,11 @@ test("轮询稳定：房间帧签名 + 单调守卫 + 未变化不重画", async
   };
   assert.equal(shared.roomFrameKey(room), shared.roomFrameKey({ ...room }));
   assert.notEqual(shared.roomFrameKey(room), shared.roomFrameKey({ ...room, version: 4 }));
+  const withDriver = { ...room, seats: [{ ...room.seats[0],
+    driver: { identity_id: "id_ai", display: "诺里", kind: "agent", avatar_url: "/a.png" } }] };
+  assert.equal(shared.roomFrameKey(withDriver), shared.roomFrameKey(withDriver));
+  assert.notEqual(shared.roomFrameKey(withDriver), shared.roomFrameKey({ ...withDriver,
+    seats: [{ ...withDriver.seats[0], driver: { ...withDriver.seats[0].driver, avatar_url: "/b.png" } }] }));
   assert.equal(shared.staleRoomFrame({ roomId: "r1", version: 4, seq: 9 }, { roomId: "r1", version: 3, seq: 9 }), true);
   assert.equal(shared.staleRoomFrame({ roomId: "r1", version: 4, seq: 9 }, { roomId: "r1", version: 4, seq: 8 }), true);
   assert.equal(shared.staleRoomFrame({ roomId: "r1", version: 4, seq: 9 }, { roomId: "r1", version: 4, seq: 10 }), false);

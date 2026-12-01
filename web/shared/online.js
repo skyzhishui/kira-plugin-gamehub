@@ -882,7 +882,7 @@ export function roomFrameKey(room) {
     // 这类帧命中旧签名而不重画座位卡。
     row.person ? row.person.display : "", row.person ? row.person.kind : "",
     row.driver ? row.driver.identity_id : "", row.driver ? row.driver.display : "",
-    row.driver ? row.driver.kind : "",
+    row.driver ? row.driver.kind : "", row.driver ? row.driver.avatar_url : "",
   ]);
   const turn = room.turn ? [room.turn.seat, room.turn.turnId] : null;
   const roster = (room.participants || []).map((p) => p && p.identity_id);

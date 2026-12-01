@@ -849,6 +849,9 @@ class OnlineLink:
         self._control_revision += 1
         tasks = [role.task for role in roles.values() if role.task is not None] + list(self._pair_tasks.values())
         self._pair_tasks.clear()
+        driver_tasks = list(getattr(self, "_driver_tasks", set()))
+        self._driver_tasks = set()
+        tasks.extend(driver_tasks)
         for task in tasks:
             task.cancel()
         # Invalidate views and notify subscribers before waiting for transport cleanup.
@@ -1225,8 +1228,10 @@ class OnlineLink:
         async def announce() -> None:
             try:
                 await self._socket_command(agent, "room.driver", payload, room, uuid4().hex)
-            except (OnlineError, asyncio.CancelledError):
-                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - display hint; never breaks the local toggle
+                _LOG.debug("GameHub driver announcement failed", exc_info=True)
 
         task = asyncio.create_task(announce(), name="gamehub-driver-announce")
         self._driver_tasks = getattr(self, "_driver_tasks", set()) | {task}
