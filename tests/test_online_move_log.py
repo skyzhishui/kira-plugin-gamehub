@@ -227,3 +227,28 @@ async def test_driver_retry_budget_resets_for_a_new_target_and_parks_on_exhausti
     assert ROOM in link._driver_parked, "exhausted retries must park the last target"
     assert attempts[-3:] == [False, False, False], "new target gets three attempts, not one"
     assert link._driver_wanted.get(ROOM) == ((ROOM, 2, 1), False)
+
+
+@pytest.mark.asyncio
+async def test_driver_new_target_during_final_attempt_is_not_parked(tmp_path):
+    """A newer toggle arriving mid-final-retry restarts at once, without a ready edge."""
+    link, _, _ = make_link(tmp_path)
+    attempts = []
+
+    async def command(role, typ, payload, room, rid):
+        attempts.append(payload["driving"])
+        if len(attempts) == 3:
+            link._publish_driver(ROOM, (ROOM, 4, 1), False)
+        raise RuntimeError("transient socket failure")
+
+    link._socket_command = command
+    link._publish_driver(ROOM, (ROOM, 0, 1), True)
+    deadline = time.monotonic() + 5
+    while len(attempts) < 4 and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert attempts[:4] == [True, True, True, False], attempts
+    assert ROOM not in link._driver_parked, "a newer target must not wait for a ready edge"
+    task = link._driver_current.get(ROOM)
+    if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

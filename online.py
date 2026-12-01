@@ -1298,10 +1298,14 @@ class OnlineLink:
                     await asyncio.sleep(0.5)
                     self._driver_wanted.setdefault(room, (binding, driving))
                 else:
-                    # Retries exhausted: keep the last state for the next ready
-                    # edge instead of losing the announcement entirely.
-                    self._driver_wanted.setdefault(room, (binding, driving))
-                    self._driver_parked.add(room)
+                    pending = (binding, driving)
+                    if self._driver_wanted.get(room) is None:
+                        self._driver_wanted[room] = pending
+                    # A newer toggle that landed while this attempt was in
+                    # flight must be picked up at once by `_driver_done`;
+                    # only the exhausted latest state waits for a ready edge.
+                    if self._driver_wanted.get(room) == pending:
+                        self._driver_parked.add(room)
                     return
 
     def room_chat_scope(self, room: str) -> str | None:
