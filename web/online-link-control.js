@@ -11,7 +11,7 @@
  * lifecycle stays testable without a framework.
  */
 
-import { resolveState } from "./shared/online-core.js?v=k42";
+import { resolveState } from "./shared/online-core.js?v=k43";
 
 /**
  * @param {{

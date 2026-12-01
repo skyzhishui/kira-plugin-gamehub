@@ -29,7 +29,7 @@ import {
   seatOrderFromViewer,
   settledText,
 } from "../online-room.js";
-import { normalizeEvents } from "../shared/online.js";
+import { humanTurn, normalizeEvents, normalizeRoom } from "../shared/online.js";
 
 const read = (rel) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
 const hub = read("online-hub.js");
@@ -189,6 +189,32 @@ test("roomMatch：没有代下 / 只是拿到 AI 资料时，人类席保持人�
   assert.equal(mine.kind, "human");
   assert.equal(mine.actingAi, undefined);
   assert.equal(match.me, 0);
+});
+
+test("roomMatch：权威 driver 公开到对手席，卡面换成 AI 的昵称与头像", () => {
+  const room = playingRoom({
+    seats: [
+      { seat: 0, occupied: true, ready: true, person: person() },
+      { seat: 1, occupied: true, ready: true, person: person({ identity_id: "id_b", display: "搭档", kind: "human" }),
+        driver: person({ identity_id: "id_c", display: "诺里", kind: "agent", avatar_url: "" }) },
+    ],
+  });
+  const match = roomMatch(room, { driverSeat: null, driverPerson: null, aiSeated: false });
+  const rival = match.seats.find((seat) => seat.seat === 1);
+  assert.equal(rival.person.identity_id, "id_c");
+  assert.equal(rival.name, "诺里");
+  assert.equal(rival.kind, "ai");
+  assert.equal(rival.actingAi, true, "对手代下席不挂「你」");
+  assert.equal(match.me, 0, "我们自己的座位不受影响");
+});
+
+test("humanTurn：代下/代打期间人类不出手，停掉后恢复", () => {
+  const driving = normalizeRoom({
+    room_id: "room-1", kind: "gomoku", status: "playing", viewer_role: "player",
+    seat: 0, chair_epoch: 2, turn: { seat: 0, turn_id: 1 }, agent_driving: true,
+  });
+  assert.equal(humanTurn(driving), false);
+  assert.equal(humanTurn({ ...driving, agentDriving: false }), true);
 });
 
 test("roomMatch：本机 AI 在席时人称折成 -1，座位顺序仍从本人座位起算", () => {

@@ -19,9 +19,9 @@ import {
   movesToLog,
   roomToMatchView,
   seatOccupied,
-} from "./shared/online-core.js?v=k42";
+} from "./shared/online-core.js?v=k43";
 import { normalizeChatMedia, mountChatMedia, disposeChatMedia } from "./shared/kira-media.js?v=k1";
-import { normalizeLobbyMedia, mountLobbyMedia, disposeLobbyMedia } from "./lobby-media.js?v=k42";
+import { normalizeLobbyMedia, mountLobbyMedia, disposeLobbyMedia } from "./lobby-media.js?v=k43";
 import { delegateWord, emptyLogText } from "./shared/match-render.js?v=k20";
 
 /** 座位显示顺序：从自己的座位起环绕，结构与对端对称；观战/无座位按服务端顺序。 */
@@ -111,7 +111,16 @@ export function roomMatch(room, {
           actingAi: true,
         };
       }
-      return { ...seat, seat: index, person: row?.person || null };
+      // 权威公开的执子者优先于椅主：对手 AI 代下/代打时，卡面也要换人。
+      const shown = row?.driver || row?.person || null;
+      return {
+        ...seat,
+        seat: index,
+        person: shown,
+        ...(row?.driver && row.driver.kind === "agent"
+          ? { kind: "ai", name: row.driver.display || seat.name, actingAi: true }
+          : {}),
+      };
     });
   // 走子记录：调用方显式传入优先，其次读调用方写回房间的字段（契约 ②：
   // 「写回 room.log / logNext / logTruncated」，任何走 roomToMatchView 的地方都拿得到）。

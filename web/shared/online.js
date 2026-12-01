@@ -881,6 +881,8 @@ export function roomFrameKey(room) {
     // 昵称/角色也会单独变（改名、本地代下后座位改画 AI）：只比 UID+头像会让
     // 这类帧命中旧签名而不重画座位卡。
     row.person ? row.person.display : "", row.person ? row.person.kind : "",
+    row.driver ? row.driver.identity_id : "", row.driver ? row.driver.display : "",
+    row.driver ? row.driver.kind : "",
   ]);
   const turn = room.turn ? [room.turn.seat, room.turn.turnId] : null;
   const roster = (room.participants || []).map((p) => p && p.identity_id);
@@ -929,6 +931,9 @@ function roomSeats(raw) {
       occupied: chair.occupied === true,
       ready: chair.ready === true,
       person: chair.profile ? normalizePerson(chair.profile) : null,
+      // 公开的「这一席此刻谁在出手」：权威在配对 AI 代下/代打时给出，
+      // 只影响显示，不改椅主、席位或权限。
+      driver: chair.driver ? normalizePerson(chair.driver) : null,
     }))
     .filter((row) => row.seat !== null);
 }
@@ -950,8 +955,11 @@ export function seatOccupied(row) {
 export function seatCardRow(row, { seat = null, actingAgent = null } = {}) {
   const occupied = seatOccupied(row);
   const chair = (row && row.person) || null;
+  // 权威公开的执子者优先于椅主（对手也能看到 AI 代下）；本机刚切换、权威帧
+  // 还没到时，`actingAgent` 只补我们这一席，绝不外溢到对手。
+  const driver = (row && row.driver) || null;
   const acting = actingAgent && row && seat !== null && row.seat === seat ? actingAgent : null;
-  const shown = acting || chair;
+  const shown = acting || driver || chair;
   return {
     seat: row ? row.seat : null,
     kind: shown && shown.kind === "agent" ? "ai" : "human",
@@ -960,7 +968,7 @@ export function seatCardRow(row, { seat = null, actingAgent = null } = {}) {
     ready: row ? row.ready === true : false,
     person: shown,
     uid: shown ? shown.identity_id || "" : "",
-    actingAi: !!acting,
+    actingAi: !!acting || !!(driver && driver.kind === "agent"),
   };
 }
 
@@ -1118,11 +1126,11 @@ export function myTurn(room) {
 /**
  * 现在能不能由「人」操作：只看轮到我。
  *
- * 主 AI 是否在替我执子（`agentDriving`）**不是**人类操作的闸门：配对的人类和 AI
- * 可以同时驱动同一席，权威按同一版本先提交者生效。棋盘/按钮因此不因代下锁死。
+ * 主 AI 代下/代打时人类不落子/不出牌（与本地对局一致）：先停掉代下，或从
+ * AI 手里接管席位，才能自己出手。`agentDriving` 是本地执子状态，权威仍复核。
  */
 export function humanTurn(room) {
-  return myTurn(room);
+  return myTurn(room) && !(room && room.agentDriving === true);
 }
 
 /** 会话是否已结束（终局/离场都算；用于关掉棋盘交互）。 */

@@ -1207,8 +1207,30 @@ class OnlineLink:
         if control != self._control:
             self._control = control
             self._control_changed(room)
+            self._publish_driver(room, binding, control["agent_driving"])
         self._schedule_pair(human)
         return {"applied": True, "room_id": room, **payload}
+
+    def _publish_driver(self, room: str, binding: tuple[str, int, int], driving: bool) -> None:
+        """Publish who acts for this seat (display hint, best effort).
+
+        The authority still authorizes by chair ownership / the paired agent;
+        the local toggle must not fail when the announcement cannot be sent.
+        """
+        agent = self._roles.get("agent")
+        if agent is None or agent.socket is None or agent.socket.closed:
+            return
+        payload = {"seat": binding[1], "expected_chair_epoch": binding[2], "driving": driving}
+
+        async def announce() -> None:
+            try:
+                await self._socket_command(agent, "room.driver", payload, room, uuid4().hex)
+            except (OnlineError, asyncio.CancelledError):
+                return
+
+        task = asyncio.create_task(announce(), name="gamehub-driver-announce")
+        self._driver_tasks = getattr(self, "_driver_tasks", set()) | {task}
+        task.add_done_callback(lambda done: getattr(self, "_driver_tasks", set()).discard(done))
 
     def room_chat_scope(self, room: str) -> str | None:
         """Opaque local selection scope; not a remote authentication credential."""
