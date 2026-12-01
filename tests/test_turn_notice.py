@@ -24,6 +24,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from director import build_nudge_notice, build_stage_notice, build_turn_notice
 from engine import games
 from engine.match import LogEntry, Match, SeatInfo
@@ -271,6 +273,22 @@ def test_chess_first_move_folds_the_actor_into_one_clause():
     )
 
 
+@pytest.mark.parametrize(("last", "to_play", "seat", "move_fact"), [
+    (0, 2, 1, "Human 刚落子 A15"),
+    (None, 2, 0, "对局开始"),
+    (225, 2, 0, "对局开始"),
+    (0, 3, 0, "对局开始"),
+])
+def test_logless_gomoku_notice_uses_valid_coordinates_only(last, to_play, seat, move_fact):
+    match = _gomoku_match("m-gomoku", moves=[(0, "A15")])
+    match.log.clear()
+    match.state.update(last=last, toPlay=to_play)
+
+    text = build_turn_notice(match, seat=seat, kind="nori_turn", move_count=0)
+    assert f"0 手：{move_fact}，现在轮到你" in text
+    assert "先行" not in text
+
+
 def test_every_turn_notice_has_the_same_short_shape():
     """First and later turns share one identical short shape: event + folded
     actor clause + pointer; no rules/board differences."""
@@ -327,6 +345,23 @@ def test_reversi_auto_pass_continuation_keeps_one_event_line():
         state_tool="state_mrev",
         turn_clause="仍轮到你（汐祈（Seki）",
     )
+
+
+def test_logless_reversi_notice_attributes_last_move_after_auto_pass():
+    module = games.get("reversi")
+    state = module.create(SimpleNamespace(seed=1, options={}))
+    for move in "D6 C6 B6 B7 F4 A6 A8 C8".split():
+        state = module.apply(state, state["toPlay"] - 1, move).state
+    assert state["passed"] == 1 and state["toPlay"] == 2
+    match = Match(
+        id="m-rev", kind="reversi", created_at=0, updated_at=0, version=2,
+        state=state,
+        seats=[SeatInfo(kind="human", name="Human", token=""),
+               SeatInfo(kind="ai", name="AI", token="")],
+    )
+
+    text = build_turn_notice(match, seat=1, kind="nori_turn", move_count=0)
+    assert "你刚落子 C8；对手无合法落点已自动过手，仍轮到你" in text
 
 
 def test_delegated_chess_notice_keeps_a_short_identity_clause():
