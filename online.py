@@ -1262,10 +1262,16 @@ class OnlineLink:
 
     async def _driver_loop(self, room: str) -> None:
         failures = 0
+        last: tuple | None = None
         while True:
             item = self._driver_wanted.pop(room, None)
             if item is None:
                 return
+            if item != last:
+                # A different target gets a fresh retry budget; failures left
+                # by the previous one must not starve it.
+                failures = 0
+                last = item
             binding, driving = item
             human = self._roles.get("human")
             agent = self._roles.get("agent") if driving else None
@@ -1291,6 +1297,12 @@ class OnlineLink:
                     # toggle that arrived while this one was in flight.
                     await asyncio.sleep(0.5)
                     self._driver_wanted.setdefault(room, (binding, driving))
+                else:
+                    # Retries exhausted: keep the last state for the next ready
+                    # edge instead of losing the announcement entirely.
+                    self._driver_wanted.setdefault(room, (binding, driving))
+                    self._driver_parked.add(room)
+                    return
 
     def room_chat_scope(self, room: str) -> str | None:
         """Opaque local selection scope; not a remote authentication credential."""

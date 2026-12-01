@@ -5,6 +5,8 @@
 （settled/archived/abandoned 回放是重点），鉴权与状态由服务端裁决、错误透传。
 """
 
+import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -203,3 +205,25 @@ async def test_driver_announcement_parks_until_the_paired_agent_is_ready(tmp_pat
     assert link._driver_current.get(ROOM) is replacement
     replacement.cancel()
     await asyncio.gather(replacement, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_driver_retry_budget_resets_for_a_new_target_and_parks_on_exhaustion(tmp_path):
+    """A newer toggle gets a fresh retry budget; exhausted retries stay pending."""
+    link, human, _ = make_link(tmp_path)
+    attempts = []
+
+    async def command(role, typ, payload, room, rid):
+        attempts.append(payload["driving"])
+        raise RuntimeError("transient socket failure")
+
+    link._socket_command = command
+    link._publish_driver(ROOM, (ROOM, 0, 1), True)
+    await asyncio.sleep(0.65)  # first target has already failed once or twice
+    link._publish_driver(ROOM, (ROOM, 2, 1), False)
+    deadline = time.monotonic() + 4
+    while ROOM not in link._driver_parked and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert ROOM in link._driver_parked, "exhausted retries must park the last target"
+    assert attempts[-3:] == [False, False, False], "new target gets three attempts, not one"
+    assert link._driver_wanted.get(ROOM) == ((ROOM, 2, 1), False)
