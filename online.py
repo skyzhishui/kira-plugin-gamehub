@@ -941,7 +941,7 @@ class OnlineLink:
         agent = self._current_room(self._roles.get("agent"))
         return (agent is not None and agent.get("room_id") == human.spectator_id
                 and agent.get("status") == "playing" and self.owns_agent_seat(agent)
-                and human.spectator_takeover[0] == agent["seat"]
+                and human.spectator_takeover == (agent["seat"], agent.get("chair_epoch"))
                 and self._binding(agent) != self._takeover_fence)
 
     def installation_seated_rooms(self) -> list[str]:

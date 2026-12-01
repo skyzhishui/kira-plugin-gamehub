@@ -175,7 +175,11 @@ class OnlineRoom:
         return await self.apply_ai_move(seat, move, **kwargs)
 
     async def disable_delegation(self, *, reason=""):
-        if self.mode != "teammate" or not self.turn_is_current():
+        # Stopping the main AI is a room-level switch, not a turn action: the
+        # watchdog's no-bot fallback runs exactly when this turn is expiring,
+        # so `turn_is_current()` would refuse to stop it. `stop_agent_driving`
+        # re-validates the live room binding and the current driving state.
+        if self.mode != "teammate" or not self.is_current():
             return False
         return self.owner.link.stop_agent_driving(self.room_id)
 
