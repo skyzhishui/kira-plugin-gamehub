@@ -60,7 +60,7 @@ import {
   isCardGame,
   delegateWord,
   waitingOnSeat,
-} from "./shared/match-render.js?v=k19";
+} from "./shared/match-render.js?v=k20";
 import "./shared/atmo.js";
 
 const $ = (id) => document.getElementById(id);

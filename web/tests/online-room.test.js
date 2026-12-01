@@ -2,7 +2,8 @@
  *
  * 覆盖四件事（对应契约里的「在线房间挂载/卡片/聊天双词表媒体/日志分页降级」）：
  * 1) roomMatch：房间投影 → 本地渲染层认的 matchLike（座位、镜像顺序、观战人称、
- *    终局文案、走子日志透传）；等待房按权威成员铺座位卡，未绑椅子也不丢人。
+ *    终局文案、走子日志透传）；等待房按权威成员铺座位卡，未绑椅子也不丢人；
+ *    本机 AI 代下/AI 在席时座位卡显示谁在执子，且不把 AI 的座位标成「你」。
  * 2) roomStatusOverride / roomEmptyLog：房间生命周期与日志「没有就是没有」的说明。
  * 3) roomSeatChips：等待房的「已准备 / 未准备 / 准备后入座」。
  * 4) 走子日志分页：mergeMoveRows 累积去重、movesLog 换算、movePageOf 只认真页面，
@@ -156,6 +157,56 @@ test("waiting rooms mark a chair occupied even without a profile", () => {
   assert.equal(match.seats[0].name, "座位 1");
 });
 
+/* ---------------- 谁在打这一席：代下 / AI 在席 ---------------- */
+
+const agentPerson = (over = {}) => ({
+  identity_id: "id_ai", display: "AI 队友", kind: "agent", avatar_url: "https://lobby.example/v1/avatars/ai", ...over,
+});
+
+test("roomMatch：人类持席但本机 AI 代下时，这一席显示 AI 的公开资料且不标「你」", () => {
+  const agent = agentPerson();
+  const room = playingRoom({ agentDriving: true });
+  const match = roomMatch(room, { driverSeat: 0, driverPerson: agent, aiSeated: false });
+  const mine = match.seats.find((seat) => seat.seat === 0);
+  assert.equal(mine.person, agent, "座位卡用 AI 的公开资料（头像/昵称来源）");
+  assert.equal(mine.person.kind, "agent");
+  assert.equal(mine.name, "AI 队友", "名字换成代下的 AI");
+  assert.equal(mine.kind, "ai", "座位卡按 AI 归类，思考/身份片才对得上");
+  assert.equal(mine.actingAi, true, "代下的那一席不是「你」");
+  // 对手席照旧。
+  assert.equal(match.seats.find((seat) => seat.seat === 1).name, "搭档");
+  assert.equal(match.me, 0, "人称仍是本人座位：棋盘交互/回合判断不受影响");
+  // 「你」小片只认「真人坐着的本席」：代下时这张卡不挂。
+  assert.match(read("shared/match-render.js"), /if \(isMine && !seat\.actingAi\)/);
+});
+
+test("roomMatch：没有代下 / 只是拿到 AI 资料时，人类席保持人类资料", () => {
+  const match = roomMatch(playingRoom({ agentDriving: false }), {
+    driverSeat: null, driverPerson: agentPerson(), aiSeated: false,
+  });
+  const mine = match.seats.find((seat) => seat.seat === 0);
+  assert.equal(mine.name, "阿空");
+  assert.equal(mine.kind, "human");
+  assert.equal(mine.actingAi, undefined);
+  assert.equal(match.me, 0);
+});
+
+test("roomMatch：本机 AI 在席时人称折成 -1，座位顺序仍从本人座位起算", () => {
+  const room = playingRoom({
+    seat: 1,
+    seats: [
+      { seat: 0, occupied: true, ready: true, person: person({ identity_id: "id_b", display: "搭档", kind: "human" }) },
+      { seat: 1, occupied: true, ready: true, person: agentPerson() },
+    ],
+  });
+  const match = roomMatch(room, { driverSeat: null, driverPerson: agentPerson(), aiSeated: true });
+  assert.equal(match.me, -1, "AI 的座位不能被标成「你」（与观战同一套人称口径）");
+  assert.deepEqual(match.order, [1, 0], "座位顺序仍按持席人的座位起环绕");
+  assert.deepEqual(match.seats.map((seat) => seat.seat), [0, 1], "座位表顺序保持服务端几何");
+  assert.equal(match.seats[1].name, "AI 队友", "AI 席位画的是它自己的公开资料");
+  assert.equal(match.spectator, false, "人称折 -1 不改「我在这间房里」这件事");
+});
+
 test("roomSeatChips：等待房三态，非等待房不插手", () => {
   const chips = roomSeatChips({ status: "waiting" });
   assert.deepEqual(chips({ seat: { joined: true, ready: true, pending: false } }), [{ cls: "pill is-ready", text: "已准备" }]);
@@ -164,6 +215,22 @@ test("roomSeatChips：等待房三态，非等待房不插手", () => {
   assert.deepEqual(chips({ seat: { joined: false } }), []);
   const playing = roomSeatChips({ status: "playing" });
   assert.deepEqual(playing({ seat: { joined: true, ready: true } }), []);
+});
+
+test("roomSeatChips：代下那一席挂一枚棋种措辞的代下片，其余席位不动", () => {
+  // 卡面写着 AI 的昵称，这枚片说明「为什么不是本人」：措辞跟本地对局一致。
+  const chips = roomSeatChips(playingRoom({ agentDriving: true }));
+  assert.deepEqual(chips({ seat: { joined: true, actingAi: true } }), [{ cls: "pill accent", text: "代下" }]);
+  assert.equal(roomSeatChips({ status: "playing", kind: "doudizhu" })({ seat: { actingAi: true } })[0].text, "代打");
+  assert.equal(roomSeatChips({ status: "playing", kind: "uno" })({ seat: { actingAi: true } })[0].text, "代出");
+  // 对手席 / 本人席没有 actingAi 就不挂；等待房也不受影响。
+  assert.deepEqual(chips({ seat: { joined: true, actingAi: false } }), []);
+  assert.deepEqual(chips({ seat: { joined: true } }), []);
+  assert.deepEqual(roomSeatChips({ status: "waiting" })({ seat: { joined: true, ready: true, actingAi: true } }),
+    [{ cls: "pill is-ready", text: "已准备" }], "等待房只讲准备态：还没开局，不挂代下片");
+  // 措辞只有一份：从共享渲染核心取，不在页面里按棋种重写。
+  assert.match(read("online-room.js"),
+    /import \{[^}]*delegateWord[^}]*\} from "\.\/shared\/match-render\.js\?v=k\d+"/);
 });
 
 /* ---------------- 状态行 / 日志说明 ---------------- */
@@ -317,6 +384,20 @@ test("共享层契约：normalizeMoves/movesToLog/publicCommandPayload/能力位
   assert.equal(Number.isInteger(match.chat[0].seat), false);
   // 这两行经面板词表换算后正好落成一条消息（media-only 也保留）。
   assert.equal(chatMessages(match.chat, { myId: "id_a" }).length, 1);
+});
+
+test("在线房间：座位卡显示谁在执子——两个 roomMatch 入口都带上本机状态", () => {
+  const calls = hub.match(/roomMatch\(room, \{\s*\.\.\.roomSeatIdentity\(room\)/g) || [];
+  const entries = hub.match(/roomMatch\(room, \{/g) || [];
+  assert.equal(entries.length, 2, "updateRoomShell 与 syncBoard 各有一处");
+  assert.equal(calls.length, entries.length, "每个 roomMatch 入口都传执子者，避免一处漏改");
+  assert.match(hub, /function roomSeatIdentity\(room\) \{/);
+  assert.match(hub, /const driving = room\.agentDriving === true && !aiSeated;/);
+  assert.match(hub, /driverSeat: driving && Number\.isInteger\(room\.seat\) \? room\.seat : null/);
+  assert.match(hub, /driverPerson: agent,/);
+  assert.match(hub, /ONLINE\.data\.profiles\.agent/, "AI 的公开资料只从服务端下发的 profiles 取");
+  // 只改座位卡显示：棋盘能否落子/回合判断仍按人类持席算。
+  assert.match(hub, /canAct: !shell\.watch && humanTurn\(current\)/);
 });
 
 /* ---------------- 页面接线（降级语义） ---------------- */

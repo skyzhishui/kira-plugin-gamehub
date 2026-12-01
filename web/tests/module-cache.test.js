@@ -25,9 +25,9 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
     ["hub.js → ./online-hub.js", 50],
     ["online-hub.js → ./shared/online-core.js", 35],
     ["online-hub.js → ./chat-panel.js", 21],
-    ["online-hub.js → ./online-room.js", 2],
-    ["online-hub.js → ./shared/match-render.js", 19],
-    ["online-room.js → ./shared/match-render.js", 19],
+    ["online-hub.js → ./online-room.js", 9],
+    ["online-hub.js → ./shared/match-render.js", 20],
+    ["online-room.js → ./shared/match-render.js", 20],
     ["online-room.js → ./shared/online-core.js", 35],
     // kira-media 是插件自己的附件层（§1 起），与共享 k18 组分开计版本。
     ["online-room.js → ./shared/kira-media.js", 1],
@@ -41,7 +41,7 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
     ["match.js → ./chat-panel.js", 21],
     // The rendered core moved to shared/match-render.js: match.js must bypass any
     // pre-k19 copy of it, and the module graph must keep one mode.js instance.
-    ["match.js → ./shared/match-render.js", 19],
+    ["match.js → ./shared/match-render.js", 20],
     // The registry itself gained a revision: every page that imports it must
     // bypass the pre-k17 copy, or old module URLs (uno?v=3 / doudizhu?v=k16)
     // keep loading from the browser cache after an upgrade.

@@ -22,7 +22,7 @@ import { toast } from "./shared/toast.js";
 import { GAME_NAMES } from "./shared/matches.js?v=k18";
 import { confettiBurst } from "./shared/confetti.js";
 // 在线房间与本地对局页共用同一套渲染核心与聊天面板。
-import { createMatchRender, delegateWord, turnVerb } from "./shared/match-render.js?v=k19";
+import { createMatchRender, delegateWord, turnVerb } from "./shared/match-render.js?v=k20";
 import { createChatPanel } from "./chat-panel.js?v=k21";
 import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
 import {
@@ -38,7 +38,7 @@ import {
   roomSeatChips,
   roomStatusOverride,
   settledText,
-} from "./online-room.js?v=k7";
+} from "./online-room.js?v=k9";
 import {
   BOARD_KINDS,
   MAX_CHAT_MENTIONS,
@@ -2614,6 +2614,24 @@ function agentSeated(room) {
 }
 
 /**
+ * 座位卡「谁在打这一席」的覆盖参数（交给 online-room.js 的 roomMatch，保持纯函数：
+ * 这里只读本地状态，不改棋盘能否落子）。
+ * - 人类持席但本机主 AI 正在代下：那一席显示 AI 的公开资料，也不再标「你」；
+ * - 本机 AI 自己占着椅子：人称折成 -1，AI 的座位不会被标成「你」。
+ */
+function roomSeatIdentity(room) {
+  const agent = (ONLINE.data && ONLINE.data.profiles && ONLINE.data.profiles.agent) || null;
+  // 椅子本身也能说明「AI 在席」（对局帧不一定带 participants），两条依据取并集。
+  const aiSeated = agentSeated(room) || ownsAiSeat(room);
+  const driving = room.agentDriving === true && !aiSeated;
+  return {
+    driverSeat: driving && Number.isInteger(room.seat) ? room.seat : null,
+    driverPerson: agent,
+    aiSeated,
+  };
+}
+
+/**
  * 本机主 AI 正坐着的权威房。玩家进这间房走「加入游戏」（订阅本安装的同一席），
  * 不是观战；加入不会新增第二席，也不改 AI 的席主/代次/执子状态。
  */
@@ -2899,6 +2917,7 @@ function updateRoomShell(shell, room, ctx) {
   shell.watch = ctx.watch;
   syncPreGameLayout(shell, room);
   const match = roomMatch(room, {
+    ...roomSeatIdentity(room),
     log: ONLINE.moveRoom === room.id ? ONLINE.moveLog : [],
     logNext: ONLINE.moveNext,
     logTruncated: ONLINE.moveTruncated,
@@ -3328,6 +3347,7 @@ function syncBoard() {
   if (!shell || !shell.renderer || !room) return;
   shell.renderer.setBusy(ONLINE.moveBusy);
   shell.renderer.refresh(roomMatch(room, {
+    ...roomSeatIdentity(room),
     log: ONLINE.moveRoom === room.id ? ONLINE.moveLog : [],
     logNext: ONLINE.moveNext,
     logTruncated: ONLINE.moveTruncated,

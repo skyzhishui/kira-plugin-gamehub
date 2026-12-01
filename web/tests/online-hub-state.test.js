@@ -582,6 +582,72 @@ test("加入 AI 在席房后：房间操作区给接管入口，视角仍是玩�
   assert.equal(ONLINE.roomFrame.includes("drive"), true, "执子状态参与重绘签名");
 });
 
+test("座位卡显示谁在执子：代下时画 AI 且不标「你」，AI 在席时也不标「你」", async (t) => {
+  const { ONLINE, renderRoom } = await setup(t);
+  const walk = (node, fn) => { fn(node); for (const child of node.children || []) walk(child, fn); };
+  const textOf = (node) => { let out = ""; walk(node, (n) => { out += ` ${n.textContent ?? ""}`; }); return out; };
+  const classOf = (node) => { let out = ""; walk(node, (n) => { out += ` ${n.className ?? ""}`; }); return out; };
+  const human = { identity_id: "id_human", kind: "human", display: "阿空", avatar_url: "" };
+  const opponent = { identity_id: "id_other", kind: "human", display: "对手", avatar_url: "" };
+  const agent = { identity_id: "id_agent", kind: "agent", display: "AI 队友", avatar_url: "" };
+  const view = (over = {}) => ({
+    id: room, kind: "gomoku", status: "playing", version: 3, seq: 5, seat: 0, chairEpoch: 7,
+    viewerRole: "player", participants: [human, opponent], chat: [], chatSeq: 0, chatTruncated: false,
+    agentDriving: false, occupants: [], outcome: null, notice: null,
+    turn: { seat: 0, turnId: 1, phase: "active" },
+    // 不挂棋盘（view=null）：座位卡的断言不需要画布，也免得棋种模块在测试收尾后再跑。
+    view: null,
+    seats: [
+      { seat: 0, occupied: true, person: human },
+      { seat: 1, occupied: true, person: opponent },
+    ],
+    ...over,
+  });
+  const profiles = { human, agent };
+  // 每次换一个槽位：壳随之重建（桩 DOM 里 textContent="" 不清 children，不能跨帧比对）。
+  const render = (roomView) => {
+    const slot = globalThis.document.createElement("div");
+    ONLINE.data = { writable: true, room: roomView, spectatorRoom: null, profiles,
+      agentRoom: { id: room, kind: "gomoku", status: "playing", owned: true, ready: true,
+        canStart: false, agentDriving: roomView.agentDriving, seated: false } };
+    renderRoom(slot, roomView);
+    return ONLINE.roomShell.seatsHost;
+  };
+
+  // 1) 人类持席、没有代下：自己的卡照常是本人 +「你」，没有代下片。
+  const humanSeat = render(view());
+  assert.ok(textOf(humanSeat).includes("阿空"));
+  assert.ok(classOf(humanSeat).includes("pill you"), "真人坐着的本席标「你」");
+  assert.equal(textOf(humanSeat).includes("代下"), false, "没有代下就不挂代下片");
+
+  // 2) 人类持席、本机 AI 代下：这一席显示 AI 的昵称与头像，且不再是「你」。
+  const driving = render(view({ agentDriving: true }));
+  assert.ok(textOf(driving).includes("AI 队友"), "代下时座位卡写 AI 的昵称");
+  assert.ok(classOf(driving).includes("agent-avatar"), "代下时座位卡挂 AI 的头像/首字占位");
+  assert.equal(classOf(driving).includes("pill you"), false, "代下的那一席不是「你」");
+  // 卡面写着 AI 的昵称：同一张卡上补一枚棋种措辞的代下片（共享渲染核心的 extraChipsOf）。
+  assert.ok(textOf(driving).includes("代下"), "代下的那一席挂代下片");
+  assert.ok(classOf(driving).includes("pill accent"), "代下片与本地对局同一套样式");
+  assert.equal(textOf(driving).split("代下").length - 1, 1, "只有代下的那一席挂，对手席不挂");
+
+  // 3) 本机 AI 自己占着椅子：画 AI，人称折成 -1，同样不标「你」。
+  const seated = render(view({
+    agentDriving: true,
+    participants: [agent, opponent],
+    seats: [{ seat: 0, occupied: true, person: agent }, { seat: 1, occupied: true, person: opponent }],
+  }));
+  assert.ok(textOf(seated).includes("AI 队友"));
+  assert.equal(classOf(seated).includes("pill you"), false, "AI 的座位不标「你」");
+  assert.equal(textOf(seated).includes("代下"), false, "AI 自己坐着椅子不算代下，不挂代下片");
+
+  // 4) 对局帧没带 participants，但椅子本身就是本机 AI：照样不算「你」。
+  const chairOnly = render(view({
+    seats: [{ seat: 0, occupied: true, person: agent }, { seat: 1, occupied: true, person: opponent }],
+  }));
+  assert.ok(textOf(chairOnly).includes("AI 队友"));
+  assert.equal(classOf(chairOnly).includes("pill you"), false, "椅子是本机 AI 时也不标「你」");
+});
+
 test("等待房：follower 没有 occupancy 时不摆准备/发言死入口，AI 占用按 occupants 识别", async (t) => {
   const { ONLINE, roomChatEnabled, agentSeated } = await setup(t);
   const agent = { identity_id: "id_agent", display: "AI", kind: "agent" };
