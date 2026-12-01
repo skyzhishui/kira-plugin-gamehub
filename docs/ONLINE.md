@@ -121,6 +121,11 @@ node tests/chrome-match-golden.mjs         # 对局页整页 golden（座位/状
   `agent` 身份）并带上 `actingAi`，不再标「你」，同一张卡补一枚棋种措辞的代下片
   （代下 / 代打 / 代出），让人知道这席为什么写的是 AI 的名字；本机 AI 自己占着椅子时
   人称折成 `-1`（与观战同一口径），AI 的座位也不会被标成「你」，也不挂代下片。
+  这里的「占着椅子」只认权威椅主归属：本席已有椅主资料时一律按椅主（是本机 `agent`
+  才认，human 持席不会被旧的成员名单覆盖）；只有等待房还没绑椅子、本席没有椅主资料时，
+  才用 `occupants` 里本机 `agent` 的行补证，且座号必须正好对得上。仅仅在房里 / 成员
+  名单里（等待房还没绑椅子的成员、对局中缺椅主资料）不算持席，否则会把玩家自己的座位
+  折成观战并压掉代下片。
   两种情况都不改棋盘能否出手（`canAct` / 回合判断仍按人类持席算）。
 - **观战**：复用同一房间的公开棋盘、对局记录与聊天面板（保留「换席上场」「退出观战」与等待房的席位转移）；棋盘不可操作。
   「观战中 · 」前缀只由共享层按「没有本人座位」加一次，页面不写死前缀，
@@ -209,9 +214,9 @@ node tests/chrome-match-golden.mjs         # 对局页整页 golden（座位/状
 
 ### 版本与门禁
 
-- 在线相关现值：`app.css?v=k35`、`hub.js` / `match.js?v=k60`、`online-hub.js?v=k60`、
-  `shared/online.js?v=k39`、`shared/online-core.js?v=k39`、`lobby-media.js?v=k39`、
-  `shared/match-render.js?v=k19`、`chat-panel.js?v=k21`、`online-room.js?v=k5`。
+- 在线相关现值：`app.css?v=k36`、`hub.js` / `match.js?v=k65`、`online-hub.js?v=k65`、
+  `shared/online.js?v=k42`、`shared/online-core.js?v=k42`、`lobby-media.js?v=k42`、
+  `shared/match-render.js?v=k20`、`chat-panel.js?v=k21`、`online-room.js?v=k9`。
 - `web/tests/module-cache.test.js` 逐边校验 import 图：同一文件在同一页面只能有一种令牌，
   且 `match-render` / `online-room` / `chat-panel` / `shared/online.js` 各组必须带令牌并达到
   版本下限；`web/tests/asset-versions.test.js` 守 `app.css` 两页版本一致、两页入口版本一致，

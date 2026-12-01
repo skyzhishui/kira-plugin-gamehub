@@ -396,6 +396,12 @@ test("在线房间：座位卡显示谁在执子——两个 roomMatch 入口都
   assert.match(hub, /driverSeat: driving && Number\.isInteger\(room\.seat\) \? room\.seat : null/);
   assert.match(hub, /driverPerson: agent,/);
   assert.match(hub, /ONLINE\.data\.profiles\.agent/, "AI 的公开资料只从服务端下发的 profiles 取");
+  // 人称只按权威椅主归属折：本机 AI 只是参与/在房（等待房名单还没绑椅子）不算持席。
+  assert.match(hub, /const aiSeated = agentHoldsSeat\(room\);/, "aiSeated 只认本席椅主");
+  assert.match(hub, /function agentHoldsSeat\(room\) \{[\s\S]*?const seat = mySeat\(room\);/);
+  assert.match(hub, /if \(owner\) return owner\.identity_id === agentId;/, "本席有椅主时以椅主为准");
+  assert.match(hub, /if \(room\.status !== "waiting"\) return false;/, "occupants 只在等待房补证");
+  assert.doesNotMatch(hub, /const aiSeated = [^\n]*agentSeated\(/, "参与名单不能代替持席判断");
   // 只改座位卡显示：棋盘能否落子/回合判断仍按人类持席算。
   assert.match(hub, /canAct: !shell\.watch && humanTurn\(current\)/);
 });
