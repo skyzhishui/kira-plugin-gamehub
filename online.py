@@ -2197,6 +2197,10 @@ class OnlineLink:
                 if kind != "human":
                     raise OnlineError("forbidden", 403)
                 return await self._human_extension(role, typ, room, payload, rid)
+            if local_lobby_chat and kind == "human" and typ == "lobby.chat":
+                # The public lobby is not the watched room: watching must not
+                # silence lobby speech, and the authority accepts it.
+                return await self._socket_command(role, typ, payload, None, rid, local_chat=True)
             if role.spectator_id is not None:
                 if typ == "room.chat" and room == role.spectator_id:
                     if role.spectator is None or role.spectator.get("status") not in _LIVE:
@@ -2204,8 +2208,6 @@ class OnlineLink:
                         raise OnlineError("not_in_room", 409)
                     return await self._socket_command(role, typ, payload, room, rid)
                 raise OnlineError("spectator_readonly", 403)
-            if local_lobby_chat and kind == "human" and typ == "lobby.chat":
-                return await self._socket_command(role, typ, payload, None, rid, local_chat=True)
             if kind == "agent" and typ == "room.action":
                 if revision != self._control_revision:
                     raise OnlineError("stale_turn", 409)
