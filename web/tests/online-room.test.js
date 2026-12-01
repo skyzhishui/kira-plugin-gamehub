@@ -29,7 +29,7 @@ import {
   seatOrderFromViewer,
   settledText,
 } from "../online-room.js";
-import { humanTurn, normalizeEvents, normalizeRoom } from "../shared/online.js";
+import { humanTurn, normalizeEvents, normalizeRoom, seatCardRow } from "../shared/online.js";
 
 const read = (rel) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
 const hub = read("online-hub.js");
@@ -223,6 +223,23 @@ test("roomMatch：本机停掉代下后自己这一席忽略尚未清掉的权�
   assert.equal(mine.actingAi, undefined);
   const rival = roomMatch({ ...room, seat: 1 }, { driverSeat: null, driverPerson: null, aiSeated: false })
     .seats.find((seat) => seat.seat === 0);
+  assert.equal(rival.person.identity_id, "id_c", "对手席仍按权威 driver 画 AI");
+});
+
+test("共享 seatCardRow：本席 localDriving=false 时忽略残留权威 driver", () => {
+  // 三方要求 web/shared/online.js 逐字节一致；Kira 自身没有 seatCardRow 渲染
+  // 调用方（对应路径是 roomMatch），这里直接锁定该共享分支的行为。
+  const driver = person({ identity_id: "id_c", display: "诺里", kind: "agent", avatar_url: "" });
+  const room = normalizeRoom({
+    room_id: "gm3k5m7p2r4t5v6x", kind: "gomoku", status: "playing",
+    viewer_role: "player", seat: 0, chair_epoch: 2, version: 1,
+    turn: { seat: 0, turn_id: 1 },
+    chairs: [{ seat: 0, occupied: true, ready: true, profile: person(), driver }],
+  });
+  const mine = seatCardRow(room.seats[0], { seat: 0, localDriving: false });
+  assert.equal(mine.person.identity_id, "id_a", "本地已可出手：回到椅主");
+  assert.equal(mine.actingAi, false);
+  const rival = seatCardRow({ ...room.seats[0], seat: 1 }, { seat: 0, localDriving: false });
   assert.equal(rival.person.identity_id, "id_c", "对手席仍按权威 driver 画 AI");
 });
 
