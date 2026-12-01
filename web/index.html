@@ -6,7 +6,7 @@
   <title>游戏中心</title>
   <meta name="referrer" content="no-referrer">
   <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20100%20100'%3E%3Ctext%20y='.9em'%20font-size='90'%3E%E2%99%9F%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="./app.css?v=k35">
+  <link rel="stylesheet" href="./app.css?v=k36">
   <script>
     /* 主题跟随 KiraAI WebUI（本页不提供独立切换），与宿主 stores/app.ts 同一口径：
        localStorage["theme"]（"light"|"dark"）→ documentElement 上的 dark 类；
@@ -94,8 +94,22 @@
             <div class="identity-body">
               <p id="online-meta" class="identity-meta">连上后可以和别的机器的人同坐一桌；本机棋桌不用登录。</p>
 
+              <!-- Startup preference: only decides whether the saved login is used
+                   the next time the game hub service starts. Off by default;
+                   temporary offline keeps it, forget-login keeps it too. -->
+              <div class="online-pref">
+                <label class="online-toggle" for="online-auto-login">
+                  <input id="online-auto-login" type="checkbox" aria-describedby="online-pref-note">
+                  启动时自动登录
+                </label>
+                <p id="online-pref-note" class="identity-note">勾选后，下次启动游戏中心服务时会用已保存的登录自动上线；不勾选就不会。临时离线不影响这一项。</p>
+              </div>
+              <p id="online-link-err" class="id-err hidden" role="alert"></p>
+              <!-- Read-only note lives outside the form / saved-login body so it
+                   stays visible in both states. -->
+              <p id="online-readonly-note" class="identity-note online-warn hidden">当前 WebUI 是只读部署，不能在这里登录或操作大厅。</p>
+
               <form id="online-form" class="hidden" novalidate>
-                <p id="online-readonly-note" class="identity-note online-warn hidden">当前 WebUI 是只读部署，不能在这里登录。</p>
                 <p id="online-server-note" class="identity-note online-fixed hidden">服务器地址已由插件配置固定，只需填写令牌。</p>
                 <label class="id-field" for="online-url">服务器地址</label>
                 <input id="online-url" type="url" inputmode="url" autocomplete="off" spellcheck="false"
@@ -118,15 +132,17 @@
               </form>
 
               <div id="online-body" class="hidden">
-                <p id="online-offline-note" class="identity-note online-warn hidden">已经登记过这台服务器，但现在连不上。会自动重试；也可以手动刷新。</p>
+                <p id="online-offline-note" class="identity-note online-warn hidden">登录已经保存，当前不在线。点「上线」用已保存的登录重新连接；本机的棋桌照常可用。</p>
                 <div id="online-profiles" class="online-profiles"></div>
                 <div id="online-agent-room" class="online-agent hidden" aria-label="AI 队友的房间"></div>
                 <p id="online-summary" class="identity-meta"></p>
                 <div class="online-actions">
+                  <button id="online-connect-now" class="btn primary sm hidden" type="button">上线</button>
+                  <button id="online-disconnect" class="btn ghost sm hidden" type="button">离线</button>
                   <button id="online-refresh" class="btn ghost sm" type="button">刷新</button>
-                  <button id="online-forget" class="btn ghost sm" type="button">忘记</button>
+                  <button id="online-forget" class="btn ghost sm" type="button" title="清除这台机器保存的登录；启动时自动登录的勾选会保留">忘记登录</button>
                 </div>
-                <p class="identity-note">忘记只会清掉这台机器保存的登录，服务器上的登记还在。</p>
+                <p class="identity-note">「离线」只是暂时断开，凭据和启动设置都保留；「忘记登录」会清掉这台机器保存的凭据（启动设置按勾选保留），服务器上的登记还在。</p>
               </div>
             </div>
           </details>
@@ -190,8 +206,8 @@
         <!-- 未连接时的落地卡：令牌只在顶部抽屉提交一次 -->
         <section id="online-connect-prompt" class="online-connect hidden" aria-label="连接在线大厅">
           <p class="connect-eyebrow"><i class="id-dot" aria-hidden="true"></i>在线大厅</p>
-          <h2>连上别人的机器，一起下棋打牌</h2>
-          <p class="connect-note">在线大厅用一台独立服务器做裁判。填写服务器地址和登录令牌后就能看到在线玩家、
+          <h2 id="online-connect-title">连上别人的机器，一起下棋打牌</h2>
+          <p id="online-connect-note" class="connect-note">在线大厅用一台独立服务器做裁判。填写服务器地址和登录令牌后就能看到在线玩家、
             开房和聊天；本机的棋桌不用登录。</p>
           <button id="online-connect-open" class="btn primary" type="button">打开连接设置</button>
         </section>
@@ -239,6 +255,6 @@
     </form>
   </dialog>
 
-  <script type="module" src="./hub.js?v=k61"></script>
+  <script type="module" src="./hub.js?v=k62"></script>
 </body>
 </html>

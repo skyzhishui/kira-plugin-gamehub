@@ -73,6 +73,9 @@ DEFAULTS: dict[str, Any] = {
     "page_chat_enabled": True,
     "page_chat_talk_default": "judge",
     "page_bubble_hold_s": 3.0,
+    # Standing tool access
+    "tool_allowed_uids": [],
+    "tool_allowed_session_ids": ["gamehub:gm:room", "gamehub:gm:lobby", "gamehub:gm:onlineroom-shared"],
     # notice target override
     "notice_target_session_id": "",
     # table talk

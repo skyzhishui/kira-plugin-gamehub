@@ -8,17 +8,41 @@ polluting the user's normal chat history.
 
 from __future__ import annotations
 
+import asyncio
+
 GAME_ADAPTER_NAME = "gamehub"
 GAME_SID = "gamehub:gm:room"
 LOBBY_SID = "gamehub:gm:lobby"
+ONLINE_ROOM_PREFIX = "gamehub:gm:onlineroom-"
+ONLINE_ROOM_GROUP = "onlineroom-shared"
+ONLINE_ROOM_SID = f"{ONLINE_ROOM_PREFIX}shared"
 PAGE_USER_ID = "admin"
 
 
-async def ensure_online_room_session(ctx, room_id):
-    sid = "gamehub:gm:onlineroom-" + room_id
-    await ctx.db.save_chat_session(sid, kind="im", title="在线游戏房间",
-                                   description="Game Hub online room", data={"gamehub": True})
-    return sid
+class OnlineRoomSession:
+    """Single-flight provisioning shared by room chat and turn admission."""
+
+    def __init__(self):
+        self._ready = False
+        self._lock = asyncio.Lock()
+
+    async def ensure(self, ctx):
+        if not self._ready:
+            async with self._lock:
+                if not self._ready:
+                    await ctx.db.save_chat_session(
+                        ONLINE_ROOM_SID, kind="im", title="在线游戏房间",
+                        description="Game Hub online room", data={"gamehub": True},
+                    )
+                    self._ready = True
+        return ONLINE_ROOM_SID
+
+
+async def ensure_online_room_session(plugin):
+    provision = getattr(plugin, "_online_room_session", None)
+    if provision is None:
+        provision = plugin._online_room_session = OnlineRoomSession()
+    return await provision.ensure(plugin.ctx)
 
 
 def adapter_info():

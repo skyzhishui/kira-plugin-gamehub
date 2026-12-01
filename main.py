@@ -4,7 +4,7 @@ The game engine lives in ``engine/`` (host-independent). This module only wires
 KiraAI extension points:
 
 - ``@register.page`` / ``@register.api`` for the lobby and match pages;
-- ``@register.tool`` for the four chat tools;
+- ``@register.tool`` for chat tools;
 - ``@on.llm_request`` for per-turn board context and request-scoped turn tools;
 - notice-driven action turns through ``ctx.publish_notice`` (plus a low
   priority ``@on.im_message`` router that only stops/buffers the shared game
@@ -29,9 +29,10 @@ from . import tools as game_tools
 from .host.settings import Settings
 from .host.online_web import OnlineWeb
 from .host.remote_chat import OnlineChat, bypass_game_hooks
-from .host.session import LOBBY_SID
+from .host.session import GAME_SID, LOBBY_SID, ONLINE_ROOM_PREFIX, ONLINE_ROOM_SID
+from .host.tool_access import tool_access_allowed
 from .online import OnlineError, OnlineLink
-from .online_room import OnlineRooms, ONLINE_ROOM_PREFIX
+from .online_room import OnlineRooms
 
 PLUGIN_ID = "kira-plugin-gamehub"
 
@@ -39,6 +40,11 @@ PLUGIN_ID = "kira-plugin-gamehub"
 # been persisted yet, so initialization never crashes on a missing key.
 _DEFAULT_AGENT_NAME = "nori"
 _DEFAULT_AI_MODE = "agent"
+_GAME_TOOL_ACCESS_DENIED = "当前用户或会话未获授权使用游戏工具。"
+_STANDING_GAME_TOOLS = (
+    "game_list", "game_new", "game_state", "game_resign",
+    "game_room_create", "game_room_join", "game_room_leave",
+)
 
 # The group router must run before any user chat handler, but the host
 # docstring forbids user plugins from using ``Priority.SYS_HIGH`` (100), so
@@ -102,8 +108,10 @@ GAME_STATE_PARAMS: dict[str, Any] = {
     "properties": {
         "match_id": {
             "type": "string",
-            "description": "对局 ID（可选；省略时查看当前会话的对局）",
+            "description": "本地对局 ID（可选；省略时查看当前会话的对局）",
         },
+        "scope": {"type": "string", "enum": ["local", "online", "rooms"],
+                  "description": "本地对局 / 自己的游戏房间 / 在线大厅房间列表"},
     },
     "additionalProperties": False,
 }
@@ -321,17 +329,20 @@ class GamehubPlugin(BasePlugin):
         name="game_list",
         description=(
             "列出可玩的游戏（五子棋、黑白棋、国际象棋、飞行棋、斗地主、UNO）与走子写法。"
-            "用户问「能玩什么」「有哪些游戏」「怎么走子」时使用。"
+            "用户问「能玩什么」「有哪些游戏」「怎么走子」时使用。游戏房间列表请用 game_state(scope=rooms)。"
         ),
         params=_EMPTY_PARAMS,
     )
     async def tool_game_list(self, event, **kwargs):
+        if not tool_access_allowed(self.settings, event):
+            return _GAME_TOOL_ACCESS_DENIED
         return await game_tools.game_list(self, event, **kwargs)
 
     @register.tool(
         name="game_new",
         description=(
-            "开始一局游戏（五子棋、黑白棋、国际象棋、飞行棋、斗地主、UNO）。用户说「来一局」「下棋」「飞行棋」「斗地主」「UNO」"
+            "开始一局本地游戏（五子棋、黑白棋、国际象棋、飞行棋、斗地主、UNO）；开在线游戏房间请用 game_room_create。"
+            "用户说「来一局」「下棋」「飞行棋」「斗地主」「UNO」"
             "时使用。默认五子棋；飞行棋用 kind=aeroplane，UNO 用 kind=uno，均可指定 preset 或 players。"
             "非飞行棋默认与当前宿主 AI 对战；opponent=bot 是规则陪练，difficulty=advanced 选择 game_agent。"
             "飞行棋不用这些陪练参数；preset=duel_agent 才选模型单挑。"
@@ -341,22 +352,22 @@ class GamehubPlugin(BasePlugin):
         params=GAME_NEW_PARAMS,
     )
     async def tool_game_new(self, event, **kwargs):
+        if not tool_access_allowed(self.settings, event):
+            return _GAME_TOOL_ACCESS_DENIED
+        if game_tools._is_notice_turn(event):
+            return game_tools._notice_turn_reply("game_new")
         if str(getattr(event, "sid", "") or "").startswith(ONLINE_ROOM_PREFIX) or bypass_game_hooks(event):
-            return "请在游戏中心页面管理在线对局。"
+            return "开在线游戏房间请使用 game_room_create。"
         return await game_tools.game_new(self, event, **kwargs)
 
     @register.tool(
         name="game_state",
-        description=(
-            "查看当前对局的完整局面：棋盘/手牌、已发生落子、轮到谁、你的执色与可用走法。"
-            "用户问「现在什么局面」「轮到谁了」时使用；回答具体落点或复盘前先调用本工具，"
-            "不要凭聊天历史猜测盘面。"
-        ),
+        description=game_tools.GAME_STATE_DESCRIPTION,
         params=GAME_STATE_PARAMS,
     )
     async def tool_game_state(self, event, **kwargs):
-        if str(getattr(event, "sid", "") or "").startswith(ONLINE_ROOM_PREFIX) or bypass_game_hooks(event):
-            return "请在游戏中心页面查看在线对局。"
+        if not tool_access_allowed(self.settings, event):
+            return _GAME_TOOL_ACCESS_DENIED
         return await game_tools.game_state(self, event, **kwargs)
 
     @register.tool(
@@ -368,9 +379,34 @@ class GamehubPlugin(BasePlugin):
         params=GAME_RESIGN_PARAMS,
     )
     async def tool_game_resign(self, event, **kwargs):
+        if not tool_access_allowed(self.settings, event):
+            return _GAME_TOOL_ACCESS_DENIED
+        if game_tools._is_notice_turn(event):
+            return game_tools._notice_turn_reply("game_resign")
         if str(getattr(event, "sid", "") or "").startswith(ONLINE_ROOM_PREFIX) or bypass_game_hooks(event):
             return "请在游戏中心页面管理在线对局。"
         return await game_tools.game_resign(self, event, **kwargs)
+
+    @register.tool(name="game_room_create", description=game_tools.ROOM_TOOL_SPECS["create"][0],
+                   params=game_tools.room_tool_params("create"))
+    async def tool_game_room_create(self, event, **kwargs):
+        if not tool_access_allowed(self.settings, event):
+            return _GAME_TOOL_ACCESS_DENIED
+        return await game_tools.game_room_control(self, event, "create", kwargs)
+
+    @register.tool(name="game_room_join", description=game_tools.ROOM_TOOL_SPECS["join"][0],
+                   params=game_tools.room_tool_params("join"))
+    async def tool_game_room_join(self, event, **kwargs):
+        if not tool_access_allowed(self.settings, event):
+            return _GAME_TOOL_ACCESS_DENIED
+        return await game_tools.game_room_control(self, event, "join", kwargs)
+
+    @register.tool(name="game_room_leave", description=game_tools.ROOM_TOOL_SPECS["leave"][0],
+                   params=game_tools.room_tool_params("leave"))
+    async def tool_game_room_leave(self, event, **kwargs):
+        if not tool_access_allowed(self.settings, event):
+            return _GAME_TOOL_ACCESS_DENIED
+        return await game_tools.game_room_control(self, event, "leave", kwargs)
 
     # ------------------------------------------------------------------
     #  Per-turn injection
@@ -393,6 +429,11 @@ class GamehubPlugin(BasePlugin):
         """
         if bypass_game_hooks(event):
             return
+        if str(getattr(event, "sid", "") or "") == ONLINE_ROOM_SID:
+            from .host.prompt import fence_online_batch
+
+            if not fence_online_batch(self, event):
+                return
         from .host.notice_model import apply as apply_notice_model
 
         apply_notice_model(self, event)
@@ -400,6 +441,9 @@ class GamehubPlugin(BasePlugin):
     @on.llm_request(priority=Priority.MEDIUM)
     async def inject_game_context(self, event, request, tag_set=None):
         """Inject request-scoped room tools or online lobby generation tags."""
+        remove_tools = getattr(getattr(request, "tool_set", None), "remove", None)
+        if callable(remove_tools) and not tool_access_allowed(self.settings, event):
+            remove_tools(*_STANDING_GAME_TOOLS)
         if str(getattr(event, "sid", "") or "") == LOBBY_SID and tag_set is not None:
             await self._online_chat.register_lobby_media_tags(event, tag_set)
             return
@@ -415,7 +459,7 @@ class GamehubPlugin(BasePlugin):
             director = self._director
             marker = getattr(director, "note_llm_request", None)
             if callable(marker):
-                scope = hook_scope(event)
+                scope = hook_scope(event, self)
                 if scope is None:
                     marker(sid)
                 else:
@@ -446,7 +490,7 @@ class GamehubPlugin(BasePlugin):
         sid = str(getattr(event, "sid", "") or "")
         if not sid:
             return
-        scope = hook_scope(event)
+        scope = hook_scope(event, self)
         responder = getattr(director, "note_response", None)
         if callable(responder):
             if scope is None:
@@ -481,16 +525,29 @@ class GamehubPlugin(BasePlugin):
         sid = str(getattr(event, "sid", "") or "")
         if not sid or not isinstance(actions, list):
             return
+        if sid == ONLINE_ROOM_SID:
+            from .host.prompt import live_online_batch, online_request_grant
+            from .tools_turn import submit_play_from_actions
+
+            if not live_online_batch(self, event):
+                event.stop()
+                return
+            grant = online_request_grant(self, event)
+            if grant is not None:
+                await submit_play_from_actions(self, self._director, grant, actions, sid, event=event)
+            return
+        if sid.startswith(ONLINE_ROOM_PREFIX):
+            return
         director = getattr(self, "_director", None)
         if director is None or getattr(director, "_stopping", False):
             return
-        from .host.group_chat import GAME_SID, trigger_match_id
+        from .host.group_chat import trigger_match_id
 
         # On the shared game session only the grant of the batch's own match
         # may submit: a post-game reply of match A must not land B's move.
         # External sessions keep the session lookup (their notices carry no
         # match_id).
-        if sid == GAME_SID or sid.startswith(ONLINE_ROOM_PREFIX):
+        if sid == GAME_SID:
             match_id = trigger_match_id(event)
             if not match_id:
                 return
@@ -518,14 +575,13 @@ class GamehubPlugin(BasePlugin):
         whose triggers are unscoped, or span two matches, writes nothing.
         """
         from .host.group_chat import trigger_match_id
-        from .host.session import GAME_SID
 
         sid = str(getattr(event, "sid", "") or "")
-        if sid not in (GAME_SID, LOBBY_SID) and not sid.startswith(ONLINE_ROOM_PREFIX):
+        if sid not in (GAME_SID, LOBBY_SID, ONLINE_ROOM_SID):
             return
         if result is not None and not bool(getattr(result, "ok", True)):
             return  # a failed delivery never reached the room, so no window line
-        if sid.startswith(ONLINE_ROOM_PREFIX) or bypass_game_hooks(event):
+        if sid in (ONLINE_ROOM_SID, LOBBY_SID):
             chat = getattr(self, "_online_chat", None)
             if chat is not None:
                 await chat.delivered(event, action)
@@ -557,7 +613,7 @@ class GamehubPlugin(BasePlugin):
             return
         sid = str(getattr(event, "sid", "") or "")
         if sid:
-            scope = hook_scope(event)
+            scope = hook_scope(event, self)
             if scope is None:
                 note(sid)
             else:
@@ -579,7 +635,7 @@ class GamehubPlugin(BasePlugin):
         sid = str(getattr(event, "sid", "") or "")
         if not sid:
             return
-        scope = hook_scope(event)
+        scope = hook_scope(event, self)
         note = getattr(director, "note_progress", None)
         tool_note = getattr(director, "note_tool_progress", None)
         if scope is None:
@@ -673,6 +729,18 @@ class GamehubPlugin(BasePlugin):
     @register.api(method="POST", path="/online/logout", auth=True)
     async def api_online_logout(self, request: Request):
         return await self._online_web.write(request, "logout")
+
+    @register.api(method="POST", path="/online/preferences", auth=True)
+    async def api_online_preferences(self, request: Request):
+        return await self._online_web.write(request, "preferences")
+
+    @register.api(method="POST", path="/online/connect", auth=True)
+    async def api_online_connect(self, request: Request):
+        return await self._online_web.write(request, "connect")
+
+    @register.api(method="POST", path="/online/disconnect", auth=True)
+    async def api_online_disconnect(self, request: Request):
+        return await self._online_web.write(request, "disconnect")
 
     @register.api(method="POST", path="/online/profile", auth=True)
     async def api_online_profile(self, request: Request):

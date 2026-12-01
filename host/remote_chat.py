@@ -10,7 +10,7 @@ from typing import NamedTuple
 from weakref import ref
 
 from .lobby_media import LobbyMediaError, attachment
-from .session import GAME_SID, LOBBY_SID, PAGE_USER_ID
+from .session import LOBBY_SID, ONLINE_ROOM_GROUP, ONLINE_ROOM_SID, PAGE_USER_ID, ensure_online_room_session
 
 if __package__.count("."):
     from ..online import LobbyMediaWrite, OnlineError, _LOBBY_MSG_ID, _RID, _SECRET_TEXT, _UID, _matches, _media_ref
@@ -20,6 +20,7 @@ else:  # Standalone plugin tests.
 _MAX_TEXT = 500
 _MAX_SEEN = 1024
 _SCOPE_KEY = "gamehub_online_chat"
+ONLINE_NOTICE_GRANT_KEY = "gamehub_online_notice_grant"
 _LOBBY_KEY = "gamehub_lobby_chat"
 _ROOM_ID = re.compile(r"[a-z2-7]{16}")
 
@@ -27,6 +28,14 @@ _ROOM_ID = re.compile(r"[a-z2-7]{16}")
 class RoomScope(NamedTuple):
     room: str
     generation: str
+    link: object
+    source: str
+    peer_generation: str | None
+
+    def owner_key(self):
+        human, agent = ((self.peer_generation, self.generation) if self.source == "agent"
+                        else (self.generation, self.peer_generation))
+        return id(self.link), self.room, human, agent, self.source == "terminal"
 
 
 class LobbyOrigin(NamedTuple):
@@ -53,12 +62,13 @@ def bypass_game_hooks(event) -> bool:
     return sid == LOBBY_SID
 
 
-def _reply_scope(batch) -> RoomScope | None:
+def room_batch_scope(batch) -> RoomScope | None:
     messages = getattr(batch, "messages", None) or [batch]
-    scopes = {remote_scope(m) for m in messages}
-    if None in scopes or len(scopes) != 1:
+    scopes = [remote_scope(m) for m in messages]
+    scope = scopes[-1]
+    if scope is None or any(other is None or other.owner_key() != scope.owner_key() for other in scopes):
         return None
-    return scopes.pop()
+    return scope
 
 
 def _text(value) -> str:
@@ -99,18 +109,36 @@ class OnlineChat:
         self._lobby_media_writes: OrderedDict[tuple, tuple[ref, LobbyMediaWrite, dict, tuple[str, bytes]]] = OrderedDict()
         self._room_sent: OrderedDict[tuple, object] = OrderedDict()
         self._room_pending: set[tuple] = set()
-        self._room_media_writes: OrderedDict[tuple, tuple[ref, LobbyMediaWrite, str, tuple[str, bytes]]] = OrderedDict()
+        self._room_writes: OrderedDict[tuple, tuple[object, LobbyMediaWrite, str, tuple[str, bytes] | None]] = OrderedDict()
         self._terminal_lock = asyncio.Lock()
-        self._sessions = set()
+
+    def room_scope(self, room: str, source: str, generation: str | None = None) -> RoomScope | None:
+        link = getattr(self._plugin, "online_link", None)
+        if link is None:
+            return None
+        human = link.room_chat_scope(room)
+        agent = link.agent_room_chat_scope(room)
+        if source == "terminal":
+            own, peer = link.terminal_chat_scope(room), agent
+        elif source == "agent":
+            own, peer = agent, human
+        elif source == "human":
+            own, peer = human, agent
+        else:
+            return None
+        if own is None or (generation is not None and generation != own):
+            return None
+        return RoomScope(room, own, link, source, peer)
 
     def is_live(self, scope: RoomScope) -> bool:
-        link = getattr(self._plugin, "online_link", None)
-        return link is not None and scope.generation in (link.room_chat_scope(scope.room), link.agent_room_chat_scope(scope.room))
+        if getattr(self._plugin, "online_link", None) is not scope.link:
+            return False
+        live = self.room_scope(scope.room, scope.source, scope.generation)
+        return live is not None and live.owner_key() == scope.owner_key()
 
     def room_playing(self, scope: RoomScope) -> bool:
-        link = getattr(self._plugin, "online_link", None)
-        return (link is not None and link.room_chat_scope(scope.room) == scope.generation
-                and (link.role_view("human") or {}).get("status") == "playing")
+        return (scope.source == "human" and self.is_live(scope)
+                and (scope.link.role_view("human") or {}).get("status") == "playing")
 
     async def accepted(self, link, command, room, payload, result, *, generation=None):
         """Mirror authenticated room writes; the lobby has a separate live contract."""
@@ -130,17 +158,23 @@ class OnlineChat:
             return
         if not isinstance(room, str) or not _ROOM_ID.fullmatch(room) or generation is None:
             return
-        key = (identity, command, room, seq)
+        scope = generation if type(generation) is RoomScope else self.room_scope(room, "human", generation)
+        if (scope is None or scope.link is not link or scope.source != "human" or scope.room != room
+                or not self.is_live(scope)):
+            return
+        key = (id(link), identity, room, scope.generation, seq)
         if key in self._seen:
             return
+        # Reserve before awaiting; a failed publication may retry from the same origin.
         self._seen[key] = None
+        published = False
+        try:
+            published = await self._publish(text, scope, mentioned=self.room_playing(scope))
+        finally:
+            if not published:
+                self._seen.pop(key, None)
         if len(self._seen) > _MAX_SEEN:
             self._seen.popitem(last=False)
-
-        # During play the host is a game partner. Waiting and starting use
-        # the stock lobby-style wake gate; a missing status keeps the old default.
-        status = (link.role_view("human") or {}).get("status")
-        await self._publish(text, RoomScope(room, generation), mentioned=status is None or status == "playing")
 
     def _enabled(self) -> bool:
         return getattr(self._plugin.settings, "page_chat_enabled", True)
@@ -234,13 +268,14 @@ class OnlineChat:
         if not getattr(self._plugin.settings, "page_chat_enabled", True):
             raise OnlineError("chat_disabled", 403)
         async with self._terminal_lock:
-            if link is not self._plugin.online_link or link.terminal_chat_scope(room) != generation:
+            scope = self.room_scope(room, "terminal", generation)
+            if link is not self._plugin.online_link or scope is None or generation is None:
                 raise OnlineError("not_in_room", 409)
-            key = (link.local_chat_identity(), room, rid) if rid is not None else None
+            key = (id(link), room, scope.generation, rid) if rid is not None else None
             previous = self._terminal.get(key)
             if previous is None:
                 # Terminal chat is local, but uses the same stock wake gate as the lobby.
-                if not await self._publish(text, RoomScope(room, generation), mentioned=False):
+                if not await self._publish(text, scope, mentioned=False):
                     raise OnlineError("online_unavailable", 503)
                 if key is not None:
                     self._terminal[key] = text
@@ -255,12 +290,11 @@ class OnlineChat:
         from .group_chat import _build_event
 
         try:
-            from .session import ensure_online_room_session
-            if scope.room not in self._sessions:
-                await ensure_online_room_session(self._plugin.ctx, scope.room)
-                self._sessions.add(scope.room)
+            await ensure_online_room_session(self._plugin)
+            if not self.is_live(scope):
+                return False
             event = _build_event(self._plugin, PAGE_USER_ID, "Admin", text, role="player", mentioned=mentioned,
-                                 group_id="onlineroom-" + scope.room, match_id=scope.room)
+                                 group_id=ONLINE_ROOM_GROUP, match_id=scope.room)
             event.extra[_SCOPE_KEY] = scope
             await self._plugin.ctx.event_bus.publish(event)
             return True
@@ -307,7 +341,7 @@ class OnlineChat:
 
     async def delivered(self, batch, action) -> None:
         sid = str(getattr(batch, "sid", "") or "")
-        if (sid not in (GAME_SID, LOBBY_SID) and not sid.startswith("gamehub:gm:onlineroom-")) or not self._enabled():
+        if sid not in (ONLINE_ROOM_SID, LOBBY_SID) or not self._enabled():
             return
         from core.chat.message_elements import Image, Record, Sticker, Text
         from core.plugin import logger
@@ -323,9 +357,9 @@ class OnlineChat:
         if link is None or (text and not link.safe_chat_text(text)):
             return
         try:
-            if sid == GAME_SID or sid.startswith("gamehub:gm:onlineroom-"):
-                scope = _reply_scope(batch)
-                if scope is None or not self.is_live(scope):
+            if sid == ONLINE_ROOM_SID:
+                scope = room_batch_scope(batch)
+                if scope is None or scope.source == "terminal" or not self.is_live(scope):
                     return
                 # An element that cannot become a valid attachment must not
                 # degrade into a text-only send (same contract as the lobby).
@@ -335,41 +369,39 @@ class OnlineChat:
                     return
                 media = (await asyncio.to_thread(attachment, elements)
                          if any(isinstance(e, (Image, Record, Sticker)) for e in elements) else None)
-                if media is None:
-                    if text:
-                        await link.reply_as_agent(scope.room, scope.generation, text)
+                if media is None and not text:
                     return
-                key = (scope.room, scope.generation, id(action))
+                key = (scope.owner_key(), id(action))
                 previous = self._room_sent.get(key)
                 if (previous() if isinstance(previous, ref) else previous) is action or key in self._room_pending:
                     return
-                signature = (media.kind, hashlib.sha256(media.data).digest())
                 self._room_pending.add(key)
                 try:
-                    if not self.is_live(scope):
+                    def current():
+                        return self._plugin.online_link is link and self.is_live(scope) and self._enabled()
+
+                    if not current():
                         return
-                    prior = self._room_media_writes.get(key)
-                    if prior is not None and prior[0]() is not action:
+                    signature = (media.kind, hashlib.sha256(media.data).digest()) if media is not None else None
+                    prior = self._room_writes.get(key)
+                    if prior is not None and (prior[0]() if isinstance(prior[0], ref) else prior[0]) is not action:
                         prior = None
                     if prior is None:
                         write = LobbyMediaWrite()
-                        self._room_media_writes[key] = ref(action), write, text, signature
-                        self._room_media_writes.move_to_end(key)
-                        if len(self._room_media_writes) > _MAX_SEEN:
-                            self._room_media_writes.popitem(last=False)
+                        self._room_writes[key] = ref(action) if media is not None else action, write, text, signature
+                        self._room_writes.move_to_end(key)
+                        if len(self._room_writes) > _MAX_SEEN:
+                            self._room_writes.popitem(last=False)
                     else:
-                        # A retry needs the original media ID and command payload.
+                        # A retry needs the original request, including any staged media ID.
                         _, write, original_text, original_signature = prior
                         if signature != original_signature or text != original_text:
                             return
-                        text = original_text
-                    applied = await link.reply_as_agent(
-                        scope.room, scope.generation, text, media=media, write=write,
-                        current=lambda: self._plugin.online_link is link and self._enabled(),
-                    )
+                    applied = await link.reply_as_agent(scope.room, scope.generation, text,
+                                                        media=media, write=write, current=current)
                     if applied:
-                        self._room_media_writes.pop(key, None)
-                        self._room_sent[key] = ref(action)
+                        self._room_writes.pop(key, None)
+                        self._room_sent[key] = ref(action) if media is not None else action
                         self._room_sent.move_to_end(key)
                         if len(self._room_sent) > _MAX_SEEN:
                             self._room_sent.popitem(last=False)

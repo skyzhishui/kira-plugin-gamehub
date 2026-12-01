@@ -4,6 +4,8 @@
 
 ## 认证与凭据
 
+- 「启动自动登录」默认关闭：保存过凭据也不会在宿主启动时自动上线；勾选后才会在下次启动时连接。刷新网页不会改变偏好或触发上线。
+- 「上线」使用已保存的凭据手动连接；「离线」只停止连接，保留凭据和启动偏好。「忘记登录」清除凭据与恢复记录，但保留启动勾选。偏好可在离线时修改；连接中不视为已经上线。
 - 首页「在线大厅」抽屉里填服务端地址和准入固定令牌，浏览器把两者交给插件后端一次。
 - 后端用固定令牌登记本安装，得到两个稳定的服务端 UID：`human`（玩家）和 `agent`（主 AI）。两者各有独立昵称、头像和会话；在同一房间内，同一安装最多占一个席位。另一身份可按房间权限观战、接管或代打；同房再次占席由权威服务拒绝（HTTP 409，`installation_seated`）。在线状态中的 `installation_seated_rooms` 是本安装当前已占席的房间 ID 列表，仅供页面调整入口。
 - 首次登记默认带入本机 GameHub 的玩家昵称和 Kira 当前激活人设的名字（主 AI），不使用陪练人设。已有线上昵称不会被轮询、重启或切换人设覆盖；可在各自档案中点「改称呼 → 使用本机昵称」。固定令牌重新登录时，服务端会把昵称重置为登记种子名；只有昵称仍是种子名或仍是本机上次登录写过的默认名时，才会重新写入本机默认名，档案里改过的昵称不会被覆盖。
@@ -57,13 +59,26 @@
 
 ## 在线走子决策
 
-- 每个在线房间使用同一 GameHub 适配器下的独立 `gamehub:gm:onlineroom-<room_id>` 会话；与本地 `gamehub:gm:room` 和大厅历史隔离，不新增适配器。
+- 在线房间共用同一 GameHub 适配器下的固定 `gamehub:gm:onlineroom-shared` 会话；与本地 `gamehub:gm:room` 和大厅 `gamehub:gm:lobby` 历史隔离，不新增适配器。旧的每房间会话历史不迁移。
+- 房间归属与行动权限仍独立绑定原服务端、房间和连接代次；共享会话不会让旧回复发往新房间或新连接。沿用 Kira 原生事件与历史持久化，不复制 Nori 的插件账本。
+- 固定会话的宿主消息历史可以包含不同房间的记录；原生管线可能在批次过滤前保存已接收消息。归属过滤约束的是本次请求和出站授权，不删除既有历史，也不承诺按房间拆分宿主历史。
 - 一套安装在同一个房间至多占一席：玩家入席时主 AI 不占座、只走普通房间聊天（本地队友语义）；主 AI 入席时玩家观战、由主 AI 走子（本地代下语义）。主 AI 进入等待房自动准备；它作为房主时在凑齐可开局成员后自动开局，写操作仍由权威服务复核。
 - 自己席位与受托人类席位统一调用现有 `TurnDirector`：行动通知 → 主 AI 管线 → 本回合 `play_<room_id>` → 服务端落子。通知、上下文、工具与主 AI 人设/记忆沿用本地实现，没有在线专用模型调用或提示词。
 - 主 AI 的正文与可用非文本消息由现有 GameHub 回复通道发送为在线房间聊天。局面只读服务端席位投影，动作只提交给服务端，不创建或持久化另一盘本地对局。
 - 回合权限仍由服务端的 `turn_id`、座位代数与版本核验；旧授权失效，重复快照不重复通知，未确认动作重试复用同一请求号。已移除旧的独立在线决策循环及其专用预算/提示词。
 
+## 聊天工具与权限
+
+- `game_room_create(kind)` 开在线游戏房间，`game_room_join(room_id)` 加入游戏房间，`game_room_leave()` 退出自己等待中或开局中的房间；均只操作本机 agent 身份，不代玩家入席、不接收凭据，退出不替代认输。登录在 WebUI 完成。
+- `game_state(scope="online")` 查询自己的游戏房间状态，不读取盘面；`scope="rooms"` 查看大厅房间列表，`scope="local"` 查询本地对局。普通外部聊天不指定 scope 仍查本地，大厅和在线房间聊天默认查在线状态。行动通知回合仍使用原绑定工具，不允许切换房间。
+- 常驻游戏工具统一按 `tool_allowed_uids`、`tool_allowed_session_ids` 白名单控制，任一命中即可调用；UID 是最新消息发送者的 `user_id`，会话 ID 为完整 SID，不以群号代替 UID。
+- 默认允许 `gamehub:gm:room`、`gamehub:gm:lobby`、`gamehub:gm:onlineroom-shared` 三个固定会话；外部入口需加入 UID 或会话 ID。只做精确匹配，两表都空则拒绝全部常驻工具。白名单不绕过既有房间、席位和回合授权，也不控制 WebUI API。
+
 ## 测试
+
+验证范围：插件 Python 套件使用本地 authority checkout，仅访问回环服务；前端使用 Node 单元测试及 `chrome-online-session.mjs`、`chrome-online.mjs` 的本地 mock 浏览器回归。共享清单通过 `engine_sync_check.py --check` 自校验（29 文件），不等于跨仓一致性验证。本地 Nori checkout 不完整，无法复现此前记录的 Nori golden 65 passed 和跨仓 29 项一致，故不将其计为本次验证结论。宿主完整套件仍有收集错误，不能计为通过；插件测试不代替宿主全套测试。
+
+专项覆盖默认离线、启动偏好、登录落盘失败回滚、resume 恢复、固定会话单次供给与失败重试、七项常驻工具权限、原生批次归属、重连迟到消息隔离及发送前栅栏。纯文本和媒体重试复用原请求号；不明确的宿主接收结果不自动重放。未验证生产部署、真实模型或实际网络下的延迟。
 
 ```bash
 # 宿主与在线专项（需要真实服务端检出）
@@ -73,6 +88,7 @@ GAMEHUB_SERVER_CHECKOUT=/path/to/gamehub-server PYTHONPATH=/path/to/KiraAI \
 pytest -q tests/test_online_room_turns.py tests/test_turn_director.py tests/test_turn_tag.py
 cd web && node --test        # 前端单元
 node tests/chrome-online.mjs      # 首页在线流程的 Chrome 模拟（在 web/ 下运行）
+node tests/chrome-online-session.mjs # 启动偏好、手动上线/离线与忘记登录
 node tests/chrome-lobby-media.mjs # 大厅图片解码、点击后语音播放及请求头检查
 node tests/chrome-online-room-geometry.mjs # 在线房间 1280/375/320 几何与按钮可点
 node tests/chrome-match-golden.mjs         # 对局页整页 golden（座位/状态行/记录）

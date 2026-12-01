@@ -19,9 +19,9 @@ import {
   movesToLog,
   roomToMatchView,
   seatOccupied,
-} from "./shared/online-core.js?v=k40";
+} from "./shared/online-core.js?v=k41";
 import { normalizeChatMedia, mountChatMedia, disposeChatMedia } from "./shared/kira-media.js?v=k1";
-import { normalizeLobbyMedia, mountLobbyMedia, disposeLobbyMedia } from "./lobby-media.js?v=k40";
+import { normalizeLobbyMedia, mountLobbyMedia, disposeLobbyMedia } from "./lobby-media.js?v=k41";
 import { emptyLogText } from "./shared/match-render.js?v=k19";
 
 /** 座位显示顺序：从自己的座位起环绕，结构与对端对称；观战/无座位按服务端顺序。 */

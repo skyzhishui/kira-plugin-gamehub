@@ -6,24 +6,31 @@ from typing import Any
 
 from core.prompt_manager import Prompt
 
+from .group_chat import GAME_SID, trigger_match_id
+from .remote_chat import ONLINE_NOTICE_GRANT_KEY, remote_scope, room_batch_scope
+from .session import ONLINE_ROOM_PREFIX, ONLINE_ROOM_SID
+
 try:  # production package
     from ..context import build_game_state_context
     from ..tools_turn import PlayTurnTag
-    from .group_chat import GAME_SID, trigger_match_id
 except ImportError:  # standalone tests import plugin-root modules directly
     from context import build_game_state_context
     from tools_turn import PlayTurnTag
-    from host.group_chat import GAME_SID, trigger_match_id
+
+_ONLINE_GRANT = "gamehub_online_request_grant"
 
 
-def hook_scope(event: Any) -> str | None:
+def hook_scope(event: Any, plugin: Any = None) -> str | None:
     """Match scope for a lifecycle hook: derived from the batch, once per hook.
 
     Returns ``None`` for external sessions (session-wide behaviour) and the
     batch's own match on the shared session, ``""`` when unattributable.
     """
     sid = str(getattr(event, "sid", "") or "")
-    return _batch_scope(event, sid)
+    scope = _batch_scope(event, sid)
+    if scope and sid == ONLINE_ROOM_SID and plugin is not None:
+        return scope if online_request_grant(plugin, event) is not None else ""
+    return scope
 
 
 def _batch_scope(event: Any, sid: str) -> str | None:
@@ -34,9 +41,63 @@ def _batch_scope(event: Any, sid: str) -> str | None:
     own match, and an unattributable batch (unscoped, or triggers spanning
     matches) yields ``""`` — which resolves to nothing, never to a sibling.
     """
-    if sid != GAME_SID and not sid.startswith("gamehub:gm:onlineroom-"):
+    if sid == ONLINE_ROOM_SID:
+        scope = room_batch_scope(event)
+        return scope.room if scope is not None and trigger_match_id(event) == scope.room else ""
+    if sid.startswith(ONLINE_ROOM_PREFIX):
+        return ""  # Old per-room SIDs never acquire a current grant.
+    if sid != GAME_SID:
         return None
     return trigger_match_id(event)
+
+
+def fence_online_batch(plugin, event):
+    """Keep stock debounce batches inside the newest live RoomScope."""
+    bridge = getattr(plugin, "_online_chat", None)
+    messages = getattr(event, "messages", None) or []
+    scope = remote_scope(messages[-1]) if messages else None
+    if scope is None or bridge is None or not bridge.is_live(scope):
+        event.stop()
+        return False
+    owner = scope.owner_key()
+    messages[:] = [message for message in messages if (origin := remote_scope(message)) is not None
+                   and origin.owner_key() == owner]
+    director = getattr(plugin, "_director", None)
+    grant = director.active_grant_for_match(ONLINE_ROOM_SID, scope.room) if director is not None else None
+    messages[:] = [message for message in messages if not getattr(message, "is_notice", False)
+                   or (grant is not None and message.extra.get(ONLINE_NOTICE_GRANT_KEY) == grant.key)]
+    if not messages:
+        event.stop()
+        return False
+    return True
+
+
+def live_online_batch(plugin, event):
+    scope = room_batch_scope(event)
+    bridge = getattr(plugin, "_online_chat", None)
+    return scope is not None and bridge is not None and bridge.is_live(scope)
+
+
+def _online_grant(plugin, event):
+    sid = str(getattr(event, "sid", "") or "")
+    scope = _batch_scope(event, sid)
+    director = getattr(plugin, "_director", None)
+    grant = director.active_grant_for_match(sid, scope) if director is not None and scope else None
+    if grant is None or not grant.room.turn_is_current():
+        return None
+    # A delayed action notice cannot bind to a newer grant in the same room.
+    notices = [message for message in event.messages if getattr(message, "is_notice", False)]
+    if not notices or any(message.extra.get(ONLINE_NOTICE_GRANT_KEY) != grant.key for message in notices):
+        return None
+    return grant
+
+
+def online_request_grant(plugin, event):
+    if not live_online_batch(plugin, event):
+        return None
+    extra = getattr(event, "extra", None) or {}
+    grant = _online_grant(plugin, event)
+    return grant if grant is not None and extra.get(_ONLINE_GRANT) is grant else None
 
 
 def _batch_grant(director: Any, event: Any, sid: str) -> Any:
@@ -77,7 +138,19 @@ def inject_into_request(plugin: Any, event: Any, request: Any, tag_set: Any = No
     scope = _batch_scope(event, sid)
     director = getattr(plugin, "_director", None)
     grant = None
-    if director is not None:
+    if sid == ONLINE_ROOM_SID:
+        if not live_online_batch(plugin, event):
+            event.stop()
+            return
+        grant = _online_grant(plugin, event)
+        if grant is None:
+            if any(getattr(message, "is_notice", False) for message in event.messages):
+                event.stop()
+            return  # Ordinary room chat is not an action grant.
+        if event.extra is None:
+            event.extra = {}
+        event.extra[_ONLINE_GRANT] = grant
+    elif director is not None:
         try:
             grant = _batch_grant(director, event, sid)
         except Exception:  # noqa: BLE001 - injection must not break a turn

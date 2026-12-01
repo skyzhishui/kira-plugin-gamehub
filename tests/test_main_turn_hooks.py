@@ -163,6 +163,179 @@ def test_game_new_schema_advertises_chess_and_supported_levels():
     assert properties["level"]["enum"] == list(MAIN.modes.LEVELS)
 
 
+def test_kira_registered_online_route_and_tool_sets():
+    registry = pytest.importorskip("core.plugin.registry")
+    components = registry._plugin_components[MAIN.PLUGIN_ID]
+    online = {(r["method"], r["path"]): r["auth"] for r in components.api_routes
+              if r["func"].__module__ == MAIN.__name__ and r["path"].startswith("/online")}
+    assert online == {("GET", "/online"): True, **{
+        ("POST", f"/online/{op}"): True for op in (
+            "login", "logout", "preferences", "connect", "disconnect", "profile", "command", "agent/join", "agent/control",
+        )
+    }}
+    assert set(components.tools) == {
+        "game_list", "game_new", "game_state", "game_resign", "game_room_create", "game_room_join", "game_room_leave",
+    }
+    for op, required in (("create", ["kind"]), ("join", ["room_id"]), ("leave", [])):
+        params = components.tools[f"game_room_{op}"]["parameters"]
+        assert params["additionalProperties"] is False and params["required"] == required
+
+
+@pytest.mark.asyncio
+async def test_online_tool_wrappers_only_use_agent_control():
+    from unittest.mock import AsyncMock, Mock
+
+    room = "a" * 16
+    control = AsyncMock(return_value={"room_id": room, "private_view": "never return"})
+    link = types.SimpleNamespace(control_agent=control, state=Mock(return_value={
+        "active": True, "agent_room": {"id": room, "status": "starting"},
+    }), lobby_agent_scope=lambda: ("agent", "generation"))
+    plugin = types.SimpleNamespace(online_link=link, settings=MAIN.Settings({"tool_allowed_session_ids": ["im:dm:user"]}))
+    event = types.SimpleNamespace(sid="im:dm:user")
+    cls = MAIN.GamehubPlugin
+    for method, kwargs, expected in (
+        (cls.tool_game_room_create, {"kind": "gomoku"}, {"op": "create", "payload": {"kind": "gomoku"}}),
+        (cls.tool_game_room_join, {"room_id": room}, {"op": "join", "room": room}),
+        (cls.tool_game_room_leave, {}, {"op": "leave", "room": room}),
+    ):
+        reply = await method(plugin, event, **kwargs)
+        assert room in reply and "agent 身份" in reply and "private_view" not in reply
+        control.assert_awaited_once_with(expected)
+        control.reset_mock()
+        notice = types.SimpleNamespace(sid=event.sid, messages=[types.SimpleNamespace(is_notice=True), object()])
+        assert "行动通知回合" in await method(plugin, notice, **kwargs)
+        assert "参数不正确" in await method(plugin, event, **kwargs, identity="human")
+        control.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_game_state_online_scope_is_public_and_reports_connection_state():
+    from unittest.mock import AsyncMock, Mock
+
+    room = "a" * 16
+    state = {"active": True, "configured": True, "agent_room": {"id": room, "kind": "gomoku", "owned": True},
+             "lobby": {"rooms": [{"room_id": room, "kind": "gomoku", "joinable": True, "view": "PRIVATE"}]}}
+    link = types.SimpleNamespace(state=Mock(return_value=state), control_agent=AsyncMock())
+    plugin = types.SimpleNamespace(
+        online_link=link, rooms=types.SimpleNamespace(find_by_actor=lambda _: None),
+        settings=MAIN.Settings({"tool_allowed_session_ids": ["im:dm:user", MAIN.LOBBY_SID]}),
+    )
+    event = types.SimpleNamespace(sid="im:dm:user")
+    cls = MAIN.GamehubPlugin
+    assert "没有进行中的对局" in await cls.tool_game_state(plugin, event)
+    assert "没有进行中的对局" in await cls.tool_game_state(plugin, event, scope="local")
+    link.state.assert_not_called()
+    assert "状态未知" in await cls.tool_game_state(plugin, event, scope="online")
+    result = await cls.tool_game_state(plugin, event, scope="rooms")
+    assert room in result and "可加入" in result and "PRIVATE" not in result
+    lobby = types.SimpleNamespace(sid=MAIN.LOBBY_SID)
+    assert await cls.tool_game_state(plugin, lobby) == await cls.tool_game_state(plugin, event, scope="online")
+    assert "只能是" in await cls.tool_game_state(plugin, event, scope="other")
+    assert MAIN.GAME_STATE_PARAMS["properties"]["scope"]["enum"] == ["local", "online", "rooms"]
+    for configured, expected in ((False, "尚未登录。"), (True, "当前离线。")):
+        state.update(active=False, configured=configured)
+        link.control_agent.side_effect = MAIN.OnlineError("not_configured", 409)
+        assert await cls.tool_game_state(plugin, event, scope="online") == expected
+        assert await cls.tool_game_room_create(plugin, event, kind="gomoku") == expected
+        assert await cls.tool_game_room_join(plugin, event, room_id=room) == expected
+        assert await cls.tool_game_room_leave(plugin, event) == expected
+
+
+@pytest.mark.asyncio
+async def test_all_standing_tools_deny_before_dispatch(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    event = types.SimpleNamespace(sid="im:gm:external", messages=[
+        types.SimpleNamespace(sender=types.SimpleNamespace(user_id="not-allowed")),
+    ])
+    link = types.SimpleNamespace(state=Mock(), control_agent=AsyncMock())
+    plugin = types.SimpleNamespace(settings=MAIN.Settings(None), online_link=link)
+    dispatch = AsyncMock(return_value="dispatched")
+    for name in ("game_list", "game_new", "game_state", "game_resign", "game_room_control"):
+        monkeypatch.setattr(MAIN.game_tools, name, dispatch)
+    for name in ("list", "new", "state", "resign", "room_create", "room_join", "room_leave"):
+        tool = getattr(MAIN.GamehubPlugin, f"tool_game_{name}")
+        assert "未获授权" in await tool(plugin, event)
+    dispatch.assert_not_awaited()
+    link.state.assert_not_called()
+    link.control_agent.assert_not_awaited()
+
+    plugin.settings = MAIN.Settings({"tool_allowed_uids": ["not-allowed"], "tool_allowed_session_ids": []})
+    assert await MAIN.GamehubPlugin.tool_game_room_join(plugin, event, room_id="a" * 16) == "dispatched"
+    dispatch.assert_awaited_once_with(plugin, event, "join", {"room_id": "a" * 16})
+
+
+@pytest.mark.asyncio
+async def test_request_hides_only_unauthorized_standing_game_tools(monkeypatch):
+    from core.agent.tool import ToolSet
+
+    names = {"game_list", "game_new", "game_state", "game_resign", "game_room_create", "game_room_join", "game_room_leave"}
+    prompt = _load_prompt_module()
+
+    def inject(_plugin, _event, request, _tags):
+        request.tool_set.tools.append(types.SimpleNamespace(name="state_authorized_match"))
+
+    monkeypatch.setattr(prompt, "inject_into_request", inject)
+    event = types.SimpleNamespace(sid="im:gm:external")
+    plugin = types.SimpleNamespace(settings=MAIN.Settings(None), _director=None)
+    for allowed in (False, True):
+        if allowed:
+            plugin.settings = MAIN.Settings({"tool_allowed_session_ids": [event.sid]})
+        request = types.SimpleNamespace(tool_set=ToolSet([
+            types.SimpleNamespace(name=name) for name in names | {"unrelated_tool"}
+        ]))
+        await MAIN.GamehubPlugin.inject_game_context(plugin, event, request)
+        expected = {"unrelated_tool", "state_authorized_match"} | (names if allowed else set())
+        assert {tool.name for tool in request.tool_set.tools} == expected
+
+
+@pytest.mark.asyncio
+async def test_online_preference_routes_delegate_to_existing_write_facade():
+    from unittest.mock import AsyncMock
+
+    write = AsyncMock(return_value=object())
+    plugin = types.SimpleNamespace(_online_web=types.SimpleNamespace(write=write))
+    request = object()
+    for op in ("preferences", "connect", "disconnect"):
+        method = getattr(MAIN.GamehubPlugin, f"api_online_{op}")
+        assert await method(plugin, request) is write.return_value
+        write.assert_awaited_once_with(request, op)
+        write.reset_mock()
+
+
+@pytest.mark.asyncio
+async def test_online_notice_request_cannot_rebind_a_replaced_grant(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    prompt = _load_prompt_module()
+    bridge = importlib.import_module(f"{PACKAGE}.host.remote_chat")
+    room = "a" * 16
+    link = object()
+    origin = bridge.RoomScope(room, "agent-1", link, "agent", "human-1")
+    notice = types.SimpleNamespace(is_notice=True, extra={
+        bridge._SCOPE_KEY: origin, "match_id": room, bridge.ONLINE_NOTICE_GRANT_KEY: "first",
+    })
+    event = _Event(sid=MAIN.ONLINE_ROOM_SID)
+    event.messages, event.extra = [notice], None
+    scoped_room = types.SimpleNamespace(turn_is_current=lambda: True)
+    first = types.SimpleNamespace(key="first", match_id=room, room=scoped_room)
+    second = types.SimpleNamespace(key="second", match_id=room, room=scoped_room)
+    current = first
+    director = types.SimpleNamespace(active_grant_for_match=lambda *_: current,
+                                     tools_for=lambda *_args, **_kw: [], match_kind_of=lambda _: "gomoku")
+    plugin = types.SimpleNamespace(_director=director, _online_chat=types.SimpleNamespace(is_live=lambda _: True))
+    monkeypatch.setattr(prompt, "build_game_state_context", lambda *_args, **_kw: "turn board")
+    tags = _SharedTagSet()
+    prompt.inject_into_request(plugin, event, _SharedRequest(), tags)
+    assert len(tags.tags) == 1 and prompt.online_request_grant(plugin, event) is first
+    submit = AsyncMock()
+    monkeypatch.setattr(_aliased_tools_turn(), "submit_play_from_actions", submit)
+    current = second
+    await MAIN.GamehubPlugin.submit_turn_play_tag(plugin, event, [])
+    submit.assert_not_awaited()
+    assert prompt.hook_scope(event, plugin) == ""
+
+
 class _Grant:
     def __init__(self, match_id: str = "abcd1234", seat: int = 1) -> None:
         self.match_id = match_id
@@ -244,6 +417,7 @@ def _plugin(director: _HookDirector) -> Any:
     """A ``GamehubPlugin`` instance without running ``__init__``."""
     plugin = MAIN.GamehubPlugin.__new__(MAIN.GamehubPlugin)
     plugin._director = director
+    plugin.settings = MAIN.Settings(None)
     return plugin
 
 

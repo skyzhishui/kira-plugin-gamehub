@@ -51,6 +51,17 @@ async function readBody(req) {
 
 async function createMock() {
   let connected = false;
+  // Saved credentials exist only after enrollment; unlike the server origin.
+  let enrolled = false;
+  // `active` = the connection task has started (may still be reconnecting);
+  // `connected` = the lobby is actually ready.
+  let active = false;
+  // Startup preference for saved credentials; default off (no implicit login).
+  let autoLogin = false;
+  // Read-only deployment simulation via /__mock/online?writable=0.
+  let writable = true;
+  // endpoint → { status, times }: one-shot action failures for UI tests.
+  const failures = new Map();
   let room = null;
   const roster = [];
   const moves = [];
@@ -92,10 +103,15 @@ async function createMock() {
     member_count: 1, joinable: true, visibility: "public" };
   let origin;
   const state = () => ({
-    configured: connected, connected, writable: true, base_url: connected ? origin : null,
-    profiles: connected ? { human: HUMAN, agent: { ...AGENT, avatar_url: agentAvatarUrl } } : {},
+    configured: enrolled, connected, writable,
+    // Connection task has started even if the lobby is not ready yet.
+    active: enrolled && (active || connected),
+    auto_login: autoLogin,
+    base_url: enrolled ? origin : null,
+    // Offline snapshots keep both profile slots (like the real backend).
+    profiles: connected ? { human: HUMAN, agent: { ...AGENT, avatar_url: agentAvatarUrl } } : { human: null, agent: null },
     lobby: connected ? { roster, rooms: room ? [] : [card], events: lobbyEvents } : null,
-    room,
+    room: connected ? room : null,
   });
 
   const server = createServer(async (req, res) => {
@@ -106,6 +122,20 @@ async function createMock() {
     };
     const ok = (data) => json(200, data);
     try {
+      // Test control plane: read-only deployment + one-shot action failures.
+      if (pathname === "/__mock/online") {
+        const params = new URL(req.url, "http://localhost").searchParams;
+        const writableParam = params.get("writable");
+        if (writableParam !== null) writable = writableParam !== "0" && writableParam !== "false";
+        const failPath = params.get("fail");
+        if (failPath) {
+          failures.set(failPath, {
+            status: Number(params.get("status")) || 503,
+            times: Math.max(1, Number(params.get("times")) || 1),
+          });
+        }
+        return ok({ writable, failures: Object.fromEntries(failures) });
+      }
       // Authority avatars live on the same origin in this mock.
       if (req.method === "GET" && pathname.startsWith("/v1/avatars/")) {
         res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" });
@@ -113,7 +143,16 @@ async function createMock() {
       }
       if (pathname.startsWith(API + "/")) {
         if (req.headers.authorization !== `Bearer ${HOST_TOKEN}`) return json(401, null, "missing host auth");
-        switch (`${req.method} ${pathname.slice(API.length)}`) {
+        const endpoint = pathname.slice(API.length);
+        // Injected failures fire once so the page can show an inline error and
+        // the retry path can succeed.
+        const injected = failures.get(endpoint);
+        if (injected) {
+          injected.times -= 1;
+          if (injected.times <= 0) failures.delete(endpoint);
+          return json(injected.status, null, "mock_injected_failure");
+        }
+        switch (`${req.method} ${endpoint}`) {
           case "GET /games":
             return ok({
               games: [{ kind: "gomoku", name: { zh: "五子棋", en: "Gomoku" }, ready: true }],
@@ -126,9 +165,51 @@ async function createMock() {
           case "GET /online":
             return ok(state());
           case "POST /online/login": {
-            const { url, token } = await readBody(req);
-            if (url !== origin || token !== ONLINE_TOKEN) return json(401, null, "invalid enrollment");
+            const body = await readBody(req);
+            const keys = Object.keys(body || {}).sort().join();
+            if (!["token,url", "auto_login,token,url"].includes(keys)) return json(400, null, "invalid_request");
+            if (body.url !== origin || body.token !== ONLINE_TOKEN) return json(401, null, "invalid enrollment");
+            enrolled = true;
             connected = true;
+            active = true;
+            // auto_login is optional: when absent, keep the saved preference.
+            if (typeof body.auto_login === "boolean") autoLogin = body.auto_login;
+            return ok(state());
+          }
+          case "POST /online/preferences": {
+            const body = await readBody(req);
+            if (Object.keys(body || {}).join() !== "auto_login" || typeof body.auto_login !== "boolean") {
+              return json(400, null, "invalid_request");
+            }
+            autoLogin = body.auto_login;
+            return ok(state());
+          }
+          case "POST /online/connect": {
+            const body = await readBody(req);
+            if (!enrolled) return json(409, null, "not_configured");
+            if (Object.keys(body || {}).length) return json(400, null, "invalid_request");
+            // Enter `active` first: the UI must say 连接中 until the lobby is ready.
+            connected = false;
+            active = true;
+            setTimeout(() => { if (active) connected = true; }, 1200);
+            return ok(state());
+          }
+          case "POST /online/disconnect": {
+            const body = await readBody(req);
+            if (!enrolled) return json(409, null, "not_configured");
+            if (Object.keys(body || {}).length) return json(400, null, "invalid_request");
+            connected = false;
+            active = false;
+            return ok(state());
+          }
+          case "POST /online/logout": {
+            const body = await readBody(req);
+            if (Object.keys(body || {}).length) return json(400, null, "invalid_request");
+            // Forget login clears credentials but keeps the startup preference.
+            enrolled = false;
+            connected = false;
+            active = false;
+            room = null;
             return ok(state());
           }
           case "POST /online/profile": {

@@ -12,7 +12,7 @@ import pytest
 
 from host.group_chat import _build_event, route_group_message
 from host.remote_chat import LobbyOrigin, OnlineChat, RoomScope
-from host.session import GAME_SID, LOBBY_SID, PAGE_USER_ID, adapter_info
+from host.session import LOBBY_SID, ONLINE_ROOM_GROUP, ONLINE_ROOM_SID, PAGE_USER_ID, adapter_info
 from online import OnlineError, OnlineLink, _LOBBY_REFERENCES, _Role
 
 _ROOM = "a" * 16
@@ -24,7 +24,7 @@ class _Message:
 
 
 class _Batch:
-    sid = GAME_SID
+    sid = ONLINE_ROOM_SID
 
     def __init__(self, scope: RoomScope) -> None:
         self.messages = [_Message(scope)]
@@ -207,9 +207,29 @@ async def test_delivered_sends_reply_through_current_link(monkeypatch):
     chat = OnlineChat(_Plugin(link))
     monkeypatch.setattr(chat, "is_live", lambda scope: True)
 
-    await chat.delivered(_Batch(RoomScope(_ROOM, "gen")), _reply("hello"))
+    await chat.delivered(_Batch(RoomScope(_ROOM, "gen", link, "human", None)), _reply("hello"))
 
     assert link.sent == [(_ROOM, "gen", "hello")]
+
+
+@pytest.mark.asyncio
+async def test_text_reply_retries_the_original_payload_and_write_once(monkeypatch):
+    link = _Link()
+    chat = OnlineChat(_Plugin(link))
+    monkeypatch.setattr(chat, "is_live", lambda scope: True)
+    send = AsyncMock(side_effect=[OnlineError("remote_unavailable"), True])
+    monkeypatch.setattr(link, "reply_as_agent", send)
+    batch = _Batch(RoomScope(_ROOM, "gen", link, "human", None))
+    action = _reply("initial")
+    await chat.delivered(batch, action)
+    action.message_list[0].text = "changed"
+    await chat.delivered(batch, action)
+    action.message_list[0].text = "initial"
+    await chat.delivered(batch, action)
+    await chat.delivered(batch, action)
+    first, retry = send.await_args_list
+    assert first.args == retry.args == (_ROOM, "gen", "initial")
+    assert first.kwargs["write"] is retry.kwargs["write"]
 
 
 @pytest.mark.asyncio
@@ -218,7 +238,7 @@ async def test_delivered_does_not_dereference_link_cleared_by_teardown(monkeypat
     # The live check ran before the host cleared ``online_link``.
     monkeypatch.setattr(chat, "is_live", lambda scope: True)
 
-    await chat.delivered(_Batch(RoomScope(_ROOM, "gen")), _reply("hello"))
+    await chat.delivered(_Batch(RoomScope(_ROOM, "gen", None, "human", None)), _reply("hello"))
 
 
 @pytest.mark.asyncio
@@ -228,13 +248,14 @@ async def test_scoped_room_chat_flushes_only_current_nonself_player(tmp_path):
     human.ready.set()
     link._roles["human"] = human
     link._set_room(human, {"room_id": _ROOM, "status": "playing"})
-    old = RoomScope(_ROOM, link.room_chat_scope(_ROOM))
     plugin = _Plugin(link)
     plugin._online_chat = OnlineChat(plugin)
+    old = plugin._online_chat.room_scope(_ROOM, "human")
     plugin.ctx = SimpleNamespace(adapter_mgr=SimpleNamespace(get_adapter=lambda _: SimpleNamespace(info=adapter_info())))
 
     def event(role="player", uid=PAGE_USER_ID, *, is_notice=False):
-        message = _build_event(plugin, uid, "Sender", "room chat", role=role, is_notice=is_notice)
+        message = _build_event(plugin, uid, "Sender", "room chat", role=role, is_notice=is_notice,
+                               group_id=ONLINE_ROOM_GROUP)
         message.extra["gamehub_online_chat"] = old
         return message
 
@@ -507,7 +528,7 @@ async def test_room_text_reply_still_sends_without_media(monkeypatch):
     link = _Link()
     chat = OnlineChat(_Plugin(link))
     monkeypatch.setattr(chat, "is_live", lambda scope: True)
-    batch = _Batch(RoomScope(_ROOM, "gen"))
+    batch = _Batch(RoomScope(_ROOM, "gen", link, "human", None))
     await chat.delivered(batch, MessageChain([Text("room text")]))
     assert link.sent == [(_ROOM, "gen", "room text")]
     assert link.media == [None]
@@ -556,7 +577,7 @@ async def test_accepted_room_chat_only_forces_reply_during_play(tmp_path, status
     publish.assert_awaited_once()
     event = publish.await_args.args[0]
     assert event.extra["gamehub_role"] == "player"
-    assert str(event.session) == "gamehub:gm:onlineroom-" + _ROOM
+    assert str(event.session) == ONLINE_ROOM_SID
     assert event.is_mentioned is force_reply
     assert event.message.chain[0].text == text
 
@@ -565,7 +586,7 @@ async def test_accepted_room_chat_only_forces_reply_during_play(tmp_path, status
     if force_reply:
         assert event.process_strategy == "flush"
         assert event.flush_filter_fn(event)
-        assert not event.flush_filter_fn(_Message(RoomScope(_ROOM, "other-generation")))
+        assert not event.flush_filter_fn(_Message(RoomScope(_ROOM, "other-generation", link, "human", None)))
         assert not event.flush_filter_fn(SimpleNamespace(extra={}))
         assert event.discard() is False  # The playing flush is forced.
     else:
@@ -602,7 +623,7 @@ async def test_room_media_upload_reuses_lobby_endpoint_and_deduplicates(tmp_path
 
     link, _, scope = _room_link(tmp_path)
     chat = OnlineChat(_Plugin(link))
-    batch = _Batch(RoomScope(_ROOM, scope))
+    batch = _Batch(chat.room_scope(_ROOM, "human", scope))
     action = MessageChain([Record(base64.b64encode(_wav()).decode())])
     media_id = "1" * 64
     uploads, chats = [], []
@@ -626,7 +647,7 @@ async def test_room_media_upload_reuses_lobby_endpoint_and_deduplicates(tmp_path
     role, path, payload, rid = chats[0]
     assert role is link._roles["agent"] and path == f"/v1/rooms/{_ROOM}/chat"
     assert payload == {"text": "", "media": {"kind": "voice", "media_id": media_id}}
-    assert chat._room_sent[(_ROOM, scope, id(action))]() is action
+    assert chat._room_sent[(chat.room_scope(_ROOM, "human", scope).owner_key(), id(action))]() is action
 
 
 @pytest.mark.asyncio
@@ -644,7 +665,7 @@ async def test_room_media_accepts_each_inline_attachment(case, expected_kind, ex
     link = _Link()
     chat = OnlineChat(_Plugin(link))
     monkeypatch.setattr(chat, "is_live", lambda scope: True)
-    batch = _Batch(RoomScope(_ROOM, "gen"))
+    batch = _Batch(RoomScope(_ROOM, "gen", link, "human", None))
     if case == "voice":
         data = _wav()
         elements = [Record(base64.b64encode(data).decode())]
@@ -672,7 +693,7 @@ async def test_room_media_with_whitespace_text_is_sent_as_media_only(monkeypatch
     link = _Link()
     chat = OnlineChat(_Plugin(link))
     monkeypatch.setattr(chat, "is_live", lambda scope: True)
-    batch = _Batch(RoomScope(_ROOM, "gen"))
+    batch = _Batch(RoomScope(_ROOM, "gen", link, "human", None))
     data = _png()
     elements = [Text("   "), Sticker(sticker=base64.b64encode(data).decode())]
     await chat.delivered(batch, MessageChain(elements))
@@ -700,7 +721,7 @@ async def test_room_invalid_attachment_never_falls_back_to_text(case, monkeypatc
         elements += [Image(base64.b64encode(_png()).decode()), Record(base64.b64encode(_wav()).decode())]
     warning = Mock()
     monkeypatch.setattr(logger, "warning", warning)
-    await chat.delivered(_Batch(RoomScope(_ROOM, "gen")), MessageChain(elements))
+    await chat.delivered(_Batch(RoomScope(_ROOM, "gen", link, "human", None)), MessageChain(elements))
     assert link.sent == []
     warning.assert_called_once()
     assert "agent chat was not sent" in warning.call_args.args[0]
@@ -713,7 +734,8 @@ async def test_room_media_upload_is_fenced_before_room_chat(tmp_path, monkeypatc
 
     link, human, scope = _room_link(tmp_path)
     chat = OnlineChat(_Plugin(link))
-    batch = _Batch(RoomScope(_ROOM, scope))
+    origin = chat.room_scope(_ROOM, "human", scope)
+    batch = _Batch(origin)
     action = MessageChain([Record(base64.b64encode(_wav()).decode())])
     chats = []
 
@@ -728,7 +750,7 @@ async def test_room_media_upload_is_fenced_before_room_chat(tmp_path, monkeypatc
     monkeypatch.setattr(link, "_request", request)
     await chat.delivered(batch, action)
     assert chats == []
-    assert (_ROOM, scope, id(action)) not in chat._room_sent
+    assert (origin.owner_key(), id(action)) not in chat._room_sent
 
 
 @pytest.mark.asyncio
@@ -738,7 +760,7 @@ async def test_room_media_retry_reuses_upload_and_request_id(tmp_path, monkeypat
 
     link, _, scope = _room_link(tmp_path)
     chat = OnlineChat(_Plugin(link))
-    batch = _Batch(RoomScope(_ROOM, scope))
+    batch = _Batch(chat.room_scope(_ROOM, "human", scope))
     action = MessageChain([Record(base64.b64encode(_wav()).decode())])
     uploads, chats = [], []
     media_id = "2" * 64
@@ -759,13 +781,14 @@ async def test_room_media_retry_reuses_upload_and_request_id(tmp_path, monkeypat
     assert len(uploads) == 1
     assert len(chats) == 2 and chats[0] == chats[1]
     assert chats[-1][0] == {"text": "", "media": {"kind": "voice", "media_id": media_id}}
-    assert chat._room_sent[(_ROOM, scope, id(action))]() is action
+    assert chat._room_sent[(chat.room_scope(_ROOM, "human", scope).owner_key(), id(action))]() is action
 
 
 @pytest.mark.asyncio
 async def test_room_accepted_allows_optional_media_but_media_only_stays_page_only():
     link = SimpleNamespace(local_chat_identity=lambda: PAGE_USER_ID, safe_chat_text=lambda _: True,
-                           role_view=lambda _: None)
+                           role_view=lambda _: {"status": "playing"}, room_chat_scope=lambda _: "gen",
+                           agent_room_chat_scope=lambda _: None)
     _, chat, publish = _room_publish_bridge(link)
     media = {"kind": "image", "media_id": "a" * 64}
 
@@ -774,7 +797,7 @@ async def test_room_accepted_allows_optional_media_but_media_only_stays_page_onl
     publish.assert_awaited_once()
     event = publish.await_args.args[0]
     assert event.message.chain[0].text == "with media"
-    assert event.is_mentioned is True  # Unknown status preserves the old mention default.
+    assert event.is_mentioned is True
 
     publish.reset_mock()
     await chat.accepted(link, "room.chat", _ROOM, {"text": "", "media": media},
@@ -784,6 +807,128 @@ async def test_room_accepted_allows_optional_media_but_media_only_stays_page_onl
     await chat.accepted(link, "room.chat", _ROOM, {"text": "bad media", "media": {"kind": "video"}},
                         {"applied": True, "chat_seq": 3}, generation="gen")
     publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_accepted_room_retries_from_original_scope_without_duplicate_publish(tmp_path):
+    link, _, _ = _room_link(tmp_path)
+    plugin, chat, publish = _room_publish_bridge(link)
+    save = plugin.ctx.db.save_chat_session
+    save.side_effect = [RuntimeError("cold provisioning failed"), None]
+    origin = chat.room_scope(_ROOM, "human")
+
+    async def accepted(scope):
+        await chat.accepted(link, "room.chat", _ROOM, {"text": "hello"},
+                            {"applied": True, "chat_seq": 1}, generation=scope)
+
+    await accepted(origin)
+    publish.assert_not_awaited()
+    await accepted(origin)
+    await accepted(origin)
+    publish.assert_awaited_once()
+    assert save.await_count == 2
+
+    agent = link._roles["agent"]
+    agent.room_chat_scope = "agent-reconnected"
+    await accepted(origin)
+    publish.assert_awaited_once()
+    # The same accepted authority sequence remains deduplicated on retry.
+    await accepted(chat.room_scope(_ROOM, "human"))
+    publish.assert_awaited_once()
+
+    other = "b" * 16
+    for role in link._roles.values():
+        role.room_id = other
+        link._set_room(role, {**role.room, "room_id": other})
+    await chat.accepted(link, "room.chat", other, {"text": "second"},
+                        {"applied": True, "chat_seq": 1}, generation=chat.room_scope(other, "human"))
+    events = [call.args[0] for call in publish.await_args_list]
+    assert [str(event.session) for event in events] == [ONLINE_ROOM_SID, ONLINE_ROOM_SID]
+    assert [event.extra["match_id"] for event in events] == [_ROOM, other]
+    assert save.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["human", "agent", "room", "authority"])
+async def test_room_delivery_rejects_stale_and_mixed_scopes(tmp_path, monkeypatch, changed):
+    from host.prompt import fence_online_batch
+
+    link, _, _ = _room_link(tmp_path)
+    plugin, chat, _ = _room_publish_bridge(link)
+    deliver = AsyncMock(return_value=True)
+    monkeypatch.setattr(link, "reply_as_agent", deliver)
+    old = chat.room_scope(_ROOM, "human")
+    new_room = _ROOM
+    if changed in ("human", "agent"):
+        role = link._roles[changed]
+        view = role.room
+        link._set_room(role, None)
+        link._set_room(role, view)
+    elif changed == "room":
+        new_room = "b" * 16
+        for role in link._roles.values():
+            role.room_id = new_room
+            link._set_room(role, {**role.room, "room_id": new_room})
+    else:
+        replacement, _, _ = _room_link(tmp_path / "different-authority")
+        # Even hypothetically equal connection generations cannot cross links.
+        for kind, role in replacement._roles.items():
+            role.room_chat_scope = link._roles[kind].room_chat_scope
+        plugin.online_link = replacement
+        monkeypatch.setattr(replacement, "reply_as_agent", deliver)
+    fresh = chat.room_scope(new_room, "human")
+    batch = _Batch(old)
+    action = _reply("reply")
+    await chat.delivered(batch, action)
+    batch.messages.append(_Message(fresh))
+    await chat.delivered(batch, action)
+    deliver.assert_not_awaited()
+    assert fence_online_batch(plugin, batch)
+    assert len(batch.messages) == 1
+    await chat.delivered(batch, action)
+    await chat.delivered(batch, action)
+    deliver.assert_awaited_once()
+    assert deliver.await_args.args == (new_room, fresh.generation, "reply")
+
+
+@pytest.mark.asyncio
+async def test_native_room_flush_keeps_live_player_and_action_notice_only(tmp_path):
+    from core.chat.session_buffer import SessionBufferManager
+    from core.workflow.src.im.batching import publish_buffered_messages
+    from host.prompt import fence_online_batch
+    from host.remote_chat import ONLINE_NOTICE_GRANT_KEY, _SCOPE_KEY, room_batch_scope
+
+    link, _, _ = _room_link(tmp_path)
+    plugin, chat, publish = _room_publish_bridge(link)
+    buffers = SessionBufferManager()
+    plugin.ctx.get_buffer = buffers.get_buffer
+    plugin._director = SimpleNamespace(active_grant_for_match=lambda *_: SimpleNamespace(key="active-grant"))
+
+    def event(text, scope, *, notice=False):
+        msg = _build_event(plugin, PAGE_USER_ID, "Admin", text, role="notice" if notice else "player",
+                           group_id=ONLINE_ROOM_GROUP, match_id=scope.room, is_notice=notice)
+        msg.extra[_SCOPE_KEY] = scope
+        if notice:
+            msg.extra[ONLINE_NOTICE_GRANT_KEY] = "active-grant"
+        return msg
+
+    human = chat.room_scope(_ROOM, "human")
+    agent = chat.room_scope(_ROOM, "agent")
+    stale = event("previous visit", human._replace(generation="expired"))
+    player = event("live player", human)
+    notice = event("live action", agent, notice=True)
+    buffer = buffers.get_buffer(ONLINE_ROOM_SID)
+    for line in (stale, player):
+        buffer.add(line)
+    await route_group_message(plugin, notice)
+    assert notice.process_strategy == "flush"
+    assert await publish_buffered_messages(buffers, plugin.ctx.event_bus, ONLINE_ROOM_SID,
+                                           extra_event=notice, filter_fn=notice.flush_filter_fn)
+    batch = publish.await_args.args[0]
+    assert batch.sid == ONLINE_ROOM_SID and batch.messages == [player.message, notice.message]
+    assert fence_online_batch(plugin, batch)
+    assert room_batch_scope(batch) == agent
+    assert buffer.get_length() == 0
 
 
 def test_room_chat_history_sanitizes_media(tmp_path):

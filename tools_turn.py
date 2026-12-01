@@ -45,6 +45,7 @@ except ImportError:  # standalone tests import this module as top-level
 
 try:  # production: plugin package (``<plugin>.tools_turn``)
     from .naming import play_tool_name, state_tool_name
+    from .host.session import ONLINE_ROOM_SID
     from .tools import (
         BOUND_STATE_DESCRIPTION,
         BaseTool,
@@ -53,6 +54,7 @@ try:  # production: plugin package (``<plugin>.tools_turn``)
     )
 except ImportError:  # standalone tests import this module as top-level
     from naming import play_tool_name, state_tool_name
+    from host.session import ONLINE_ROOM_SID
     from tools import (
         BOUND_STATE_DESCRIPTION,
         BaseTool,
@@ -339,7 +341,7 @@ async def submit_play_from_actions(
     submit = getattr(director, "submit_play", None)
     if not callable(submit):
         return False
-    online = str(sid or "").startswith("gamehub:gm:onlineroom-")
+    online = str(sid or "") == ONLINE_ROOM_SID
     if say and not online:
         result = await submit(grant.match_id, grant.key, move, say, persist_say=True)
     else:

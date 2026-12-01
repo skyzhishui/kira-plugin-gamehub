@@ -475,23 +475,28 @@ class _Install:
     def persist(self, path: Path) -> None:
         if not hasattr(os, "fchmod") or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "geteuid"):
             raise OSError("secure credential storage is unavailable")
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         payload = {"origin": self.origin, "installation_id": self.installation_id,
                    "uids": self.uids, "instance_token": self.token}
         if self.token_len is not None and self.token_sha256 is not None:
             payload["token_len"] = self.token_len
             payload["token_sha256"] = self.token_sha256
-        fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".online-install-")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as out:
-                os.fchmod(out.fileno(), 0o600)
-                json.dump(payload, out)
-                out.flush()
-                os.fsync(out.fileno())
-            os.replace(temp, path)
-        finally:
-            with suppress(FileNotFoundError):
-                os.unlink(temp)
+        _write_local_json(path, payload)
+
+
+def _write_local_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            os.fchmod(out.fileno(), 0o600)
+            json.dump(payload, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(temp)
+        raise
 
 
 def _install_fingerprint(install: _Install) -> tuple[int, bytes] | None:
@@ -500,7 +505,7 @@ def _install_fingerprint(install: _Install) -> tuple[int, bytes] | None:
     return install.token_len, bytes.fromhex(install.token_sha256)
 
 
-def _read_install(path: Path) -> _Install | None:
+def _read_local_json(path: Path) -> dict | None:
     if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "geteuid"):
         raise OnlineError("credential_storage", 503)
     try:
@@ -514,7 +519,12 @@ def _read_install(path: Path) -> _Install | None:
         raw = stream.read(4097)
         if len(raw) > 4096:
             raise OnlineError("credential_storage", 503)
-        return _Install.parse(_decode(raw))
+        return _decode(raw)
+
+
+def _read_install(path: Path) -> _Install | None:
+    data = _read_local_json(path)
+    return _Install.parse(data) if data is not None else None
 
 
 def _read_resume(path: Path) -> dict:
@@ -591,8 +601,12 @@ class OnlineLink:
 
     def __init__(self, data_dir: Path, policy: EgressPolicy | None = None, *, on_lobby_chat: Callable | None = None) -> None:
         self._path = data_dir / "online-install.json"
+        self._preferences_path = data_dir / "online-preferences.json"
         self._resume_path = data_dir / "online-resume.json"
         self._policy = policy if policy is not None else EgressPolicy.from_env()
+        self._saved_install: _Install | None = None
+        self._auto_login = False
+        self._configuration_loaded = False
         self._install: _Install | None = None
         self._transport: _Transport | None = None
         self._roles: dict[str, _Role] = {}
@@ -605,33 +619,94 @@ class OnlineLink:
         self._fixed_fingerprint: tuple[int, bytes] | None = None
         self._delegation: tuple[str, int, int] | None = None
         self._agent_fenced_room: str | None = None
-        self._resume: dict = {}
+        self._resume: dict | None = None
         self._resume_last: dict | None = None
         self._resume_retry_at = 0.0
 
     async def start(self) -> None:
         async with self._gate:
-            if self._closed or self._install is not None:
+            if self._closed or self._configuration_loaded:
                 return
-            try:
-                install = _read_install(self._path)
-            except (OSError, OnlineError):
-                self._storage_error = True
-                _LOG.warning("GameHub online credentials could not be read")
+            self._load_configuration()
+            if self._auto_login and self._saved_install is not None:
+                self._connect_saved(self._saved_install)
+
+    def _load_configuration(self) -> None:
+        if self._configuration_loaded:
+            return
+        self._configuration_loaded = True
+        try:
+            preferences = _read_local_json(self._preferences_path)
+            self._auto_login = preferences is not None and preferences.get("auto_login") is True
+        except (OSError, OnlineError):
+            _LOG.warning("GameHub online preferences could not be read")
+        self._load_saved_install()
+
+    def _load_saved_install(self) -> None:
+        try:
+            self._saved_install = _read_install(self._path)
+        except (OSError, OnlineError):
+            self._saved_install = None
+            self._storage_error = True
+            _LOG.warning("GameHub online credentials could not be read")
+        else:
+            self._storage_error = False
+
+    def _connect_saved(self, install: _Install) -> None:
+        # Keep current subscription intent across a temporary disconnect, even if its last write failed.
+        if self._resume is None:
+            self._resume = _read_resume(self._resume_path)
+        if (delegation := self._resume.get("delegation")) is not None:
+            # A grant still requires matching live human and agent views.
+            self._delegation = tuple(delegation)
+        roles = {kind: _Role(kind, uid) for kind, uid in install.uids.items()}
+        # Seed both roles before either reader can persist a change.
+        for role in roles.values():
+            self._seed_resume(role)
+        # Give each activation a distinct identity for the in-flight transport fence.
+        self._activate(replace(install), roles=roles)
+
+    def _save_auto_login(self, auto_login: bool) -> None:
+        try:
+            _write_local_json(self._preferences_path, {"auto_login": auto_login})
+        except OSError:
+            raise OnlineError("credential_storage", 503) from None
+        self._auto_login = auto_login
+
+    async def set_auto_login(self, auto_login: bool) -> None:
+        async with self._gate:
+            if self._closed:
+                raise OnlineError("online_unavailable", 503)
+            if type(auto_login) is not bool:
+                raise OnlineError("invalid_request")
+            self._load_configuration()
+            self._save_auto_login(auto_login)
+
+    async def connect(self) -> None:
+        async with self._gate:
+            if self._closed:
+                raise OnlineError("online_unavailable", 503)
+            if self._install is not None:
                 return
-            if install is not None:
-                self._resume = _read_resume(self._resume_path)
-                delegation = self._resume.get("delegation")
-                if delegation is not None:
-                    # A grant still requires matching live human and agent views.
-                    self._delegation = tuple(delegation)
-                roles = {kind: _Role(kind, uid) for kind, uid in install.uids.items()}
-                # Seed both roles before either reader can persist a change.
-                for role in roles.values():
-                    self._seed_resume(role)
-                self._activate(install, roles=roles)
+            if self._configuration_loaded:
+                self._load_saved_install()
+            else:
+                self._load_configuration()
+            if self._storage_error:
+                raise OnlineError("credential_storage", 503)
+            if self._saved_install is None:
+                raise OnlineError("not_configured", 409)
+            self._connect_saved(self._saved_install)
+
+    async def disconnect(self) -> None:
+        async with self._gate:
+            if self._closed:
+                raise OnlineError("online_unavailable", 503)
+            await self._disconnect()
 
     def _seed_resume(self, role: _Role) -> None:
+        if self._resume is None:
+            return
         room = self._resume.get("rooms", {}).get(role.kind)
         if role.room_id is None and _matches(_ROOM, room):
             role.room_id = room
@@ -660,12 +735,16 @@ class OnlineLink:
         for role in self._roles.values():
             role.task = asyncio.create_task(self._run(role), name=f"gamehub-online-{role.kind}")
 
-    async def login(self, origin: str, fixed: str, *, displays: dict[str, str] | None = None) -> None:
+    async def login(self, origin: str, fixed: str, *, displays: dict[str, str] | None = None,
+                    auto_login: bool | None = None) -> None:
         async with self._gate:
             if self._closed:
                 raise OnlineError("online_unavailable", 503)
-            if self._install is not None or self._storage_error:
+            self._load_configuration()
+            if self._saved_install is not None or self._storage_error:
                 raise OnlineError("already_configured", 409)
+            if auto_login is not None and type(auto_login) is not bool:
+                raise OnlineError("invalid_request")
             if not _matches(_FIXED, fixed):
                 raise OnlineError("invalid_token")
             transport = _Transport(origin, await self._policy.pin(origin))
@@ -688,9 +767,23 @@ class OnlineLink:
                     install.persist(self._path)
                 except OSError:
                     raise OnlineError("credential_storage", 503) from None
+                if auto_login is not None:
+                    try:
+                        self._save_auto_login(auto_login)
+                    except OnlineError:
+                        # Undo the new credential write; if that fails, keep it available for recovery.
+                        try:
+                            self._path.unlink(missing_ok=True)
+                        except OSError:
+                            self._saved_install = install
+                            self._resume = {}
+                            _LOG.warning("GameHub online credentials could not be rolled back")
+                        raise
             except BaseException:
                 await transport.close()
                 raise
+            self._saved_install = install
+            self._resume = {}
             self._activate(install, transport=transport, roles=roles)
             for kind, role in roles.items():
                 name = (displays or {}).get(kind, "").strip()[:80].rstrip()
@@ -723,7 +816,7 @@ class OnlineLink:
             except OSError:
                 # The advisory record must not block logout.
                 _LOG.warning("GameHub online resume record could not be removed")
-            self._storage_error = False
+            self._saved_install, self._storage_error = None, False
             self._resume, self._resume_last, self._resume_retry_at = {}, None, 0.0
             await self._disconnect()
 
@@ -742,6 +835,9 @@ class OnlineLink:
         tasks = [role.task for role in roles.values() if role.task is not None]
         for task in tasks:
             task.cancel()
+        # Invalidate views and notify subscribers before waiting for transport cleanup.
+        for role in roles.values():
+            self._connection_lost(role)
         # Close the connector before draining readers so old sockets cannot
         # survive logout or block shutdown on a remote closing handshake.
         try:
@@ -801,11 +897,13 @@ class OnlineLink:
 
     def state(self, *, allow_write: bool = True) -> dict:
         human = self._roles.get("human")
+        install = self._saved_install
         connected = human is not None and human.ready.is_set() and human.socket is not None and not human.socket.closed
         data = deepcopy({
-            "configured": self._install is not None or self._storage_error,
+            "configured": install is not None or self._storage_error,
+            "active": self._install is not None, "auto_login": self._auto_login,
             "connected": connected, "writable": not self._closed and allow_write,
-            "base_url": self._install.origin if self._install is not None else None,
+            "base_url": install.origin if install is not None else None,
             "profiles": {kind: self._roles[kind].profile if kind in self._roles else None for kind in _ROLES},
             "lobby": self._lobby if connected else None,
             "room": human.room if connected else None,
@@ -1141,7 +1239,7 @@ class OnlineLink:
                       if value is not None}
             return scope in scopes and (current is None or current())
 
-        def before_upload() -> None:
+        def before_send() -> None:
             if not live():
                 raise OnlineError("not_connected", 503)
 
@@ -1154,14 +1252,13 @@ class OnlineLink:
                     or current_room.get("status") not in ("waiting", "starting", "playing")
                     or self.agent_move_mode(current_room) not in ("own", "delegate")):
                 return False
-            payload, rid = {"text": text}, uuid4().hex
+            payload, rid = {"text": text}, write.rid if write is not None else uuid4().hex
             if media is not None:
-                media_id = await self._stage_attachment(agent, media, write, before_upload)
+                media_id = await self._stage_attachment(agent, media, write, before_send)
                 if not live():
                     return False
                 payload = {**payload, "media": {"kind": media.kind, "media_id": media_id}}
-                rid = write.rid
-            result = await self._command_locked(agent, "room.chat", room, payload, rid)
+            result = await self._command_locked(agent, "room.chat", room, payload, rid, before_send=before_send)
             if media is not None and result.get("applied") is True and not (
                     type(result.get("chat_seq")) is int and 0 < result["chat_seq"] < (1 << 63)):
                 raise OnlineError("remote_protocol", 502)
@@ -1201,29 +1298,32 @@ class OnlineLink:
             except (OnlineError, ClientError, OSError, asyncio.TimeoutError, RecursionError, TypeError, ValueError):
                 pass
             finally:
-                role.ready.clear()
-                role.socket = None
-                role.lobby_generation, role.lobby_seq, role.lobby_local_seq = None, -1, None
-                role.lobby_snapshot_seq = -1
-                role.lobby_refs.clear()
-                role.lobby_sent.clear()
-                role.lobby_sent_scope = None
-                if role.kind == "human":
-                    self._lobby = None
-                role.spectator = None
-                role.spectator_takeover = None
-                role.lobby_paused = False
-                role.restoring_lobby = False
-                self._set_room(role, None)
-                for pending, _, _ in role.pending.values():
-                    if not pending.done():
-                        pending.set_result(("disconnected", {}))
-                role.pending.clear()
+                self._connection_lost(role)
                 if ws is not None:
                     with suppress(ClientError, OSError, asyncio.TimeoutError):
                         await asyncio.wait_for(ws.close(), 2)
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30)
+
+    def _connection_lost(self, role: _Role) -> None:
+        role.ready.clear()
+        role.socket = None
+        role.lobby_generation, role.lobby_seq, role.lobby_local_seq = None, -1, None
+        role.lobby_snapshot_seq = -1
+        role.lobby_refs.clear()
+        role.lobby_sent.clear()
+        role.lobby_sent_scope = None
+        if role.kind == "human":
+            self._lobby = None
+        role.spectator = None
+        role.spectator_takeover = None
+        role.lobby_paused = False
+        role.restoring_lobby = False
+        self._set_room(role, None)
+        for pending, _, _ in role.pending.values():
+            if not pending.done():
+                pending.set_result(("disconnected", {}))
+        role.pending.clear()
 
     @staticmethod
     def _frame(message) -> dict:
@@ -2062,7 +2162,8 @@ class OnlineLink:
         path = f"/v1/rooms/{room}/{_REST_WRITES['room.action']}"
         return _clean_wire(await self._request(role, path, body=body, rid=rid, before_send=before_send))
 
-    async def _command_locked(self, role: _Role, typ: str, room: str | None, payload: dict, rid: str) -> dict:
+    async def _command_locked(self, role: _Role, typ: str, room: str | None, payload: dict, rid: str, *,
+                              before_send: Callable[[], None] | None = None) -> dict:
         if not role.ready.is_set():
             raise OnlineError("not_connected", 503)
         if typ == "lobby.chat":
@@ -2076,7 +2177,7 @@ class OnlineLink:
                     raise OnlineError("already_in_room", 409, room_id=role.room_id)
             return await self._follow(role, room)
         path = "/v1/rooms" if typ == "room.create" else f"/v1/rooms/{room}/{_REST_WRITES[typ]}"
-        result = _clean_wire(await self._request(role, path, body=payload, rid=rid))
+        result = _clean_wire(await self._request(role, path, body=payload, rid=rid, before_send=before_send))
         if typ in {"room.create", "room.join"} and _matches(_ROOM, result.get("room_id")):
             existing = result["room_id"]
             if (role.kind == "agent" and typ == "room.create"

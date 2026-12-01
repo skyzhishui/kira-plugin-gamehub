@@ -3,6 +3,12 @@
 KiraAI game center plugin: gomoku (五子棋), reversi (黑白棋), chess (国际象棋), doudizhu (斗地主), aeroplane chess (飞行棋), and UNO (development preview).
 
 - Chat-side: play against the host AI, ask for the board, resign.
+- Online room tools: `game_room_create`, `game_room_join`, and `game_room_leave`
+  operate as this installation's agent. `game_state(scope="online" | "rooms")`
+  inspects the agent's room or lobby room list, without exposing a board.
+- Saved online credentials do not connect on startup unless **启动时自动登录**
+  is enabled (off by default). Manual connect and temporary offline preserve the
+  preference; forgetting the login removes credentials but keeps the checkbox.
 - WebUI: lobby and live match pages for all supported games.
 - Online lobby: Kira replies can include one public image or voice message (up to 2 MiB) when the GameHub server supports attachments. Images appear inline and voice plays on click. Player messages and both local and online match-room chat remain text-only. See [Online lobby](docs/ONLINE.md).
 - Aeroplane chess: one human at a two-, three-, or four-seat table. The default table adds the host AI, `game_agent`, and the rule bot. In a duel against `game_agent`, the host AI can play on the human's behalf. Roll, then choose a plane to launch or move. Spectator invitations do not grant a player seat.
@@ -37,7 +43,7 @@ The plugin then appears in the WebUI sidebar as **游戏中心 / Game Hub**.
 | `talk.py` / `notice_judge.py` | Table talk and the local key-event judge (no external judge) |
 | `tools.py` / `tools_turn.py` | Chat tools and request-scoped turn tools |
 | `host/` | KiraAI integration: runtime, store, notices, prompt, WebUI routes and spectator listener |
-| `online.py` / `online_room.py` | Online transport and independent room sessions; action notices, main AI and play tools share the local director |
+| `online.py` / `online_room.py` | Online transport and a shared online-room session; action notices, main AI and play tools share the local director |
 | `host/online_web.py` / `host/remote_chat.py` | Authenticated `/online` WebUI facade and the bridge of accepted local speech into Kira's chat pipeline |
 | `adapter/` | The internal `gamehub` IM adapter backing the shared `gamehub:gm:room` group |
 | `web/` | The lobby and match pages (native ESM, no build step) |
@@ -78,6 +84,19 @@ e.g. Seki) plays `driver=turn` seats and speaks the table talk; the plugin's
 
 All options live in the plugin config form (`schema.json`, Chinese + English).
 The most relevant ones:
+
+- `tool_allowed_uids` / `tool_allowed_session_ids` — one shared allowlist for
+  `game_list`, `game_new`, `game_state`, `game_resign`, and
+  `game_room_create` / `game_room_join` / `game_room_leave`. A matching sender UID
+  **or** full session ID permits a call. UID matching uses the latest message's
+  sender, not the group ID. Defaults allow only `gamehub:gm:room`,
+  `gamehub:gm:lobby`, and `gamehub:gm:onlineroom-shared`; add external chat UIDs
+  or session IDs explicitly. Clearing both lists denies all standing tools.
+  Entries are exact matches, not patterns. This does not grant a seat or bypass
+  existing turn-bound tool authorization, and does not change WebUI API access.
+  **Upgrade note:** standing game tools that previously worked in external or
+  private chats now require an explicit UID or session allowlist entry. Existing
+  per-room online session history is not migrated into the shared session.
 
 - `agent_name` / `agent_persona` — who the game agent is.
 - `ai_mode` — Game Agent Mode: `agent` (LLM) or `bot` (rules only).

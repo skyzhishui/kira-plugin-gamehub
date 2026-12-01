@@ -91,9 +91,13 @@ async def test_cold_waiting_member_requires_authorized_resubscribe(tmp_path, aut
         assert guest.installation_seated_rooms() == [room]
         enrolled_uid = guest.local_chat_identity()
         await guest.close()
+        # Exercise an explicit cold follow, without local subscription intent.
+        (tmp_path / "guest" / "online-resume.json").unlink()
         await restarted.start()
+        assert restarted.state()["configured"] and not restarted.state()["active"]
+        await restarted.connect()
         await restarted.wait_connected()
-        # The client persisted its enrollment, not its room. Public listings
+        # Without the local intent record there is no implicit follow. Public listings
         # contain no member IDs and unlisted rooms are absent altogether.
         assert enrolled_uid is not None and restarted.local_chat_identity() == enrolled_uid
         assert restarted.role_view("human") is None and restarted.installation_seated_rooms() == []
