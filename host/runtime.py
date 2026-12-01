@@ -16,7 +16,7 @@ from ..room import RoomManager
 from ..talk import TableTalk
 from .bridge import set_outbound_sink, ws_hub
 from .media import archive_chain_media, normalize_media_entries
-from .session import GAME_SID, LOBBY_SID
+from .session import GAME_SID, LOBBY_SID, ONLINE_ROOM_SID
 from .store import MatchStore
 
 # Fixed identity of the plugin-owned game_agent inside the shared game group.
@@ -242,8 +242,19 @@ class GamehubRuntime:
             await self._publish_agent_say(room, event)
         except Exception as e:  # noqa: BLE001 - group chat is cosmetic
             logger.warning(f"gamehub: game_agent group say failed: {e}", exc_info=True)
+        return await self._notify_room_event(room, event)
+
+    async def dispatch_online_event(self, room: Any, event: dict[str, Any]) -> Any:
+        return await self._notify_room_event(room, event, online=True)
+
+    async def _notify_room_event(self, room: Any, event: dict[str, Any], *, online=False) -> Any:
         if self.director is not None:
-            await _maybe_await(self.director.on_event(room, event))
+            if online:
+                # Authority transport owns whether a grant is live. Reuse the
+                # local stage notices without inferring grants from engine state.
+                await self.director.notify_stage(room, event)
+            else:
+                await _maybe_await(self.director.on_event(room, event))
         if self.talk is None:
             return None
         return await _maybe_await(self.talk.on_event(room, event))
@@ -430,6 +441,8 @@ class GamehubRuntime:
 
     async def notice_target(self, room: Any) -> tuple[str, bool] | None:
         """Return ``(session_id, is_page)`` for talk notices."""
+        if getattr(room, "session_id", None) == ONLINE_ROOM_SID:
+            return (ONLINE_ROOM_SID, True) if room.is_current() else None
         match = getattr(room, "match", None)
         origin = self.match_origin(match)
         if origin["kind"] == SOURCE_CHAT and origin["session_id"]:
@@ -441,6 +454,8 @@ class GamehubRuntime:
 
     def notice_target_session_sync(self, room: Any) -> str | None:
         """Pure-memory target lookup used by the per-turn prompt builder."""
+        if getattr(room, "session_id", None) == ONLINE_ROOM_SID:
+            return ONLINE_ROOM_SID if room.is_current() else None
         match = getattr(room, "match", None)
         origin = self.match_origin(match)
         if origin["kind"] == SOURCE_CHAT and origin["session_id"]:

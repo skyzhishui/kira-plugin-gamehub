@@ -50,7 +50,7 @@ async def test_egress_defaults_fail_closed():
 
 
 @pytest.mark.asyncio
-async def test_discarded_delegate_snapshot_settles_the_follow(tmp_path):
+async def test_paired_private_snapshot_settles_the_follow_without_enabling_ai(tmp_path):
     link = OnlineLink(tmp_path)
     room = "abcdefghijklmnop"
     role = _Role("agent", "agent-id")
@@ -65,14 +65,64 @@ async def test_discarded_delegate_snapshot_settles_the_follow(tmp_path):
         async def send_json(self, frame):
             assert frame["type"] == "room.subscribe"
             await link._on_frame(role, {"type": "room.state", "room": room, "rid": frame["rid"], "seq": 1,
-                                        "payload": {"delegate": True, "chairs": [], "viewer_role": "player",
-                                                    "seat": 0, "view": {"kind": "uno", "hand": ["private"]}}})
+                                        "payload": {"chairs": [], "viewer_role": "player", "status": "playing",
+                                                    "seat": 0, "chair_epoch": 7,
+                                                    "view": {"kind": "uno", "hand": ["private"]}}})
 
     role.socket = Socket()
-    with pytest.raises(OnlineError, match="^forbidden$") as denied:
-        await asyncio.wait_for(link._follow(role, room), 1)
-    assert denied.value.status == 403 and denied.value.room_id is None
-    assert role.room_id is None and link.role_view("agent") is None and not seen and not role.pending
+    result = await asyncio.wait_for(link._follow(role, room), 1)
+    assert result["view"]["hand"] == ["private"]
+    assert result["agent_driving"] is False
+    assert role.room_id == room and seen[-1] == result and not role.pending
+
+
+@pytest.mark.asyncio
+async def test_player_joins_ai_seated_room_as_driver_without_changing_the_seat(tmp_path):
+    """加入游戏 = 订阅本安装同一席，不是接管：席位/代次/席主都不变。"""
+    link = OnlineLink(tmp_path)
+    room = "abcdefghijklmnop"
+    human, agent = _Role("human", "id_" + "h" * 22), _Role("agent", "id_" + "a" * 22)
+    link._roles.update(human=human, agent=agent)
+    human.ready.set()
+    sent = []
+
+    class Socket:
+        closed = False
+
+        async def send_json(self, frame):
+            sent.append(frame)
+            assert frame["type"] == "room.subscribe"
+            await link._on_frame(human, {"type": "room.state", "room": room, "rid": frame["rid"], "seq": 1,
+                                         "payload": {"status": "playing", "viewer_role": "player", "seat": 0,
+                                                     "chair_epoch": 7, "version": 3,
+                                                     "chairs": [{"seat": 0, "occupied": True, "ready": True,
+                                                                 "profile": {"identity_id": agent.uid,
+                                                                             "kind": "agent", "display": "AI"}}],
+                                                     "turn": {"seat": 0, "turn_id": 3, "phase": "active",
+                                                              "deadline": 4102444800},
+                                                     "view": {"kind": "uno", "hand": ["private"]}}})
+
+    human.socket = Socket()
+    link._request = AsyncMock()
+    view = await asyncio.wait_for(link.command("room.subscribe", room=room), 1)
+
+    # The join is a read subscription: no occupancy write, no local takeover
+    # fence, and the AI keeps the chair and the driving default.
+    assert [frame["type"] for frame in sent] == ["room.subscribe"]
+    link._request.assert_not_awaited()
+    assert (view["seat"], view["chair_epoch"]) == (0, 7)
+    assert view["chairs"][0]["profile"]["identity_id"] == agent.uid
+    assert link._control is None and link._takeover_fence is None
+    assert link.role_view("human")["agent_driving"] is True
+    assert link.agent_move_mode(link.role_view("human")) == "own"
+
+    # The player can still take the seat explicitly; the local control switch
+    # is a separate action that never reaches the authority.
+    assert (await link.command("room.control", room=room, payload={"agent_driving": False}))["applied"]
+    assert link.role_view("human")["agent_driving"] is False
+    assert link.role_view("human")["seat"] == 0 and link.role_view("human")["chair_epoch"] == 7
+    assert [frame["type"] for frame in sent] == ["room.subscribe"]
+    link._request.assert_not_awaited()
 
 
 @pytest.mark.live
@@ -104,11 +154,19 @@ async def test_cold_waiting_member_requires_authorized_resubscribe(tmp_path, aut
         cards = restarted.state()["lobby"]["rooms"]
         assert any(card["room_id"] == room for card in cards) == (visibility == "public")
 
-        for nonmember, kind in ((stranger, "human"), (restarted, "agent")):
-            await nonmember.wait_connected(kind=kind)
-            with pytest.raises(OnlineError, match="^not_in_room$"):
-                await nonmember.command("room.subscribe", room=room, kind=kind)
-            assert nonmember.installation_seated_rooms() == []
+        # An unrelated installation is still refused; the paired identity of
+        # the seated member, however, is a waiting follower under the unified
+        # seat-driver protocol and may explicitly subscribe the same seat
+        # without taking it (no occupancy, no chair).
+        await stranger.wait_connected()
+        with pytest.raises(OnlineError, match="^not_in_room$"):
+            await stranger.command("room.subscribe", room=room)
+        assert stranger.installation_seated_rooms() == []
+        await restarted.wait_connected(kind="agent")
+        agent_follow = await restarted.command("room.subscribe", room=room, kind="agent")
+        assert agent_follow["status"] == "waiting"
+        assert (agent_follow["viewer_role"], agent_follow["seat"], agent_follow["chairs"]) == ("spectator", None, [])
+        assert restarted.installation_seated_rooms() == []
         if visibility == "public":
             await stranger.command("spectate.subscribe", room=room)
             assert stranger.state()["spectator_room"]["room_id"] == room
@@ -396,3 +454,137 @@ async def authority(tmp_path):
             except asyncio.TimeoutError:
                 child.kill()
                 await child.wait()
+
+
+def _playing_payload(room, human_uid, *, seq, epoch=4, version=7):
+    return {"type": "room.state", "room": room, "seq": seq, "payload": {
+        "status": "playing", "viewer_role": "player", "seat": 0, "chair_epoch": epoch,
+        "version": version, "chairs": [{"seat": 0, "occupied": True, "ready": True,
+                                        "profile": {"identity_id": human_uid, "kind": "human", "display": "Me"}}],
+        "view": {"kind": "gomoku", "toPlay": 0, "cells": []},
+        "turn": {"seat": 0, "turn_id": epoch, "deadline": 4102444800}}}
+
+
+@pytest.mark.asyncio
+async def test_player_room_auto_subscribes_the_paired_ai_as_teammate(tmp_path):
+    link = OnlineLink(tmp_path)
+    room = "abcdefghijklmnop"
+    human, agent = _Role("human", "id_" + "h" * 22), _Role("agent", "id_" + "a" * 22)
+    link._roles.update(human=human, agent=agent)
+    for role in (human, agent):
+        role.ready.set()
+    human.socket = SimpleNamespace(closed=False)
+    sent = []
+
+    class AgentSocket:
+        closed = False
+
+        async def send_json(self, frame):
+            sent.append(frame["type"])
+            await link._on_frame(agent, {**_playing_payload(room, human.uid, seq=2), "rid": frame["rid"]})
+
+    agent.socket = AgentSocket()
+    link._request = AsyncMock()
+    human.room_id = room  # Already followed: this is an ordinary authoritative frame.
+    await link._on_frame(human, _playing_payload(room, human.uid, seq=1))
+    await _wait_for(lambda: agent.room_id == room and agent.room is not None)
+    # The paired AI follows the player's seat as a teammate: read/chat only,
+    # no grant and no second seat.
+    assert (agent.room["seat"], agent.room["chair_epoch"]) == (0, 4)
+    assert link.agent_move_mode(agent.room) is None
+    assert link.role_view("agent")["agent_driving"] is False
+    assert sent == ["room.subscribe"]
+    link._request.assert_not_awaited()
+
+    # Explicit exit is not silently undone by a later authoritative frame.
+    link._drop_room(agent)
+    agent.excluded_room = room
+    await link._on_frame(human, _playing_payload(room, human.uid, seq=3))
+    await asyncio.sleep(0.05)
+    assert sent == ["room.subscribe"]
+
+
+@pytest.mark.asyncio
+async def test_room_control_error_vocabulary_matches_the_local_contract(tmp_path):
+    link = OnlineLink(tmp_path)
+    room = "abcdefghijklmnop"
+    human = _Role("human", "id_" + "h" * 22)
+    link._roles["human"] = human
+    human.ready.set()
+    human.socket = SimpleNamespace(closed=False)
+
+    with pytest.raises(OnlineError, match="^not_in_room$"):
+        await link.command("room.control", room=room, payload={"agent_driving": True})
+    with pytest.raises(OnlineError, match="^forbidden$"):
+        await link.command("room.control", room=room, payload={"agent_driving": True}, kind="agent")
+    for bad in ({"agent_driving": 1}, {"delegate": True}, {}):
+        with pytest.raises(OnlineError, match="^invalid_request$"):
+            await link.command("room.control", room=room, payload=bad)
+
+    human.spectator_id = room
+    human.spectator = {"room_id": room, "status": "playing", "seq": 1}
+    with pytest.raises(OnlineError, match="^spectator_readonly$"):
+        await link.command("room.control", room=room, payload={"agent_driving": True})
+
+    human.spectator_id = human.spectator = None
+    human.room_id = room
+    await link._on_frame(human, _playing_payload(room, human.uid, seq=1))
+    assert (await link.command("room.control", room=room, payload={"agent_driving": True}))["applied"]
+
+    link._takeover_fence = (room, 0, 4)  # 刚接管的旧代次不沿用
+    with pytest.raises(OnlineError, match="^stale_epoch$"):
+        await link.command("room.control", room=room, payload={"agent_driving": False})
+
+
+@pytest.mark.asyncio
+async def test_spectator_chat_uses_the_spectate_socket_and_terminal_is_not_in_room(tmp_path):
+    link = OnlineLink(tmp_path)
+    room = "abcdefghijklmnop"
+    human = _Role("human", "id_" + "h" * 22)
+    link._roles["human"] = human
+    human.ready.set()
+    sent = []
+
+    class Socket:
+        closed = False
+
+        async def send_json(self, frame):
+            sent.append(frame)
+            assert frame["type"] == "room.chat" and frame["room"] == room
+            assert frame["payload"] == {"text": "观众留言"}
+            await link._on_frame(human, {"type": "ack", "room": room, "rid": frame["rid"],
+                                         "payload": {"applied": True, "chat_seq": 3, "msg_id": "m-3"}})
+
+    human.socket = Socket()
+    human.spectator_id = room
+    human.spectator = {"room_id": room, "status": "playing", "seq": 2}
+    ack = await link.command("room.chat", room=room, payload={"text": "观众留言"})
+    assert ack["chat_seq"] == 3 and [frame["type"] for frame in sent] == ["room.chat"]
+
+    # The authority bans chat after the result; history is still readable.
+    human.spectator = {"room_id": room, "status": "settled", "seq": 3}
+    with pytest.raises(OnlineError, match="^not_in_room$"):
+        await link.command("room.chat", room=room, payload={"text": "太晚了"})
+    assert [frame["type"] for frame in sent] == ["room.chat"]
+
+
+@pytest.mark.asyncio
+async def test_ai_leaving_the_room_clears_the_local_control_intent(tmp_path):
+    link = OnlineLink(tmp_path)
+    room = "abcdefghijklmnop"
+    human, agent = _Role("human", "id_" + "h" * 22), _Role("agent", "id_" + "a" * 22)
+    link._roles.update(human=human, agent=agent)
+    human.ready.set()
+    view = {"room_id": room, "status": "playing", "viewer_role": "player", "seat": 0, "chair_epoch": 7,
+            "version": 3, "room_id": room,
+            "chairs": [{"seat": 0, "occupied": True, "ready": True,
+                        "profile": {"identity_id": agent.uid, "kind": "agent", "display": "AI"}}]}
+    for role in (human, agent):
+        role.socket = SimpleNamespace(closed=False)
+        role.room_id, role.room = room, dict(view)
+    link._control = {"room_id": room, "seat": 0, "chair_epoch": 7, "agent_driving": True}
+    assert link.role_view("human")["agent_driving"] is True
+    revision = link.control_revision
+    link._drop_room(agent)
+    # No stale local intent left behind: the human-only copy no longer claims AI control.
+    assert link._control is None and link.control_revision > revision

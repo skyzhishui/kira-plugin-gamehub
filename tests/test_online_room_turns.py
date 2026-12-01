@@ -15,15 +15,16 @@ from host.session import ONLINE_ROOM_GROUP, ONLINE_ROOM_SID, ensure_online_room_
 from online_room import OnlineRooms, room_session_id
 
 
-def snapshot(delegate=False):
+def snapshot(teammate=False):
     module = games.get("gomoku")
     state = module.create(CreateContext(seed=7, players=2))
     view = json.loads(json.dumps(module.view(state, 0)))
     view["kind"] = "gomoku"
     return {"room_id": "a" * 16, "status": "playing", "seat": 0, "chair_epoch": 3,
-            "version": 1, "delegate": delegate, "view": view,
+            "version": 1, "agent_driving": True, "view": view,
             "turn": {"turn_id": 1, "seat": 0, "phase": "active", "deadline": time.time() + 60},
-            "chairs": [{"seat": i, "profile": {"display": f"Player{i}"}} for i in range(2)]}
+            "chairs": [{"seat": 0, "profile": {"display": "Player0", "kind": "human" if teammate else "agent"}},
+                       {"seat": 1, "profile": {"display": "Player1", "kind": "human"}}]}
 
 
 class Link:
@@ -31,6 +32,7 @@ class Link:
         self.room, self.writes = room, []
         self.lifecycle = None
         self.generation = "agent-1"
+        self.control_revision = 0
 
     def role_view(self, kind):
         return self.room
@@ -39,13 +41,21 @@ class Link:
         return self.lifecycle
 
     def agent_room_chat_scope(self, room):
-        return self.generation if self.room and self.room["room_id"] == room else None
+        return self.generation if self.room and self.room["room_id"] == room and self.room["status"] != "settled" else None
 
     def room_chat_scope(self, room):
         return None
 
+    def terminal_chat_scope(self, room, *, kind="human"):
+        return self.generation if kind == "agent" and self.room and self.room["status"] == "settled" else None
+
+    def owns_agent_seat(self, room):
+        return room["chairs"][room["seat"]]["profile"]["kind"] == "agent"
+
     def agent_move_mode(self, room):
-        return "delegate" if room.get("delegate") else "own"
+        if room.get("agent_driving"):
+            return "own" if self.owns_agent_seat(room) else "teammate"
+        return None
 
     async def command(self, command, **kwargs):
         if command == "room.move.history":
@@ -59,9 +69,9 @@ class Link:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("delegate", [False, True])
-async def test_online_uses_shared_director_and_independent_session(delegate):
-    data = snapshot(delegate)
+@pytest.mark.parametrize("teammate", [False, True])
+async def test_online_uses_shared_director_and_independent_session(teammate):
+    data = snapshot(teammate)
     plugin = SimpleNamespace(stopping=False, settings=SimpleNamespace(), rooms=None,
                              ctx=SimpleNamespace(db=SimpleNamespace(save_chat_session=AsyncMock())))
     director = TurnDirector(plugin)
@@ -80,7 +90,7 @@ async def test_online_uses_shared_director_and_independent_session(delegate):
         grant = director.grant_of(data["room_id"])
         assert grant.session_id == room_session_id(data["room_id"])
         assert grant.session_id == ONLINE_ROOM_SID and grant.shared_session
-        assert grant.kind == ("delegated_human" if delegate else "nori_turn")
+        assert grant.kind == ("delegated_human" if teammate else "nori_turn")
         from context import build_game_state_context
         block = build_game_state_context(plugin, grant.session_id, match_id=grant.match_id)
         assert block and "未提供完整局面" not in block
@@ -193,12 +203,12 @@ async def test_ai_auto_readies_and_owner_auto_starts_when_ready():
     director = TurnDirector(plugin)
     plugin._director = director
     link = Link(data)
-    link.lifecycle = {"id": data["room_id"], "status": "waiting", "owned": True, "ready": False, "can_start": False}
+    link.lifecycle = {"id": data["room_id"], "status": "waiting", "seated": True, "owned": True, "ready": False, "can_start": False}
     online = OnlineRooms(plugin, link)
     try:
         await online._receive(data)
         assert link.writes == [("room.ready", {"room": data["room_id"], "payload": {"ready": True}, "kind": "agent"})]
-        link.lifecycle = {"id": data["room_id"], "status": "waiting", "owned": True, "ready": True, "can_start": True}
+        link.lifecycle = {**link.lifecycle, "ready": True, "can_start": True}
         await online._receive(data)
         assert link.writes[-1] == ("room.start", {"room": data["room_id"], "payload": {}, "kind": "agent"})
     finally:
@@ -214,7 +224,7 @@ async def test_non_owner_ai_readies_but_never_starts():
     director = TurnDirector(plugin)
     plugin._director = director
     link = Link(data)
-    link.lifecycle = {"id": data["room_id"], "status": "waiting", "owned": False, "ready": True, "can_start": True}
+    link.lifecycle = {"id": data["room_id"], "status": "waiting", "seated": True, "owned": False, "ready": True, "can_start": True}
     online = OnlineRooms(plugin, link)
     try:
         await online._receive(data)
@@ -224,16 +234,12 @@ async def test_non_owner_ai_readies_but_never_starts():
         await director.stop()
 
 
-def test_opponent_seat_shows_the_driving_agent_not_the_absent_human():
+def test_teammate_snapshot_uses_the_authoritative_occupants():
     from online_room import OnlineRoom
 
-    data = snapshot(delegate=True)
+    data = snapshot(teammate=True)
     own, opp = data["seat"], 1 - data["seat"]
-    data["chairs"][opp]["delegate_profile"] = {"identity_id": "id_" + "d" * 22,
-                                               "kind": "agent", "display": "对面 AI"}
-    data["chairs"][own]["profile"]["kind"] = "human"
-    data["chairs"][own]["delegate_profile"] = {"identity_id": "id_" + "e" * 22,
-                                               "kind": "agent", "display": "本机 AI"}
+    data["chairs"][opp]["profile"] = {"kind": "agent", "display": "对面 AI"}
     room = OnlineRoom(OnlineRooms(SimpleNamespace(), Link(data)), data)
     assert room.match.seats[opp].name == "对面 AI"
     assert room.match.seats[opp].kind == "ai"
@@ -241,29 +247,51 @@ def test_opponent_seat_shows_the_driving_agent_not_the_absent_human():
     assert room.match.seats[own].kind == "human"
 
 
-def test_driver_name_wins_even_if_occupants_restate_the_same_seat():
-    from online_room import OnlineRoom
-
-    data = snapshot()
-    opp = 1 - data["seat"]
-    data["chairs"][opp]["delegate_profile"] = {"identity_id": "id_" + "d" * 22,
-                                               "kind": "agent", "display": "对面 AI"}
-    data["occupants"] = [
-        {"seat": opp, "profile": {"identity_id": "id_" + "o" * 22,
-                                  "kind": "human", "display": "不在场的人类"}},
-    ]
-    room = OnlineRoom(OnlineRooms(SimpleNamespace(), Link(data)), data)
-    assert room.match.seats[opp].name == "对面 AI"
-    assert room.match.seats[opp].kind == "ai"
-
-
 def test_anonymous_occupied_chair_keeps_its_seat_name():
     from online_room import OnlineRoom
 
     data = snapshot()
     data["view"]["players"] = [None]  # A partial view must not shrink the chair list.
-    data["chairs"][1] = {"seat": 1, "occupied": True,
-                        "delegate_profile": {"kind": "agent", "display": "  "}}
+    data["chairs"][1] = {"seat": 1, "occupied": True}
     room = OnlineRoom(OnlineRooms(SimpleNamespace(), Link(data)), data)
     assert room.match.seats[1].name == "座位1"
     assert room.match.seats[1].kind == "human"
+
+
+@pytest.mark.asyncio
+async def test_human_occupant_uses_teammate_events_and_closes_on_deciding_move():
+    current = {**snapshot(teammate=True), "agent_driving": False}
+    dispatch = AsyncMock()
+    plugin = SimpleNamespace(stopping=False, settings=SimpleNamespace(), rooms=None,
+                             runtime=SimpleNamespace(dispatch_online_event=dispatch),
+                             ctx=SimpleNamespace(db=SimpleNamespace(save_chat_session=AsyncMock())))
+    director = plugin._director = TurnDirector(plugin)
+    director._run_turn = AsyncMock()
+    link = Link(current)
+    online = OnlineRooms(plugin, link)
+    try:
+        await online._receive(current)
+        room = online.rooms[current["room_id"]]
+        assert room.match.mode_options["role"] == "teammate" and room.fence is not None
+        assert director.grant_of(room.room_id) is None
+        from talk import TableTalk
+        assert TableTalk._wanted_trigger(room, room.match, 1)  # A remote human can be the opponent.
+        assert not TableTalk._wanted_trigger(room, room.match, 0)
+        link.room = {**current, "version": 4, "turn": {**current["turn"], "turn_id": 4}}
+        await online._receive(link.room)
+        dispatch.assert_not_awaited()  # No guessing across a version gap.
+        link.room = {**link.room, "agent_driving": True}
+        link.control_revision += 1
+        await online._receive(link.room)
+        grant = director.grant_of(room.room_id)
+        assert grant.kind == "delegated_human"
+        link.room = {**link.room, "version": 5, "status": "settled", "turn": None,
+                     "outcome": {"text": "五连", "winners": [0]}}
+        await online._receive(link.room)
+        dispatch.assert_awaited_once()
+        assert dispatch.await_args.args[1]["type"] == "over"
+        assert dispatch.await_args.args[1]["result_text"] == "五连"
+        assert not (await director.submit_play(grant.match_id, grant.key, "H8")).ok
+    finally:
+        await online.close()
+        await director.stop()

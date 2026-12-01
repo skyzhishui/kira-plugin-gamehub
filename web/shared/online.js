@@ -85,9 +85,10 @@ const ERROR_TEXT_NORI = {
   invalid_kind: "服务端没有这个游戏",
   invalid_request: "请求没被服务端接受，刷新后重试",
   online_internal: "在线大厅出了点问题，稍后再试",
-  // 观战 / 接管 / 代打 / 聊天回补（服务端公开命令）
-  spectator_readonly: "观战席位只能看，不能落子或发言",
+  // 观战 / 接管 / 执子 / 聊天回补（服务端与插件公开命令）
+  spectator_readonly: "观战席位不能落子或出牌，但可以看记录、聊天和发言",
   spectator_rate_limited: "观战请求太频繁，稍等一下再开",
+  fence_lost: "这一手正在提交，等落定后再切换执子",
   not_in_room: "你不在这个房间里（可能已经离开或换了房间）",
   stale_epoch: "座位已经变化，刷新后再试",
   stale_version: "局面已经更新，稍等同步后再试",
@@ -97,7 +98,7 @@ const ERROR_TEXT_NORI = {
   rid_conflict: "同一次操作带了两份不同内容，刷新后重试",
   session_conflict: "当前房间归属已经变化，刷新后重试",
   invalid_quote: "这条消息已经不在房间里了，换个引用或直接发送",
-  installation_seated: "同一安装的玩家与 AI 在同一房间只能占一个席位，可改为观战、接管或代打。",
+  installation_seated: "同一安装的玩家与 AI 在同一房间只能占一个席位；配对玩家可加入本方席位或接管。",
   not_playing: "只有进行中的对局可以认输。",
   rate_limited: "操作太频繁，过一会儿再试",
   // 自己的 AI 队友（宿主 AI 控制端点）
@@ -148,7 +149,9 @@ const ERROR_TEXT_KIRA = {
   not_host: "只有房主能开始这一局",
   not_in_room: "你现在不在这个房间里了",
   forbidden: "服务端拒绝了这次操作（没有权限或房间状态不符）",
-  spectator_readonly: "观战席位只能看，不能落子或发言",
+  spectator_readonly: "观战席位不能落子或出牌，但可以看记录、聊天和发言",
+  spectator_rate_limited: "观战请求太频繁，稍等一下再开",
+  fence_lost: "这一手正在提交，等落定后再切换执子",
   illegal_move: "这一步不符合规则，换一手试试",
   stale_turn: "回合已经变了（可能对手先落子），棋局已刷新",
   stale_version: "棋局版本已更新，棋盘已刷新",
@@ -160,7 +163,7 @@ const ERROR_TEXT_KIRA = {
   rid_conflict: "这次操作重复了，刷新后重试",
   session_conflict: "你的另一个身份已经在这间房里了",
   invalid_quote: "这条消息已经不在房间里了，换个引用或直接发送",
-  installation_seated: "同一安装的玩家和 AI 在同一房间只能占一个席位。可以改为观战、接管或代打。",
+  installation_seated: "同一安装的玩家和 AI 在同一房间只能占一个席位。配对玩家可加入本方席位或接管。",
   not_playing: "只有进行中的对局可以认输。",
   rate_limited: "操作太频繁，稍后再试",
   unavailable: "在线服务暂时不可用，稍后再试",
@@ -654,6 +657,7 @@ export function normalizeEvents(raw, limit = 50) {
       (sender && sender.display) || item.display || (typeof item.sender === "string" ? item.sender : "") || "大厅"
     ).trim() || "大厅";
     const kind = String((sender && sender.kind) || item.kind || item.role || "").toLowerCase();
+    const role = String(item.role || (sender && sender.role) || "").toLowerCase();
     const seq = Number(item.seq);
     const ts = Number(item.ts);
     const mentions = (Array.isArray(item.mentions) ? item.mentions : [])
@@ -669,6 +673,9 @@ export function normalizeEvents(raw, limit = 50) {
       uid: String((sender && sender.identity_id) || item.identity_id || "").trim(),
       display,
       kind: kind === "agent" ? "agent" : "",
+      // room.chat 的发言角色（player/agent/spectator）：观战发言 role=spectator、
+      // seat=null，但 sender 仍是真实身份；UI 用它区分观战者而不是猜昵称。
+      role: role === "player" || role === "agent" || role === "spectator" ? role : "",
       avatarUrl: String(
         (sender && sender.avatar_url) || item.avatar_url || ""
       ).trim(),
@@ -883,7 +890,7 @@ export function roomFrameKey(room) {
   const takeover = room.takeover ? [room.takeover.seat, room.takeover.expectedChairEpoch] : null;
   return JSON.stringify([
     room.id, room.kind, room.status, room.version, room.viewerRole,
-    room.seat, room.chairEpoch, room.host, room.delegated ? 1 : 0,
+    room.seat, room.chairEpoch, room.host, room.agentDriving ? 1 : 0,
     room.roomVersion, occupants, transfer, takeover, room.takeoverAvailable ? 1 : 0,
     turn, room.chatSeq, (room.chat || []).length, room.outcome, seats, roster, notice,
   ]);
@@ -904,7 +911,12 @@ export function staleRoomFrame(prev, next) {
   return next.version === prev.version && next.seq < prev.seq;
 }
 
-/** 座位→人：只认 profile 里的结构化身份，绝不从昵称猜角色。 */
+/** 座位→人：只认 profile 里的结构化身份，绝不从昵称猜角色。
+ *
+ * 椅子的 `profile` 永远是**当前椅主**（可能是我方配对 AI 自占席）。谁在替这一席
+ * 出手属于本地执子状态（`agent_driving`），不写在椅子投影里，也不再用第二个
+ * driver profile 顶替椅主名字。
+ */
 function roomSeats(raw) {
   if (!Array.isArray(raw.chairs)) return null;
   return raw.chairs
@@ -913,13 +925,6 @@ function roomSeats(raw) {
       seat: Number.isInteger(chair.seat) ? chair.seat : null,
       occupied: chair.occupied === true,
       ready: chair.ready === true,
-      delegated: chair.delegated === true,
-      // 谁在驱动这一席：对手委托给其本机 AI 时，服务端下发 agent 的公开
-      // profile；观战投影按契约只有 delegated 标志、没有身份。
-      // 空/畸形 delegate_profile 不能变成空白驱动者卡片：回退到占席者。
-      driver: chair.delegate_profile && typeof chair.delegate_profile === "object"
-        && String(chair.delegate_profile.display || "").trim()
-        ? normalizePerson(chair.delegate_profile) : null,
       person: chair.profile ? normalizePerson(chair.profile) : null,
     }))
     .filter((row) => row.seat !== null);
@@ -978,8 +983,8 @@ export function noticeTextKira(notice, { remaining = null, mine = false } = {}) 
   return secs === null ? "轮到你行动，请注意时限" : `轮到你行动 · 还有 ${secs} 秒`;
 }
 
-/** 观战席的说明：只读、不能落子/发言，以及怎么退出。 */
-export const SPECTATE_NOTE = "正在观战：只能看，不能落子或发言。";
+/** 观战席的说明：读记录/聊天、能发言，但不能落子。 */
+export const SPECTATE_NOTE = "正在观战：可以看记录和聊天，也能发言，但不能落子。";
 
 /** 观战/公开视图绝不能出现的字段（服务端投影已剥离，这里再兜一层）。 */
 const PRIVATE_VIEW_KEYS = Object.freeze([
@@ -998,12 +1003,13 @@ export function publicGameView(view) {
  * 房间视图。服务端 `room.state` 投影：
  * `{room_id, kind?, status, seq, version, viewer_role, host_identity, seat,
  *   chair_epoch, chairs[{seat,occupied,ready,profile}], turn{seat,turn_id,deadline,phase?},
- *   outcome{winners,reason?}, view, notice?, delegate?, chat{seq,events,truncated}}`。
+ *   outcome{winners,reason?}, view, notice?, chat{seq,events,truncated}}`。
  * - `chairs` 里的空位不编造名字；
  * - `view` 原样带下去给棋盘渲染，不做二次解释；
  * - 只保留「落子需要的 CAS 三件套」：version / chair_epoch / turn.turn_id；
  * - `host` 来自服务端权威的 host_identity（等待房还没椅子时，这是「我在房里」的唯一证据）；
- * - 代打标记同时落 `delegated` 与 `delegate`（两宿主页面的历史字段名）；
+ * - `agentDriving` 是**本安装的本地执子状态**（`agent_driving`），不是权威授权位：
+ *   它只决定主 AI 会不会自动出手，绝不阻止玩家本人手动提交；
  * - 聊天带 `chat` / `chatSeq` / `chatTruncated`（seq 是房间总序号，events 是保留窗口）。
  */
 export function normalizeRoom(raw) {
@@ -1020,8 +1026,8 @@ export function normalizeRoom(raw) {
 
   const turn = raw.turn && typeof raw.turn === "object" ? raw.turn : null;
   const outcome = raw.outcome && typeof raw.outcome === "object" ? raw.outcome : null;
-  // 代打：AI 正在替这个座位行棋（玩家视角）。两个宿主的历史字段名都保留。
-  const delegated = raw.delegate === true;
+  // 本地主 AI 是否在替本安装执子（插件本地状态）。缺席=不自动出手。
+  const agentDriving = raw.agent_driving === true;
   return {
     id,
     title: String(raw.title || raw.name || "").trim(),
@@ -1043,8 +1049,7 @@ export function normalizeRoom(raw) {
     // Never infer this from room phase, waiting transfer, or local defaults.
     takeoverAvailable: raw.takeover_available === true,
     takeover: normalizeTakeoverPreview(raw.takeover || raw.takeover_preview),
-    delegated,
-    delegate: delegated,
+    agentDriving,
     // frame 序号：服务端每推一帧递增（可能重置），浏览器侧用它做单调守卫。
     seq: Number.isInteger(raw.seq) && raw.seq >= 0 ? raw.seq : 0,
     version: Number.isInteger(raw.version) ? raw.version : 0,
@@ -1083,11 +1088,13 @@ export function myTurn(room) {
 }
 
 /**
- * 现在能不能由「人」操作：轮到我、而且没有把这一席交给 AI 代下。
- * 代下中棋盘只读，状态行会说明由 AI 接手（服务端仍是唯一裁判）。
+ * 现在能不能由「人」操作：只看轮到我。
+ *
+ * 主 AI 是否在替我执子（`agentDriving`）**不是**人类操作的闸门：配对的人类和 AI
+ * 可以同时驱动同一席，权威按同一版本先提交者生效。棋盘/按钮因此不因代下锁死。
  */
 export function humanTurn(room) {
-  return myTurn(room) && !(room && room.delegate === true);
+  return myTurn(room);
 }
 
 /** 会话是否已结束（终局/离场都算；用于关掉棋盘交互）。 */
@@ -1096,10 +1103,10 @@ export function roomOver(room) {
     || room.status === "abandoned" || room.outcome));
 }
 
-/** 可以让 AI 代打：对局中、我是玩家、座位/epoch 都齐（服务端仍复核）。 */
-export function canDelegate(room) {
+/** 可以切换本安装的执子状态：对局中、我是玩家、有席（命令只带房间号，不带 CAS）。 */
+export function canSetAgentDriving(room) {
   return !!(room && room.status === "playing" && room.viewerRole === "player"
-    && room.seat !== null && room.chairEpoch !== null);
+    && room.seat !== null);
 }
 
 /** 可以替 AI 接管：这间房是我的 AI 的、它坐着、我只是观战（服务端仍复核 allow_takeover）。 */
@@ -1196,7 +1203,7 @@ export function waitingReadinessNori(room, { myId = "", admitted = false } = {})
  * 4. 本会话亲手 create/join 且已受理（`admitted`）→ 成员。
  * 旁观者这四条都不成立，所以永远拿不到准备入口。
  * 正在观战（`spectating`）时就算服务端投影里带了 member 也不能准备：
- * 观战是只读席位，准备按钮会变成一句诚实说明。
+ * 观战不能落子，但可以看记录、聊天和发言；准备按钮会变成一句诚实说明。
  *
  * @param {object|null} room 归一后的房间
  * @param {{myId?: string, admitted?: boolean, spectating?: boolean}} opts
@@ -1239,19 +1246,12 @@ export function waitingReadinessKira(room, { myId = "", admitted = false, specta
  */
 export function roomToMatchView(room) {
   if (!room) return null;
-  const seats = room.seats.map((row) => {
-    // 对手把座位委托给其本机 AI 时，名字/阵营跟驱动者走；本方座位保持
-    // 占席者本人 + 代下 pill，不让驱动者抢名字（「你」pill 也还在）。
-    // driver 的 display 为空时回退，避免空白/未命名对手卡。
-    const driving = row.driver && room.seat !== row.seat && String(row.driver.display || "").trim();
-    const shown = driving ? row.driver : row.person;
-    return {
-      kind: shown && shown.kind === "agent" ? "ai" : "human",
-      name: shown ? shown.display : `座位 ${row.seat + 1}`,
-      joined: seatOccupied(row),
-      ready: row.ready,
-    };
-  });
+  const seats = room.seats.map((row) => ({
+    kind: row.person && row.person.kind === "agent" ? "ai" : "human",
+    name: row.person ? row.person.display : `座位 ${row.seat + 1}`,
+    joined: seatOccupied(row),
+    ready: row.ready,
+  }));
   return {
     id: room.id,
     kind: room.kind,
@@ -1269,8 +1269,6 @@ export function roomToMatchView(room) {
       resultText: "",
     },
     view: room.view,
-    // 代打中：棋盘不接人类点击（AI 正在替这个座位行棋）。
-    delegated: room.delegated === true,
     spectator: room.viewerRole !== "player",
     chat: Array.isArray(room.chat) ? room.chat : [],
     chatSeq: Number.isInteger(room.chatSeq) ? room.chatSeq : 0,
@@ -1541,7 +1539,10 @@ export function agentControlBody(op, { room = "", kind = "", visibility = "", pa
 /** 每个公开命令允许的 payload 键（浏览器不送身份/座位/头像等字段）。 */
 export function publicCommandPayload(type, payload = {}) {
   const source = payload && typeof payload === "object" ? payload : {};
-  if (type === "room.delegate") return { delegate: source.delegate === true };
+  // 本地执子开关：只发一个布尔；房间号走命令外层，绝不转发给权威。
+  if (type === "room.control") return { agent_driving: source.agent_driving === true };
+  // 只订阅 driver：载荷必须为空。
+  if (type === "room.subscribe") return {};
   if (type === "room.chat.history" || type === "room.move.history") {
     // 只接受真正的整数（后端 type(since) is int）：字符串/小数一律回 0。
     // 聊天回补与走子日志共用同一个排他游标口径。
@@ -1610,7 +1611,6 @@ export function normalizeCapabilities(raw) {
   return {
     agentControl: flag("agent_control"),
     spectate: flag("spectate"),
-    delegate: flag("delegate"),
     takeover: flag("takeover"),
     chatHistory: flag("chat_history"),
     moves: flag("moves"),
@@ -1618,8 +1618,9 @@ export function normalizeCapabilities(raw) {
   };
 }
 
-/** 服务端 `agent_room`：只有六个安全标量，多余字段一律不下传。
- * 它是「提示」，不是授权：开局/入席仍由服务端复核。 */
+/** 服务端 `agent_room`：只有安全标量，多余字段一律不下传。
+ * 它是「提示」，不是授权：开局/入席仍由服务端复核。`agent_driving` 是本安装的
+ * 本地执子状态（同一字段也出现在人类自己的 room 视图上）。 */
 export function normalizeAgentRoom(raw) {
   if (!raw || typeof raw !== "object") return null;
   const id = String(raw.id || "").trim();
@@ -1631,12 +1632,14 @@ export function normalizeAgentRoom(raw) {
     owned: raw.owned === true,
     ready: raw.ready === true,
     canStart: raw.can_start === true,
+    agentDriving: raw.agent_driving === true,
   };
 }
 
 /**
- * 观战视图（Nori 版）：服务端 `spectator_room` 已是公开投影，这里再强制降权
- * （seat/chair_epoch 归零、私有棋类字段剥离），保证观战永远拿不到落子权。
+ * 观战视图：服务端 `spectator_room` 已是公开投影，这里只做**必要降权**：
+ * 座位/代次归零、拿掉只属于该玩家的回合提醒、私有棋类字段剥离。
+ * 聊天与房主身份属于公开可见范围，照常保留（观战能看记录、能发言）。
  */
 export function normalizeSpectatorRoom(raw) {
   const room = normalizeRoom(raw);
@@ -1647,15 +1650,12 @@ export function normalizeSpectatorRoom(raw) {
     seat: null,
     chairEpoch: null,
     member: false,
-    delegated: false,
-    delegate: false,
+    // 观战者不替任何人执子：本地执子开关只属于该席玩家。
+    agentDriving: false,
     notice: null,
-    // Spectator projections never carry room chat or host identity. Clear them
-    // defensively even if an older host includes them.
-    host: "",
-    chat: [],
-    chatSeq: 0,
-    chatTruncated: false,
+    // 最终 wire：观战信封可有 takeover 预览；插件也可能把它归成 takeover_available。
+    // 两者都是服务端的肯定提示，字符串 "true" 之类仍不采信。
+    takeoverAvailable: room.takeoverAvailable === true || !!room.takeover,
     view: publicGameView(room.view),
     spectator: true,
   };
@@ -1730,10 +1730,12 @@ export function fixedServerUrl(raw) {
  * `GET /online` 的防御性归一（Kira 版）：后端旧版本/字段缺失都不该让落地页报错。
  * `writable === false` 是只读部署；`connected` 才是真的连上了。
  * `server_url` 是宿主固定配置的服务器地址（只用于展示/登录，不是凭据）。
- * `agent_room` 是宿主 AI 队友自己那间房的六个安全标量（没有权威房间数据）；
- * 观战是独立的只读投影（spectator_room），绝不混进 room，避免把观战当成自己的座位；
- * 它统一走 `normalizeSpectatorRoom`：座位/代次/成员/代打/通知强制降权，view 再剥一层私有字段
- * （服务端投影已经剥过，这里只是兜底，公开盘面原样留给棋盘渲染）。
+ * `agent_room` 是宿主 AI 队友自己那间房的安全标量（没有权威房间数据），
+ * 并带本安装的本地执子状态 `agent_driving`；
+ * 观战是独立的公开投影（spectator_room），绝不混进 room，避免把观战当成自己的座位；
+ * 它统一走 `normalizeSpectatorRoom`：座位/代次/成员/回合提醒强制降权，聊天与房主身份
+ * 照常保留（观战读记录、聊天、发言）；view 再剥一层私有字段（服务端投影已经剥过，
+ * 这里只是兜底，公开盘面原样留给棋盘渲染）。
  */
 export function normalizeOnlineStateKira(raw) {
   const data = raw && typeof raw === "object" ? raw : {};

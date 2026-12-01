@@ -18,7 +18,7 @@ pytestmark = pytest.mark.live
 
 
 @pytest.mark.asyncio
-async def test_spectator_projection_is_private_and_read_only(kira, authority, tmp_path, monkeypatch):
+async def test_spectator_has_public_projection_and_same_chat_ledger(kira, authority, tmp_path, monkeypatch):
     from httpx import ASGITransport, AsyncClient
 
     player = await _plugin(kira, tmp_path / "player", monkeypatch, None)
@@ -38,6 +38,7 @@ async def test_spectator_projection_is_private_and_read_only(kira, authority, tm
         await link.command("room.ready", room=room, payload={"ready": True})
         await other.command("room.ready", room=room, payload={"ready": True}, kind="agent")
         await link.command("room.start", room=room)
+        await link.command("room.chat", room=room, payload={"text": "先前的消息"})
         async with AsyncClient(transport=ASGITransport(app=app), cookies={"kira_token": auth()}) as watch:
             agent = await _wait_for(lambda: (v := other.role_view("agent"))
                                     and v["status"] == "playing" and v)
@@ -49,11 +50,20 @@ async def test_spectator_projection_is_private_and_read_only(kira, authority, tm
             state = (await watch.get(url)).json()["data"]
             spec = state["spectator_room"]
             assert state["room"] is None and spec["viewer_role"] == "spectator" and spec["status"] == "playing"
-            assert not {"chat", "notice", "seat", "chair_epoch", "takeover"} & spec.keys()
+            assert not {"notice", "seat", "chair_epoch", "takeover"} & spec.keys()
+            assert spec["chat"]["events"][-1]["text"] == "先前的消息"
             assert not {"hand", "hands", "legal", "drawn", "deck", "rng"} & spec["view"].keys()
-            rejected = await watch.post(f"{url}/command", json={
-                "type": "room.chat", "room": room, "payload": {"text": "forbidden"},
+            sent = await watch.post(f"{url}/command", json={
+                "type": "room.chat", "room": room, "payload": {"text": "观众留言"},
             })
+            assert sent.status_code == 200
+            seq = sent.json()["data"]["chat_seq"]
+            event = await _wait_for(lambda: next((e for e in (link.role_view("human") or {}).get("chat", {}).get("events", [])
+                                                  if e["seq"] == seq), None))
+            assert event["role"] == "spectator" and event["seat"] is None
+            history = await watch.post(f"{url}/command", json={"type": "room.chat.history", "room": room})
+            assert history.json()["data"]["events"][-1] == event
+            rejected = await watch.post(f"{url}/command", json={"type": "room.action", "room": room})
             assert rejected.status_code == 403 and rejected.json()["code"] == "spectator_readonly"
     finally:
         await asyncio.gather(player._stop_online(), spectator._stop_online(), opponent._stop_online())

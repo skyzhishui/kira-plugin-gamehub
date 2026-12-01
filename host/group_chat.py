@@ -74,6 +74,14 @@ async def publish_chat(plugin, uid: str, name: str, text: str, *, role: str, mat
     return event
 
 
+async def append_spectator_history(plugin, uid: str, name: str, text: str, *, match_id: str,
+                                   group_id: str = "room", message_id: str | None = None):
+    """Archive a spectator line without publishing an inbound event."""
+    event = _build_event(plugin, uid, name, text, role="spectator", match_id=match_id,
+                         group_id=group_id, message_id=message_id)
+    await plugin.ctx.message_history.record_incoming_safely(event.message, str(event.session), event.adapter.platform)
+
+
 async def publish_agent_say(plugin, uid: str, name: str, text: str, *, match_id: str = ""):
     """Buffer an agent line before publishing it, never triggering a reply.
 
@@ -157,7 +165,7 @@ async def route_group_message(plugin, event):
     if sid != GAME_SID and not online:
         return
     extra = event.extra or {}
-    from .remote_chat import remote_scope
+    from .remote_chat import ONLINE_NOTICE_GRANT_KEY, remote_scope
 
     scope = remote_scope(event)
     if online:
@@ -167,7 +175,13 @@ async def route_group_message(plugin, event):
             return
         message = event.message
         sender = getattr(message.sender, "user_id", None)
-        notice = event.is_notice and scope.source == "agent"
+        notice = event.is_notice and scope.source in {"agent", "agent_terminal"}
+        action_key = extra.get(ONLINE_NOTICE_GRANT_KEY)
+        if notice and action_key is not None:
+            grant = plugin._director.active_grant_for_match(sid, scope.room) if plugin._director else None
+            if grant is None or action_key != grant.key or not grant.room.turn_is_current():
+                event.stop()
+                return
         if not notice and (event.is_notice or extra.get("gamehub_role") != "player"
                            or not sender or sender == message.self_id):
             event.stop()

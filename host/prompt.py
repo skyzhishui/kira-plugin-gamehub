@@ -65,7 +65,9 @@ def fence_online_batch(plugin, event):
     director = getattr(plugin, "_director", None)
     grant = director.active_grant_for_match(ONLINE_ROOM_SID, scope.room) if director is not None else None
     messages[:] = [message for message in messages if not getattr(message, "is_notice", False)
-                   or (grant is not None and message.extra.get(ONLINE_NOTICE_GRANT_KEY) == grant.key)]
+                   or message.extra.get(ONLINE_NOTICE_GRANT_KEY) is None
+                   or (grant is not None and message.extra[ONLINE_NOTICE_GRANT_KEY] == grant.key
+                       and grant.room.turn_is_current())]
     if not messages:
         event.stop()
         return False
@@ -86,7 +88,8 @@ def _online_grant(plugin, event):
     if grant is None or not grant.room.turn_is_current():
         return None
     # A delayed action notice cannot bind to a newer grant in the same room.
-    notices = [message for message in event.messages if getattr(message, "is_notice", False)]
+    notices = [message for message in event.messages if getattr(message, "is_notice", False)
+               and message.extra.get(ONLINE_NOTICE_GRANT_KEY) is not None]
     if not notices or any(message.extra.get(ONLINE_NOTICE_GRANT_KEY) != grant.key for message in notices):
         return None
     return grant
@@ -144,12 +147,14 @@ def inject_into_request(plugin: Any, event: Any, request: Any, tag_set: Any = No
             return
         grant = _online_grant(plugin, event)
         if grant is None:
-            if any(getattr(message, "is_notice", False) for message in event.messages):
+            if any(getattr(message, "is_notice", False) and message.extra.get(ONLINE_NOTICE_GRANT_KEY) is not None
+                   for message in event.messages):
                 event.stop()
-            return  # Ordinary room chat is not an action grant.
-        if event.extra is None:
-            event.extra = {}
-        event.extra[_ONLINE_GRANT] = grant
+                return
+        else:
+            if event.extra is None:
+                event.extra = {}
+            event.extra[_ONLINE_GRANT] = grant
     elif director is not None:
         try:
             grant = _batch_grant(director, event, sid)
@@ -157,7 +162,7 @@ def inject_into_request(plugin: Any, event: Any, request: Any, tag_set: Any = No
             grant = None
 
     tool_set = getattr(request, "tool_set", None)
-    if director is not None and tool_set is not None:
+    if director is not None and tool_set is not None and (sid != ONLINE_ROOM_SID or grant is not None):
         try:
             tools = (
                 director.tools_for(sid) if scope is None

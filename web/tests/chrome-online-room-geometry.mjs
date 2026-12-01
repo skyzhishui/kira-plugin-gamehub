@@ -67,7 +67,8 @@ function currentState() {
       chat: { seq: 2, events: [] },
       turn: { seat: 0, turn_id: revision, deadline: Math.floor(Date.now() / 1000) + 60 },
       outcome: null,
-      delegate: scenario.delegate,
+      agent_driving: scenario.delegate,
+      ...(scenario.aiSeat ? { takeover: { seat: 0, expected_chair_epoch: 2 } } : {}),
     },
     agent_room: null, spectator_room: null, installation_seated_rooms: [],
   };
@@ -355,11 +356,11 @@ try {
 
       // Baseline room controls: delegate + resign + leave.
       assert.deepEqual(ids(result.baseline).sort(), ["online-delegate", "online-resign", "online-room-leave"], `${label}: baseline controls`);
-      assert.match(button(result.baseline, "online-delegate").text, /让AI代下/, `${label}: baseline delegate label`);
+      assert.match(button(result.baseline, "online-delegate").text, /让AI代(?:下|出|打)/, `${label}: baseline delegate label`);
 
       // Label change + resign disappears; board/action band must not move.
-      assert.equal(button(result.delegated, "online-resign"), undefined, `${label}: resign must disappear while delegated`);
-      assert.match(button(result.delegated, "online-delegate").text, /停止AI代下/, `${label}: delegated label`);
+      assert.ok(button(result.delegated, "online-resign"), `${label}: manual resign remains available under AI control`);
+      assert.match(button(result.delegated, "online-delegate").text, /停止AI代(?:下|出|打)/, `${label}: delegated label`);
       assert.ok(ids(result.restored).includes("online-resign"), `${label}: resign returns when delegation stops`);
 
       // Own-AI seat makes the takeover entry appear in the same action band.

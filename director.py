@@ -510,7 +510,7 @@ def build_turn_notice(
     )
 
 
-def stage_event_text(match: Any, stage: str, *, plugin: Any = None) -> str:
+def stage_event_text(match: Any, stage: str, *, plugin: Any = None, result_text: str = "") -> str:
     """The context-side rendering of a start/end event (no pointer, no grant).
 
     Recorded through ``context.note_stage_event`` right before the notice is
@@ -535,13 +535,13 @@ def stage_event_text(match: Any, stage: str, *, plugin: Any = None) -> str:
     if stage == "start":
         return f"对局开始 · {title}：{seat_desc}。"
     status = status_of(match)
-    result = status.result_text or (
+    result = result_text or status.result_text or (
         status.outcome.text if status.outcome is not None else "对局结束"
     )
     return f"对局结束 · {title}：{result}；{seat_desc}。"
 
 
-def build_stage_notice(match: Any, stage: str, *, plugin: Any = None) -> str:
+def build_stage_notice(match: Any, stage: str, *, plugin: Any = None, result_text: str = "") -> str:
     """Tool-free start/end notice: short event + pointer, no authorization.
 
     Only used for ``driver=turn`` matches (teammate matches keep table talk).
@@ -551,7 +551,7 @@ def build_stage_notice(match: Any, stage: str, *, plugin: Any = None) -> str:
     requests a move — no play tag, no state-tool action guidance beyond the
     read-only pointer.
     """
-    event = stage_event_text(match, stage, plugin=plugin)
+    event = stage_event_text(match, stage, plugin=plugin, result_text=result_text)
     if stage == "start":
         return (
             f"[System: {event}"
@@ -1157,6 +1157,7 @@ class TurnDirector:
         event_type: str,
         status: Any,
         options: dict[str, Any],
+        *, result_text: str = "",
     ) -> None:
         """One tool-free notice per (match, start|over) for directed matches."""
         drivers = options.get("seat_drivers")
@@ -1183,7 +1184,7 @@ class TurnDirector:
                 logger.info("turn director: no target for %s notice (%s)", stage, match_id)
                 return
             try:
-                text = build_stage_notice(match, stage, plugin=self._plugin)
+                text = build_stage_notice(match, stage, plugin=self._plugin, result_text=result_text)
                 # Record before publishing: the triggered reply's request
                 # must already see the event (the room may not be in the
                 # active set any more, especially after a match ends).
@@ -1194,7 +1195,7 @@ class TurnDirector:
                         session_id,
                         str(getattr(match, "id", "") or ""),
                         getattr(match, "version", 0),
-                        stage_event_text(match, stage, plugin=self._plugin),
+                        stage_event_text(match, stage, plugin=self._plugin, result_text=result_text),
                     )
             except Exception:  # noqa: BLE001 - losing one notice is acceptable
                 logger.warning(
@@ -1202,13 +1203,24 @@ class TurnDirector:
                     exc_info=True,
                 )
                 return
-            if not await send_notice(self._plugin, session_id, text, match_id=match_id):
+            if callable(getattr(notice_channel, "send_table_notice", None)):
+                if not await notice_channel.send_table_notice(send_notice, self._plugin, session_id, text,
+                                                              match_id=match_id):
+                    return
+            elif not await send_notice(self._plugin, session_id, text, match_id=match_id):
                 return
             self._stage_seen[key] = None
             while len(self._stage_seen) > _STAGE_SEEN_LIMIT:
                 self._stage_seen.pop(next(iter(self._stage_seen)))
         finally:
             self._stage_inflight.discard(key)
+
+    async def notify_stage(self, room: Any, event: dict[str, Any]) -> None:
+        if self._stopping or event["type"] not in ("start", "over", "resign"):
+            return
+        match = event["match"]
+        await self._stage_notice(room, match, event["type"], status_of(match), modes.options_of(match),
+                                 result_text=event.get("result_text", ""))
 
     def _pending_seat(
         self, match: Any, options: dict[str, Any]

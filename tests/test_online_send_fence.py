@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import sys
+import time
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
@@ -145,3 +146,45 @@ async def test_text_reply_retry_reuses_write_rid_after_ambiguous_ack(tmp_path):
     assert first == second
     assert first.args[0] == f"/v1/rooms/{ROOM}/chat"
     assert first.kwargs["rid"] == write.rid and first.kwargs["body"] == {"text": "reply"}
+
+
+async def test_control_off_revokes_inflight_agent_send_without_fencing_human(tmp_path):
+    entered, resume = asyncio.Event(), asyncio.Event()
+    action = {"seat": 0, "expected_chair_epoch": 7, "turn_id": 4, "expected_version": 4,
+              "action": {"type": "move", "move": "H8"}}
+
+    async def json(path, token, *, body, **kwargs):
+        if path == "/v1/auth/enroll/refresh":
+            entered.set()
+            await resume.wait()
+            return {"installation_id": link._install.installation_id, "token": "ghb_" + "a" * 43,
+                    "profile": {"identity_id": UIDS["agent"], "kind": "agent", "display": "Agent"}}
+        assert path == f"/v1/rooms/{ROOM}/actions" and body == action
+        return {"applied": True}
+
+    transport = AsyncMock(side_effect=json)
+    link = _live_link(tmp_path, SimpleNamespace(json=transport))
+    for role in link._roles.values():
+        role.room = {**role.room, "chair_epoch": 7, "version": 4,
+                     "turn": {"seat": 0, "turn_id": 4, "phase": "active", "deadline": time.time() + 60},
+                     "chairs": [{"seat": 0, "occupied": True,
+                                 "profile": {"identity_id": UIDS["human"], "kind": "human"}}]}
+    assert link.role_view("agent")["agent_driving"] is False
+    assert (await link.command("room.control", room=ROOM, payload={"agent_driving": True}))["applied"]
+    assert link.role_view("human")["agent_driving"] is True
+    assert await link.command("room.action", room=ROOM, payload=action) == {"applied": True}
+    transport.reset_mock()
+    link._roles["agent"].token = None
+    late = asyncio.create_task(link.command("room.action", room=ROOM, payload=action, kind="agent"))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(link.command("room.control", room=ROOM, payload={"agent_driving": False}), 1)
+        assert link.role_view("agent")["agent_driving"] is False
+        # Even an off/on cycle on the same authority version invalidates the old local grant.
+        await link.command("room.control", room=ROOM, payload={"agent_driving": True})
+    finally:
+        resume.set()
+    with pytest.raises(OnlineError, match="fence_lost"):
+        await asyncio.wait_for(late, 2)
+    transport.assert_awaited_once()
+    assert await link.command("room.action", room=ROOM, payload=action, kind="agent") == {"applied": True}

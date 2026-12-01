@@ -121,12 +121,39 @@ async def test_transfer_reprojects_the_committed_owner_without_allocating_a_chai
     if owner == "human":
         assert events[1:] == ([('human', 'spectate.unsubscribe')] if watching else []) + [("human", "room.subscribe")]
         assert human.spectator_id is None and human.room["kind"] == "uno" and human.room["seat"] is None
-        assert agent.room is None
+        # Losing the chair does not evict the paired AI: it stays subscribed
+        # (read/chat) but no longer owns a seat, so it gets no move grant.
+        assert agent.room is not None and not link.owns_agent_seat(agent.room)
     else:
         assert events[1:] == [("agent", "room.subscribe")] + ([] if watching else [("human", "spectate.subscribe")])
         assert human.room is None and human.spectator_id == ROOM and agent.room["seat"] is None
-        assert "chat" not in human.spectator
+        assert human.spectator["chat"]["events"] == []
         assert link.agent_room()["owned"] is True
+
+
+@pytest.mark.asyncio
+async def test_waiting_follower_can_take_the_ai_seat_with_the_transfer_preview(tmp_path):
+    """配对人类只订阅了 AI 的等待席（waiting_followers）：换我入座走既有 transfer。"""
+    link, human, agent = make_link(tmp_path)
+    await snapshot(link, agent, [occupant(AGENT)], seq=1, kind="uno", host_identity=AGENT)
+    await snapshot(link, human, [occupant(AGENT)], seq=2, kind="uno",
+                   preview={"owner": "human", "expected_version": 4})
+    assert human.room["status"] == "waiting" and human.room["seat"] is None
+    assert link._waiting_member(human, human.room) is False
+    sent = {}
+
+    async def request(role, path, *, body, rid, before_send):
+        before_send()
+        sent.update(role=role, path=path, body=body, rid=rid)
+        return {"rid": rid, "applied": True, "version": 5}
+
+    link._request = request
+    link._follow_committed = AsyncMock()
+    result = await link.command("room.seat.transfer", room=ROOM, payload={"owner": "human"}, rid="take-seat")
+    assert result == {"applied": True, "room_id": ROOM, "version": 5}
+    assert sent == {"role": human, "path": f"/v1/rooms/{ROOM}/seat/transfer",
+                    "body": {"owner": "human", "expected_version": 4}, "rid": "take-seat"}
+    link._follow_committed.assert_awaited_once_with(human, ROOM)
 
 
 @pytest.mark.asyncio
@@ -146,9 +173,10 @@ async def test_spectator_filters_foreign_and_malformed_waiting_data(tmp_path, pr
         preview["identity_id"] = FOREIGN
     else:
         preview = None
-    await snapshot(link, human, rows, watching=True, preview=preview, view={"hand": ["secret"]}, chat={"events": []})
+    await snapshot(link, human, rows, watching=True, preview=preview, view={"hand": ["secret"]},
+                   chat={"seq": 0, "events": []})
     watched = link.state()["spectator_room"]
-    assert watched["view"] is None and "chat" not in watched and "seat_transfer" not in watched
+    assert watched["view"] is None and watched["chat"]["events"] == [] and "seat_transfer" not in watched
     row, = watched["occupants"]
     assert set(row) == {"identity_id", "seat", "ready", "profile"}
     assert row["seat"] == 2 and row["ready"] is True and "private" not in row["profile"]
@@ -163,17 +191,13 @@ async def test_spectator_filters_foreign_and_malformed_waiting_data(tmp_path, pr
 
 
 @pytest.mark.asyncio
-async def test_fixed_role_leave_accepts_an_unchairred_waiting_occupant_but_not_a_delegate(tmp_path):
+async def test_fixed_role_leave_accepts_an_unchairred_waiting_occupant(tmp_path):
     link, _, agent = make_link(tmp_path)
     link._request = AsyncMock(return_value={"room_id": ROOM, "left": True})
     agent.room_id = ROOM
-    agent.room = {"room_id": ROOM, "status": "playing", "delegate": True}
-    with pytest.raises(OnlineError, match="not_in_room"):
-        await link.control_agent({"op": "leave", "room": ROOM})
-    link._request.assert_not_awaited()
     await snapshot(link, agent, [occupant(AGENT)], seq=2, kind="uno", host_identity=FOREIGN)
     assert link.agent_room() == {"id": ROOM, "kind": "uno", "status": "waiting", "owned": False,
-                                 "ready": False, "can_start": False}
+                                 "ready": False, "can_start": False, "agent_driving": False, "seated": True}
     assert await link.control_agent({"op": "leave", "room": ROOM}) == {"room_id": ROOM}
     assert link._request.call_args.args == (agent, f"/v1/rooms/{ROOM}/leave")
     assert agent.room is None and link.agent_room() is None
@@ -239,20 +263,21 @@ async def test_playing_takeover_from_spectator_still_needs_the_authority_preview
     agent.room = {"room_id": ROOM, "status": "playing", "seat": 0, "chair_epoch": 2, "viewer_role": "player",
                   "chairs": [{"seat": 0, "occupied": True, "profile": occupant(AGENT)["profile"]}]}
     target = {"seat": 0, "expected_chair_epoch": 2}
-    link._request = AsyncMock(side_effect=[{"takeover": target} if allowed else {}, {"applied": True}])
+    human.spectator_takeover = (target["seat"], target["expected_chair_epoch"]) if allowed else None
+    link._request = AsyncMock(return_value={"applied": True})
     link._socket_command = AsyncMock(return_value={"applied": True})
     link._follow_committed = AsyncMock()
     if not allowed:
         with pytest.raises(OnlineError, match="forbidden"):
             await link.command("room.takeover", room=ROOM)
         link._socket_command.assert_not_awaited()
-        assert link._request.await_count == 1
+        link._request.assert_not_awaited()
     else:
         assert (await link.command("room.takeover", room=ROOM))["applied"] is True
         assert link._request.call_args.args == (human, f"/v1/rooms/{ROOM}/chairs/0/takeover")
         assert link._socket_command.call_args.args[1] == "spectate.unsubscribe"
         link._follow_committed.assert_awaited_once_with(human, ROOM)
-        assert agent.room is None
+        assert link._takeover_fence == (ROOM, 0, 2)
 
 
 @pytest.mark.asyncio
@@ -323,3 +348,26 @@ async def test_waiting_transfer_round_trip_against_authority(tmp_path, visibilit
             except asyncio.TimeoutError:
                 child.kill()
                 await child.wait()
+
+
+@pytest.mark.asyncio
+async def test_live_leave_handover_subscribes_the_unsubscribed_agent(tmp_path):
+    """对局中离开把席位交给主 AI：从未订阅的 agent 立即跟随接席。"""
+    link, human, agent = make_link(tmp_path)
+    link._request = AsyncMock(return_value={"room_id": ROOM, "left": True, "handover": 0})
+
+    async def send(ws, typ, payload, *, room=None, rid=None, may_send=None):
+        assert ws is agent.socket and typ == "room.subscribe" and room == ROOM
+        await link._on_frame(agent, {"type": "room.state", "room": ROOM, "rid": rid, "seq": 5, "payload": {
+            "status": "playing", "viewer_role": "player", "seat": 0, "chair_epoch": 2,
+            "chairs": [{"seat": 0, "occupied": True}],
+            "turn": {"seat": 0, "turn_id": 1, "deadline": 0, "phase": "active"},
+            "version": 1, "view": {"kind": "uno"}, "chat": {"seq": 0, "events": []},
+        }}, ws=ws)
+
+    link._send = send
+    human.room_id = ROOM
+    assert await link.command("room.leave", room=ROOM) == {"room_id": ROOM, "left": True, "handover": 0}
+    assert agent.room_id == ROOM
+    assert agent.room["viewer_role"] == "player" and agent.room["seat"] == 0
+    assert human.room_id is None

@@ -56,7 +56,7 @@ except ImportError:  # standalone tests: minimal structural stand-ins
             return f"MessageChain({self.message_list!r})"
 
 
-async def send_notice(plugin: Any, sid: str, text: str, *, match_id: str = "") -> bool:
+async def send_notice(plugin: Any, sid: str, text: str, *, match_id: str = "", requires_turn: bool = True) -> bool:
     """Publish ``text`` as a mentioned system notice into session ``sid``.
 
     ``match_id`` names the match the notice is about. For the shared game
@@ -77,11 +77,14 @@ async def send_notice(plugin: Any, sid: str, text: str, *, match_id: str = "") -
     scope = grant = None
     if sid == ONLINE_ROOM_SID:
         bridge = getattr(plugin, "_online_chat", None)
-        scope = bridge.room_scope(match_id, "agent") if bridge is not None and match_id else None
+        if bridge is not None and match_id:
+            scope = bridge.room_scope(match_id, "agent") or bridge.room_scope(match_id, "agent_terminal")
         director = getattr(plugin, "_director", None)
-        grant = director.grant_of(match_id) if director is not None else None
-        if scope is None or (director is not None and (grant is None or grant.session_id != sid
-                            or grant.state != "active" or not grant.room.turn_is_current())):
+        if requires_turn and director is not None:
+            grant = director.grant_of(match_id)
+            if grant is None or grant.session_id != sid or grant.state != "active" or not grant.room.turn_is_current():
+                return False
+        if scope is None:
             return False
 
     ctx = getattr(plugin, "ctx", None)
@@ -120,6 +123,13 @@ async def send_notice(plugin: Any, sid: str, text: str, *, match_id: str = "") -
         return False
     logger.info("send_notice: published notice to session=%s", sid)
     return True
+
+
+async def send_table_notice(sender, plugin: Any, sid: str, text: str, *, match_id: str = "") -> bool:
+    """Local table notices keep their existing adapter call; online ones are tool-free."""
+    if sid == ONLINE_ROOM_SID:
+        return await send_notice(plugin, sid, text, match_id=match_id, requires_turn=False)
+    return await sender(plugin, sid, text, match_id=match_id)
 
 
 async def _publish_game_notice(plugin: Any, body: str, session: Any, match_id: str, *, scope=None, grant=None) -> None:

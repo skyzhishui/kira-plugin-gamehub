@@ -161,8 +161,14 @@ def build_game_state_context(
     grant_match_id = str(getattr(grant, "match_id", "") or "")
     matched: list[Any] = []
     online_grant_room = getattr(grant, "room", None)
-    rooms = ([online_grant_room] if getattr(online_grant_room, "session_id", None) == sid
-             else _active_rooms(plugin))
+    online = getattr(plugin, "_online_agent", None)
+    online_room = getattr(online, "rooms", {}).get(scope) if scope else None
+    if getattr(online_grant_room, "session_id", None) == sid:
+        rooms = [online_grant_room]
+    elif getattr(online_room, "session_id", None) == sid and online_room.is_current():
+        rooms = [online_room]
+    else:
+        rooms = _active_rooms(plugin)
     for room in rooms:
         try:
             if not _room_active(room):

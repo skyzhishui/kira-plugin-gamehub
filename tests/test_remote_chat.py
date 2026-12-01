@@ -18,6 +18,29 @@ from online import OnlineError, OnlineLink, _LOBBY_REFERENCES, _Role
 _ROOM = "a" * 16
 
 
+async def test_external_spectator_broadcast_archives_once_without_triggering(tmp_path):
+    plugin = SimpleNamespace(settings=SimpleNamespace(page_chat_enabled=True), ctx=SimpleNamespace(
+        db=SimpleNamespace(save_chat_session=AsyncMock()), message_history=SimpleNamespace(record_incoming_safely=AsyncMock()),
+        adapter_mgr=SimpleNamespace(get_adapter=lambda _: SimpleNamespace(info=adapter_info())),
+        event_bus=SimpleNamespace(publish=AsyncMock())))
+    bridge = OnlineChat(plugin)
+    link = plugin.online_link = OnlineLink(tmp_path, on_spectator_chat=bridge.spectator)
+    event = {"scope": {"type": "room", "id": _ROOM}, "visibility": "room", "seq": 1, "seat": None,
+             "msg_id": "spectator-line", "role": "spectator", "text": "观众留言",
+             "sender": {"identity_id": "id_" + "s" * 22, "display": "Guest", "kind": "human"}}
+    for kind in ("human", "agent"):
+        role = link._roles[kind] = _Role(kind, "id_" + kind[0] * 22, room_id=_ROOM)
+        link._set_room(role, {"room_id": _ROOM, "status": "playing"})
+        await link._on_frame(role, {"type": "room.chat", "room": _ROOM, "payload": event})
+        assert role.room["chat"]["events"] == [event]
+    archived = plugin.ctx.message_history.record_incoming_safely
+    archived.assert_awaited_once()
+    message, sid, _ = archived.await_args.args
+    assert message.sender.nickname == "Guest" and message.message_id == "spectator-line"
+    assert sid == ONLINE_ROOM_SID and not message.is_mentioned and not message.is_notice
+    plugin.ctx.event_bus.publish.assert_not_awaited()
+
+
 class _Message:
     def __init__(self, scope: RoomScope) -> None:
         self.extra = {"gamehub_online_chat": scope}
@@ -902,7 +925,8 @@ async def test_native_room_flush_keeps_live_player_and_action_notice_only(tmp_pa
     plugin, chat, publish = _room_publish_bridge(link)
     buffers = SessionBufferManager()
     plugin.ctx.get_buffer = buffers.get_buffer
-    plugin._director = SimpleNamespace(active_grant_for_match=lambda *_: SimpleNamespace(key="active-grant"))
+    plugin._director = SimpleNamespace(active_grant_for_match=lambda *_: SimpleNamespace(
+        key="active-grant", room=SimpleNamespace(turn_is_current=lambda: True)))
 
     def event(text, scope, *, notice=False):
         msg = _build_event(plugin, PAGE_USER_ID, "Admin", text, role="notice" if notice else "player",

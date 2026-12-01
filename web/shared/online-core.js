@@ -17,6 +17,7 @@ import {
   MAX_CHAT_MENTIONS,
   normalizeChatMention,
   normalizeChatQuote,
+  normalizeEvents as normalizeSharedEvents,
   normalizeOnlineStateKira,
 } from "./online.js?v=k41";
 import { normalizeLobbyMedia } from "../lobby-media.js?v=k41";
@@ -31,6 +32,40 @@ export {
 } from "./online.js?v=k41";
 
 export { disposeLobbyMedia, lobbyMediaKindLabel, lobbyMediaUrl, mountLobbyMedia } from "../lobby-media.js?v=k41";
+
+/* ---------------- 观战发言的行角色（Kira 专用补位） ---------------- */
+
+/**
+ * 共享 `normalizeEvents` 只保留消息正文/身份，不保留 `role`；观战发言
+ * (`role:"spectator"`) 的展示角色因此只能从原始帧按 `seq` 认回来。
+ * 镜像后的共享实现若已保留 `role`，这里的映射只是幂等补位。
+ */
+function eventRole(item) {
+  const sender = item && typeof item === "object" ? item.sender : null;
+  const role = String((item && item.role) || (sender && typeof sender === "object" ? sender.role : "") || "")
+    .toLowerCase();
+  return role === "player" || role === "agent" || role === "spectator" ? role : "";
+}
+
+function rolesBySeq(raw) {
+  const roles = new Map();
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (item && Number.isInteger(item.seq)) roles.set(item.seq, eventRole(item));
+  }
+  return roles;
+}
+
+function withEventRoles(rows, roles) {
+  if (!Array.isArray(rows)) return rows;
+  return rows.map((row) => {
+    if (!row || typeof row !== "object" || row.role) return row;
+    return { ...row, role: roles.get(row.seq) || "" };
+  });
+}
+
+export function normalizeEvents(raw, limit = 50) {
+  return withEventRoles(normalizeSharedEvents(raw, limit), rolesBySeq(raw));
+}
 
 /* ---------------- 大厅发言附件（Kira 专用归一化） ---------------- */
 
@@ -58,6 +93,7 @@ export function normalizeLobbyEvents(raw, limit = 50) {
     ).trim() || "大厅";
     const kind = String((sender && sender.kind) || item.kind || item.role || "").toLowerCase();
     const seq = Number(item.seq);
+    const role = eventRole(item);
     const ts = Number(item.ts);
     const mentions = (Array.isArray(item.mentions) ? item.mentions : [])
       .map(normalizeChatMention)
@@ -71,6 +107,7 @@ export function normalizeLobbyEvents(raw, limit = 50) {
       uid: String((sender && sender.identity_id) || item.identity_id || "").trim(),
       display,
       kind: kind === "agent" ? "agent" : "",
+      role,
       avatarUrl: String(
         (sender && sender.avatar_url) || item.avatar_url || ""
       ).trim(),
@@ -96,6 +133,16 @@ export function normalizeOnlineState(raw) {
   const lobby = data.lobby;
   if (state && state.lobby && lobby && typeof lobby === "object") {
     state.lobby.events = normalizeLobbyEvents(lobby.events || lobby.chat);
+  }
+  if (state.agentRoom) {
+    state.agentRoom.seated = data.agent_room?.seated === true;
+    state.agentRoom.agentDriving = data.agent_room?.agent_driving === true;
+  }
+  // 本安装的本地执子状态在人类自己的房间视图上（同一字段名）。
+  if (state.room) state.room.agentDriving = data.room?.agent_driving === true;
+  for (const [key, field] of [["room", "room"], ["spectatorRoom", "spectator_room"]]) {
+    const room = state && state[key];
+    if (room) room.chat = withEventRoles(room.chat, rolesBySeq(data[field]?.chat?.events));
   }
   return state;
 }
