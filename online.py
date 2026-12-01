@@ -1220,14 +1220,17 @@ class OnlineLink:
         The authority still authorizes by chair ownership / the paired agent;
         the local toggle must not fail when the announcement cannot be sent.
         """
-        agent = self._roles.get("agent")
-        if agent is None or agent.socket is None or agent.socket.closed:
+        # Turning delegation off must not depend on the agent connection: the
+        # human's own socket can clear the published driver. Turning it on is
+        # only meaningful while the agent is connected and able to act.
+        role = self._roles.get("agent" if driving else "human")
+        if role is None or role.socket is None or role.socket.closed:
             return
         payload = {"seat": binding[1], "expected_chair_epoch": binding[2], "driving": driving}
 
         async def announce() -> None:
             try:
-                await self._socket_command(agent, "room.driver", payload, room, uuid4().hex)
+                await self._socket_command(role, "room.driver", payload, room, uuid4().hex)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - display hint; never breaks the local toggle
