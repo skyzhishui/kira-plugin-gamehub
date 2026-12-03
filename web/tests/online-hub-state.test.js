@@ -90,7 +90,8 @@ async function setup(t, { roomChat = false } = {}) {
   // Exercise the real controller without exposing its internals in the browser module.
   const code = `${source}\nstartLobbyChatLink = () => {}; ${roomChat ? "" : "startRoomChatLink = () => {};"}\nexport { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, pickMention, closeChatMenu,
     joinPairedRoom, roomChatEnabled, agentSeated, ensureLobbyChatView,
-    mentionFromRoster, openChatMenu, publishAgentAvatar, resignButton, renderRoom, roomSeatAvatar, stopRoomChatLink };\n// ${t.name}`;
+    mentionFromRoster, openChatMenu, publishAgentAvatar, resignButton, renderRoom, roomSeatAvatar, stopRoomChatLink,
+    loadMoveHistory, ensureMoveLog, resetMoveLog, resultGlass, resetOnlineSession };\n// ${t.name}`;
   const hub = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
   const toasts = () => document.body.children.find((node) => node.className === "toast-root")?.children ?? [];
   return { ...hub, fetch, nodes, timers, toasts };
@@ -925,4 +926,108 @@ test("等待房：follower 没有 occupancy 时不摆准备/发言死入口，AI
   const playingDriver = { ...follower, status: "playing", viewerRole: "player", seat: 0, chairEpoch: 3, occupants: [] };
   ONLINE.data.room = playingDriver;
   assert.equal(roomChatEnabled(playingDriver), true, "持席 driver 可发言");
+});
+
+const moveView = (id, version) => ({ id, version, view: {} });
+
+test("stale move-history pages cannot poison the target after A->B->A", async (t) => {
+  const { ONLINE, loadMoveHistory, ensureMoveLog, resetMoveLog, fetch } = await setup(t);
+  const roomA = "a".repeat(16);
+  const roomB = "b".repeat(16);
+  ONLINE.data = { writable: true, room: moveView(roomA, 10), profiles: {} };
+  ONLINE.moveRoom = roomA;
+  resetMoveLog(roomA);
+
+  let finish;
+  fetch.mock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const pending = loadMoveHistory(ONLINE.data.room, { auto: true, version: 10 });
+
+  ONLINE.data.room = moveView(roomB, 4);
+  resetMoveLog(roomB);
+  ONLINE.data.room = moveView(roomA, 11);
+  resetMoveLog(roomA);
+
+  finish(reply({
+    moves: [{ seq: 2, seat: 0, action: "move", move: "H8", t: 1 }],
+    next: 2,
+    truncated: false,
+  }));
+  await pending;
+
+  assert.equal(ONLINE.moveRows.length, 0, "the old room's page must not enter the new log");
+  assert.equal(ONLINE.moveVersion, -1, "the old target must not fence the new room's first fetch");
+  assert.equal(ONLINE.logBusy, false);
+
+  const calls = fetch.mock.callCount();
+  fetch.mock.mockImplementationOnce(async () => reply({ moves: [], next: null, truncated: false }));
+  ensureMoveLog(ONLINE.data.room);
+  assert.equal(fetch.mock.callCount(), calls + 1, "the new room can still fetch its own first page");
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
+test("a stale move-history failure cannot overwrite the new room's error state", async (t) => {
+  const { ONLINE, loadMoveHistory, resetMoveLog, fetch } = await setup(t);
+  const roomA = "a".repeat(16);
+  const roomB = "b".repeat(16);
+  ONLINE.data = { writable: true, room: moveView(roomA, 10), profiles: {} };
+  ONLINE.moveRoom = roomA;
+  resetMoveLog(roomA);
+  ONLINE.roomError = "";
+
+  let finish;
+  fetch.mock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const pending = loadMoveHistory(ONLINE.data.room, { auto: true, version: 10 });
+
+  ONLINE.data.room = moveView(roomB, 3);
+  resetMoveLog(roomB);
+  finish(declined());
+  await pending;
+
+  assert.equal(ONLINE.moveVersion, -1);
+  assert.equal(ONLINE.moveRetryAt, 0);
+  assert.equal(ONLINE.moveDenied, "");
+  assert.equal(ONLINE.logBusy, false);
+  assert.equal(ONLINE.roomError, "");
+});
+
+test("a session reset fences an in-flight move-history page", async (t) => {
+  const { ONLINE, loadMoveHistory, resetMoveLog, resetOnlineSession, fetch } = await setup(t);
+  const roomA = "a".repeat(16);
+  ONLINE.data = { writable: true, room: moveView(roomA, 10), profiles: {} };
+  ONLINE.moveRoom = roomA;
+  resetMoveLog(roomA);
+
+  let finish;
+  fetch.mock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const pending = loadMoveHistory(ONLINE.data.room, { auto: true, version: 10 });
+  resetOnlineSession();
+  finish(reply({
+    moves: [{ seq: 2, seat: 0, action: "move", move: "H8", t: 1 }],
+    next: 2,
+    truncated: false,
+  }));
+  await pending;
+
+  assert.equal(ONLINE.moveRows.length, 0);
+  assert.equal(ONLINE.moveVersion, -1);
+  assert.equal(ONLINE.logBusy, false);
+});
+
+test("online result glass renders no lose sticker for a draw", async (t) => {
+  const { resultGlass } = await setup(t);
+  const draw = resultGlass({
+    status: "settled",
+    seat: 0,
+    outcome: { winners: [], reason: "draw" },
+    seats: [],
+  });
+  assert.equal(draw, null, "a draw has no winner and therefore no win/loss sticker");
+
+  const win = resultGlass({
+    status: "settled",
+    seat: 0,
+    outcome: { winners: [0] },
+    seats: [],
+  });
+  assert.equal(win?.children[0]?.className, "result-sticker win");
 });

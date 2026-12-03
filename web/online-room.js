@@ -22,7 +22,7 @@ import {
 } from "./shared/online-core.js?v=k43";
 import { normalizeChatMedia, mountChatMedia, disposeChatMedia } from "./shared/kira-media.js?v=k2";
 import { normalizeLobbyMedia, mountLobbyMedia, disposeLobbyMedia } from "./lobby-media.js?v=k43";
-import { delegateWord, emptyLogText } from "./shared/match-render.js?v=k21";
+import { delegateWord, emptyLogText } from "./shared/match-render.js?v=k22";
 import { API_BASE, localToken } from "./shared/api.js?v=k18";
 
 /** 座位显示顺序：从自己的座位起环绕，结构与对端对称；观战/无座位按服务端顺序。 */
@@ -100,6 +100,7 @@ export function roomMatch(room, {
   const rawSeats = Array.isArray(room.seats) ? room.seats : [];
   // 代理出手的那一席：座位号必须对得上，且拿到了 AI 的公开资料才算数。
   const driving = Number.isInteger(driverSeat) && driverPerson ? driverSeat : null;
+  const identityOfPerson = (person) => (person && person.kind === "agent" ? "agent" : "human");
   const seats = waiting
     ? waitingSeats(room)
     : base.seats.map((seat, index) => {
@@ -111,6 +112,7 @@ export function roomMatch(room, {
         return {
           ...seat,
           seat: index,
+          identity: identityOfPerson(driverPerson),
           person: driverPerson,
           kind: driverPerson.kind === "agent" ? "ai" : "human",
           name: name || seat.name,
@@ -126,6 +128,7 @@ export function roomMatch(room, {
       return {
         ...seat,
         seat: index,
+        identity: identityOfPerson(shown),
         person: shown,
         ...(authoritative && authoritative.kind === "agent"
           ? { kind: "ai", name: authoritative.display || seat.name, actingAi: true }

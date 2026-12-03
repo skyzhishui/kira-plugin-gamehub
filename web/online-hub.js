@@ -22,7 +22,7 @@ import { toast } from "./shared/toast.js";
 import { GAME_NAMES } from "./shared/matches.js?v=k18";
 import { confettiBurst } from "./shared/confetti.js";
 // 在线房间与本地对局页共用同一套渲染核心与聊天面板。
-import { createMatchRender, delegateWord, turnVerb } from "./shared/match-render.js?v=k21";
+import { createMatchRender, delegateWord, turnVerb } from "./shared/match-render.js?v=k22";
 import { createChatPanel } from "./chat-panel.js?v=k23";
 import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
 import {
@@ -39,7 +39,7 @@ import {
   roomSeatChips,
   roomStatusOverride,
   settledText,
-} from "./online-room.js?v=k13";
+} from "./online-room.js?v=k14";
 import {
   BOARD_KINDS,
   MAX_CHAT_MENTIONS,
@@ -163,12 +163,10 @@ const ONLINE = {
   seatTransferBusy: false,
   takeoverPermission: new Map(),
   takeoverDenied: new Set(),
-  takeoverRoom: "",
   delegateBusy: false,
   // 在线聊天：本地历史（首载）+ 实时尾（WS）+ 乐观行；页面只做增量节点。
   lobbyChat: null,       // { col, scroller, store, nodes, last, status… }
   lobbyChatLink: null,   // createChatLink 实例
-  lobbyChatWindow: 0,
   lobbyChatGap: null,
   roomChat: null,        // { id, panel, store, link… }
   roomError: "",     // 房间级错误（入席/开局/落子被拒等），随重渲染保留
@@ -187,6 +185,7 @@ const ONLINE = {
   moveBusy: false,   // 落子/认输等写命令在途：只锁棋盘与操作按钮
   logBusy: false,    // 走子记录拉取在途：只锁日志面板，不锁棋盘
   moveVersion: -1,   // 已经尝试过哪个房间版本（无论成败，每版最多一次自动尝试）
+  moveGeneration: 0, // bumped when the move-log target changes; fences stale async pages
   moveRetryAt: 0,    // 瞬时失败后的退避截止时间（到期用同一游标续拉，不丢行）
   moveDenied: "",    // 本房明确拒绝记录（403/409）的 room id：只影响这一间房
   lastCommandError: "",
@@ -279,7 +278,6 @@ function resetOnlineChatState() {
   stopLobbyChatLink();
   if (typeof revokeCachedOnlineMedia === "function") revokeCachedOnlineMedia();
   ONLINE.lobbyChat = null;
-  ONLINE.lobbyChatWindow = 0;
   ONLINE.lobbyChatGap = null;
   teardownRoomChat();
   // 房间壳里挂着聊天面板：不拆壳会让下一次进房复用一份已经脱离 DOM 的面板。
@@ -365,7 +363,6 @@ function adoptOnline(raw, next = normalizeOnlineState(raw)) {
     resetOnlineSession();
   }
   ONLINE.data = next;
-  ONLINE.takeoverRoom = next.room && next.room.takeover ? next.room.id : "";
   if (Array.isArray(raw?.installation_seated_rooms)) {
     syncInstallationSeats(next.installationSeatedRooms);
   } else {
@@ -1167,7 +1164,6 @@ function startLobbyChatLink() {
     onHistory: (data) => {
       if (!data || !Array.isArray(data.lines)) return;
       view.store.setHistory(data.lines);
-      ONLINE.lobbyChatWindow = data.window || 0;
       setLobbyChatGap(view, null);
       renderLobbyChatHistory(view);
     },
@@ -2013,21 +2009,6 @@ async function publishAgentAvatar() {
   }
 }
 
-
-/** 一行动作按钮（加入 / 观战 / AI 加入），窄屏会换行，不挤在一起。 */function rowActions(actions) {
-  const box = el("div", "online-row-actions");
-  for (const action of actions) {
-    if (!action || !action.label) continue;
-    const btn = el("button", `btn ${action.cls || "ghost"} sm`, action.label);
-    btn.type = "button";
-    if (action.id) btn.id = action.id;
-    btn.disabled = !ONLINE.data || !ONLINE.data.writable || !!action.disabled;
-    btn.addEventListener("click", () => action.onClick(btn));
-    box.appendChild(btn);
-  }
-  return box;
-}
-
 /* ---------------- 大厅三块：在线玩家 / 房间 / 聊天 ----------------
  * 每块自带标题 + 计数 + 自己的滚动容器与空状态，桌面三列、窄屏单列。
  * 沿用宿主语言（天蓝/粉紫、软拟物卡片），不做 Discord 的深灰频道皮肤。
@@ -2470,33 +2451,6 @@ function initRoomDialogs() {
   });
 }
 
-/** 大厅一行：标题 + 说明 + 右侧动作。 */
-function lobbyRow(title, sub, actions = [], extra = "") {
-  const row = el("div", `online-row${extra ? ` ${extra}` : ""}`);
-  const grow = el("div", "grow");
-  grow.appendChild(el("div", "title", title));
-  if (sub) grow.appendChild(el("div", "sub", sub));
-  row.appendChild(grow);
-  const box = rowActions(actions);
-  if (box.childNodes.length) row.appendChild(box);
-  return row;
-}
-
-/** 新建房间的棋种选择器：六个网页棋盘都已接入，逐个登记即可。 */
-function kindSelect(id, { label = "新建房间的棋种", value = "" } = {}) {
-  const select = document.createElement("select");
-  select.id = id;
-  select.setAttribute("aria-label", label);
-  for (const kind of BOARD_KINDS) {
-    const opt = document.createElement("option");
-    opt.value = kind;
-    opt.textContent = GAME_NAMES[kind] || kind;
-    select.appendChild(opt);
-  }
-  if (value) select.value = value;
-  select.disabled = !ONLINE.data || !ONLINE.data.writable;
-  return select;
-}
 
 /** A match in progress gets the one-screen room view; status only, no game data. */
 function isLiveRoom(room) {
@@ -3682,6 +3636,9 @@ function roomContext(room) {
 function resultGlass(room) {
   if (room.status !== "settled" || room.seat === null) return null;
   const winners = (room.outcome && room.outcome.winners) || [];
+  // A settled room without a winner is a draw (or another no-winner ending).
+  // Never turn that into a loss sticker.
+  if (!winners.length) return null;
   const won = winners.includes(room.seat);
   const glass = el("div", "online-result");
   const img = document.createElement("img");
@@ -3817,6 +3774,7 @@ function renderRoom(slot, room) {
 
 function resetMoveLog(roomId = "") {
   ONLINE.moveRoom = roomId;
+  ONLINE.moveGeneration += 1;
   ONLINE.moveRows = [];
   ONLINE.moveLog = [];
   ONLINE.moveNext = 0;
@@ -3891,6 +3849,13 @@ async function loadMoveHistory(room, { auto = false, version = null } = {}) {
   if (!(ONLINE.data && ONLINE.data.writable)) return;
   if (!capability("moves")) return;
   if (ONLINE.moveRoom !== room.id) resetMoveLog(room.id);
+  // A room/session change bumps moveGeneration (resetMoveLog) or onlineSession.
+  // Old pages must not write rows, cursors, errors, or logBusy after that.
+  const session = onlineSession;
+  const generation = ONLINE.moveGeneration;
+  const stillCurrent = () => session === onlineSession
+    && generation === ONLINE.moveGeneration
+    && ONLINE.moveRoom === room.id;
   const versionNow = Number(current.version);
   const target = Number.isInteger(version) ? version : Number.isInteger(versionNow) ? versionNow : ONLINE.moveVersion;
   ONLINE.logBusy = true;
@@ -3910,6 +3875,7 @@ async function loadMoveHistory(room, { auto = false, version = null } = {}) {
           rid: newRid(),
         }),
       });
+      if (!stillCurrent()) return;
       const pageObject = movePageOf(page);
       if (!pageObject) break; // 形状不认识：下面按「后端还没有」收口
       payloadSeen = true;
@@ -3930,6 +3896,7 @@ async function loadMoveHistory(room, { auto = false, version = null } = {}) {
     }
     ONLINE.moveRetryAt = 0;
   } catch (err) {
+    if (!stillCurrent()) return;
     const status = Number(err && err.status) || 0;
     const code = String((err && err.code) || "");
     if (code === "unsupported_command" || [404, 405, 501].includes(status)) {
@@ -3950,6 +3917,9 @@ async function loadMoveHistory(room, { auto = false, version = null } = {}) {
       ONLINE.roomError = onlineErrorText(err);
     }
   } finally {
+    // A newer generation owns logBusy/version/error state now. Do not clear or
+    // overwrite it from this stale request.
+    if (!stillCurrent()) return;
     // 风暴闸门：无论成败都算「这一版已经尝试过」。瞬时失败额外进入退避窗口，
     // 到期后由轮询渲染用同一个 since 续上；期间只有面板按钮能主动重试。
     ONLINE.moveVersion = target;
@@ -4809,7 +4779,6 @@ function resetOnlineSession() {
   ONLINE.agentStart.allow_takeover = true;
   ONLINE.takeoverPermission.clear();
   ONLINE.takeoverDenied.clear();
-  ONLINE.takeoverRoom = "";
   ONLINE.unsupported = {}; // 换服/换账号后重新探测能力，不把旧服务端的结论带到新会话
   syncInstallationSeats([]);
   ONLINE.hallView = "";

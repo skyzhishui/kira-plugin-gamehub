@@ -56,11 +56,12 @@ import { GAME_NAMES } from "./shared/matches.js?v=k18";
 import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
 import {
   createMatchRender,
+  isDrawResult,
   isOver,
   isCardGame,
   delegateWord,
   waitingOnSeat,
-} from "./shared/match-render.js?v=k21";
+} from "./shared/match-render.js?v=k22";
 import "./shared/atmo.js";
 
 const $ = (id) => document.getElementById(id);
@@ -217,8 +218,8 @@ function showResultSticker(match) {
   if (!slot) return;
   slot.textContent = "";
   if (!isOver(match) || typeof match.me !== "number" || match.me < 0) return;
+  if (isDrawResult(match)) return;
   const rt = String((match.status && match.status.resultText) || "");
-  if (rt.includes("和") || rt.includes("平")) return;
   // 胜方以 status.outcome.winners 为准（各棋种座位语义一致）；缺字段时回落
   // 结果文案里的「你执的一方 + 胜」判断，兼容旧视图。座位执色读本局 labels：
   // 国际象棋 seat 0=白方，与通用棋色相反，写死会把胜/负贴纸弄反。

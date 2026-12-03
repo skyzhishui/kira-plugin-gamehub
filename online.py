@@ -1192,17 +1192,7 @@ class OnlineLink:
             if deleting:
                 self._resume_path.unlink(missing_ok=True)
             else:
-                fd, temp = tempfile.mkstemp(dir=self._resume_path.parent, prefix=".online-resume-")
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as out:
-                        os.fchmod(out.fileno(), 0o600)
-                        json.dump(record, out)
-                        out.flush()
-                        os.fsync(out.fileno())
-                    os.replace(temp, self._resume_path)
-                finally:
-                    with suppress(FileNotFoundError):
-                        os.unlink(temp)
+                _write_local_json(self._resume_path, record)
         except OSError:
             self._resume_retry_at = time.monotonic() + 5.0
             _LOG.warning("GameHub online resume record could not be written")
@@ -2212,9 +2202,8 @@ class OnlineLink:
             # link can still hold, and the authority's own 409/404 passes through.
             if current is None or current["room_id"] != room or current.get("status") not in _REPLAY:
                 raise OnlineError("not_in_room", 409)
-            resource = "moves" if typ == "room.move.history" else "chat"
-            page = _clean_wire(await self._request(role, f"/v1/rooms/{room}/{resource}", query={"since": since}))
-            return self._moves_page(page) if resource == "moves" else self._chat_page(room, page)
+            page = _clean_wire(await self._request(role, f"/v1/rooms/{room}/moves", query={"since": since}))
+            return self._moves_page(page)
         if typ == "room.takeover":
             if payload:
                 raise OnlineError("invalid_request")

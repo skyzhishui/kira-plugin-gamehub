@@ -16,6 +16,7 @@ import {
   createMatchRender,
   delegateWord,
   emptyLogText,
+  isDrawResult,
   isOver,
   logModels,
   seatOrder,
@@ -186,6 +187,15 @@ test("isOver：outcome 优先，其次棋种终局信号", () => {
   assert.equal(isOver({ status: {}, view: { phase: "over" } }), true);
   assert.equal(isOver({ status: {}, view: {} }), false);
   assert.equal(isOver(null), false);
+});
+
+test("isDrawResult: structured winners win over text; a player named 和平 is not a draw", () => {
+  assert.equal(isDrawResult({ status: { outcome: { winners: [0] }, resultText: "和平 胜" } }), false);
+  assert.equal(isDrawResult({ status: { outcome: { winners: [] }, resultText: "阿空 胜" } }), true);
+  assert.equal(isDrawResult({ status: { resultText: "和棋 · 逼和" } }), true);
+  assert.equal(isDrawResult({ status: { resultText: "本局结束：和平 胜" } }), false);
+  assert.equal(isDrawResult({ status: { outcome: "win", resultText: "和平 胜" } }), false);
+  assert.equal(isDrawResult(null), false);
 });
 
 test("emptyLogText：每个棋种说自己那句话", () => {
@@ -390,6 +400,17 @@ test("状态行：语气类名 + 观战前缀 + 终局对参局者隐藏 + aria-
   // 终局：结果由玻璃胶囊呈现，状态行隐藏但仍保留文本（读屏/夹具都要能读）。
   renderer.status({ kind: "gomoku", me: 0, status: { outcome: { winners: [0] }, resultText: "阿空 胜" }, seats: [], view: {} });
   assert.equal(statusLine.textContent, "阿空 胜");
+  assert.ok(statusLine.classList.contains("hidden"));
+}));
+
+test("status line: a winner named 和平 is not treated as a draw", () => withDom(() => {
+  const { renderer, statusLine } = mount();
+  renderer.status({
+    kind: "gomoku", me: 0,
+    status: { outcome: { winners: [0] }, resultText: "和平 胜" },
+    seats: [], view: {},
+  });
+  assert.equal(statusLine.textContent, "和平 胜");
   assert.ok(statusLine.classList.contains("hidden"));
 }));
 

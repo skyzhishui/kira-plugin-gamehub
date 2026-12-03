@@ -31,6 +31,7 @@ import {
   settledText,
 } from "../online-room.js";
 import { humanTurn, normalizeEvents, normalizeRoom, seatCardRow } from "../shared/online.js";
+import { statusInfo } from "../shared/match-render.js";
 
 const read = (rel) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
 const hub = read("online-hub.js");
@@ -75,6 +76,23 @@ test("roomMatch：在线 AI 座位带自己的公开称呼", () => {
   assert.equal(match.seats[0].kind, "human");
   assert.equal(match.seats[1].kind, "ai", "远端/本机 AI 都按座位在线昵称显示");
   assert.equal(match.seats[1].name, "搭档");
+});
+
+test("roomMatch：在线 AI 状态行使用远端昵称，驱动覆盖也算 agent", () => {
+  const remote = roomMatch(playingRoom({ turn: { seat: 1, turnId: 3, phase: "active" } }));
+  assert.equal(remote.seats[1].identity, "agent");
+  assert.equal(statusInfo(remote, { delegateName: () => "本机AI" }).text, "搭档 思考中…");
+
+  const driver = person({ identity_id: "id_driver", display: "远端AI", kind: "agent", avatar_url: "" });
+  const covered = roomMatch(playingRoom({
+    turn: { seat: 1, turnId: 3, phase: "active" },
+    seats: [
+      { seat: 0, occupied: true, ready: true, person: person() },
+      { seat: 1, occupied: true, ready: true, person: person({ identity_id: "id_b", display: "搭档" }), driver },
+    ],
+  }));
+  assert.equal(covered.seats[1].identity, "agent");
+  assert.equal(statusInfo(covered, { delegateName: () => "本机AI" }).text, "远端AI 思考中…");
 });
 
 test("settledText：胜者按实际出手的 AI 称呼（对手席认权威 driver）", () => {
