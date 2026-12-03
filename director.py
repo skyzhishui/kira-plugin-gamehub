@@ -46,16 +46,16 @@ try:  # production: plugin package (``<plugin>.director``)
     from . import modes
     from .engine import games
     from .engine.coords import COLUMNS, to_gtp
-    from .engine.match import bot_move, status_of
-    from .room import is_gone_move_error, is_stale_move_error
+    from .engine.match import status_of
+    from .room import is_gone_move_error, is_stale_move_error, search_bot_move
     from .tools import NOTICE_ACTOR
     from .tools_turn import build_turn_tools, play_tool_name, state_tool_name
 except ImportError:  # standalone tests import these modules as top-level
     import modes
     from engine import games
     from engine.coords import COLUMNS, to_gtp
-    from engine.match import bot_move, status_of
-    from room import is_gone_move_error, is_stale_move_error
+    from engine.match import status_of
+    from room import is_gone_move_error, is_stale_move_error, search_bot_move
     from tools import NOTICE_ACTOR
     from tools_turn import build_turn_tools, play_tool_name, state_tool_name
 
@@ -1759,13 +1759,32 @@ class TurnDirector:
                 # no-bot and empty-move share one recovery path, so the old
                 # ``type(module).bot is GameModule.bot`` re-check is gone.
                 try:
-                    move = bot_move(match, grant.seat)
+                    move = await search_bot_move(match, grant.seat)
                 except Exception:  # noqa: BLE001 - a broken module must not stall
                     logger.warning(
                         "turn director: watchdog bot_move failed (%s seat %s)",
                         grant.match_id, grant.seat, exc_info=True,
                     )
                     move = ""
+                if match.kind == "chess":
+                    # Chess search yielded without the room lock. Recheck before
+                    # either filling or disabling delegation for an empty result.
+                    latest = await room.turn_snapshot(grant.seat)
+                    if (not self._is_current(grant) or self._stopping
+                            or getattr(self._plugin, "stopping", False)):
+                        return
+                    if (not latest.get("active") or int(latest.get("move_count", -1)) != grant.move_count
+                            or latest.get("position_key") != grant.position_key):
+                        self._finish(grant, ST_STALE, "watchdog_stale")
+                        return
+                    # If the host resumed, let the usual silence logic run
+                    # again, without extending an exhausted F1 window.
+                    now = time.monotonic()
+                    if grant.deadline > now or (
+                        (grant.short_deadline <= 0 or now + 0.05 < grant.short_ceiling)
+                        and await self._turn_in_flight(grant)
+                    ):
+                        continue
                 if not move:
                     self._finish(grant, ST_CANCELLED, "no_bot")
                     await self._recover_without_bot(room, grant)

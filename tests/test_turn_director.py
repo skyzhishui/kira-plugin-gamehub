@@ -13,6 +13,7 @@ Host fakes: ``host.notices.send_notice`` is monkeypatched with a recorder, and
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -387,6 +388,52 @@ async def test_watchdog_bot_fallback_plays_ai_seat_once():
     assert len(room.match.log) == 2
     assert room.match.log[-1].seat == 1
     await director.stop()
+
+
+async def test_watchdog_discards_chess_search_if_the_turn_has_advanced(monkeypatch):
+    rooms, _plugin, _recorder, director = _harness_bound()
+    loop = asyncio.get_running_loop()
+    searching = asyncio.Event()
+    release = threading.Event()
+    completed = threading.Event()
+
+    async def expire(grant):
+        grant.nudged = True
+
+    def slow_bot(match, seat):
+        loop.call_soon_threadsafe(searching.set)
+        try:
+            assert release.wait(3), "event loop did not release the search"
+            return "e7e5"
+        finally:
+            completed.set()
+
+    monkeypatch.setattr(director, "_wait_deadline", expire)
+    monkeypatch.setattr("room.bot_move", slow_bot)
+    try:
+        room, _, _ = await rooms.create(
+            kind="chess", actor="u1", session_id="private-u1", opponent="ai",
+            mode_options=dict(NORI),
+        )
+        await room.apply(0, {"type": "move", "move": "e2e4"})
+        await asyncio.wait_for(searching.wait(), timeout=3)
+        grant = director.grant_of(room.match.id)
+        # Leave the old grant active to exercise snapshot revalidation even
+        # when no move event has reached the director yet.
+        room.event_hook = None
+        applied, error = await room.apply_ai_move(1, "c7c5")
+        assert applied is not None, error
+        await room.apply(0, {"type": "move", "move": "g1f3"})
+        assert not completed.is_set()
+        assert grant.state == "active"
+        release.set()
+        await _wait(lambda: completed.is_set() and grant.watchdog.done())
+        assert grant.state == "stale"
+        assert room.match.state["last"]["uci"] == "g1f3"
+        assert len(room.match.log) == 3
+    finally:
+        release.set()
+        await director.stop()
 
 
 @pytest.mark.parametrize("no_target", [False, True], ids=["target", "no_target"])

@@ -143,6 +143,9 @@ def validate_aeroplane_state(state: Any) -> str:
     """Check the persisted wire shape without replaying the game."""
     if not isinstance(state, dict):
         return "state 非法"
+    for key in (*_PUBLIC_STATE_KEYS, "rng"):
+        if key not in state:
+            return f"state.{key} 缺失"
     rng = state.get("rng")
     # mulberry32 状态在 JS 里是 32 位整数：初始为 uint32（seed >>> 0），
     # doRoll 之后是 int32（可为负）；两种表示都要接受。
@@ -181,6 +184,8 @@ def validate_aeroplane_state(state: Any) -> str:
     roll_by = state.get("rollBy")
     if roll_by is not None and not _seat_ok(roll_by, total):
         return "state.rollBy 非法"
+    if phase == "choose" and (roll is None or roll_by != state["toMove"]):
+        return "state.roll 与 state.rollBy 不符合选机阶段"
     if not _is_int(state.get("sixes")) or not 0 <= state["sixes"] <= 3:
         return "state.sixes 非法"
     if not _is_int(state.get("turn")) or state["turn"] < 1:
@@ -203,7 +208,7 @@ def validate_aeroplane_state(state: Any) -> str:
     ):
         return "state.last 非法"
     winner = state.get("winner")
-    if "winner" not in state or (winner is not None and not _seat_ok(winner, total)):
+    if winner is not None and not _seat_ok(winner, total):
         return "state.winner 非法"
     if (phase == "over") != (winner is not None):
         return "state.phase 与 state.winner 不一致"

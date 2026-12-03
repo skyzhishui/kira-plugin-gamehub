@@ -31,12 +31,17 @@ SIZE = 15
 
 def _win_color(state: dict[str, Any]) -> int | None:
     line, cells = state.get("winLine"), state.get("cells")
-    if not isinstance(cells, list) or not isinstance(line, list) or not line:
+    last, to_play = state.get("last"), state.get("toPlay")
+    if (not isinstance(cells, list) or len(cells) != SIZE * SIZE
+            or state.get("size") != SIZE or type(last) is not int or not 0 <= last < len(cells)
+            or not isinstance(line, list) or not 5 <= len(line) <= SIZE
+            or any(type(p) is not int for p in line)):
         return None
-    if any(type(p) is not int or not 0 <= p < len(cells) for p in line):
+    winner = cells[last]
+    if (type(winner) is not int or winner not in (1, 2) or type(to_play) is not int
+            or to_play != 3 - winner or line != _five_through(cells, SIZE, last, winner)):
         return None
-    winner = cells[line[0]]
-    return winner if type(winner) is int and winner in (1, 2) else None
+    return winner
 
 
 def _five_through(cells: list[int], size: int, p: int, color: int) -> list[int] | None:
@@ -52,6 +57,17 @@ def _five_through(cells: list[int], size: int, p: int, color: int) -> list[int] 
         if len(line) >= 5:
             return sorted(line)
     return None
+
+
+def _is_full_draw(state: dict[str, Any]) -> bool:
+    cells = state.get("cells")
+    return (
+        state.get("winLine") is None
+        and state.get("size") == SIZE
+        and isinstance(cells, list) and len(cells) == SIZE * SIZE
+        and all(type(c) is int and c in (1, 2) for c in cells)
+        and not any(_five_through(cells, SIZE, p, color) for p, color in enumerate(cells))
+    )
 
 
 def board_text(state: dict[str, Any]) -> str:
@@ -739,7 +755,8 @@ class Gomoku(GameModule):
         ):
             # describe 直接 to_gtp(state["last"], size)，非 int 落点会炸。
             return "state.last 非法"
-        if "full" in state and type(state["full"]) is not bool:
+        if "full" in state and (type(state["full"]) is not bool
+                                or (state["full"] and not _is_full_draw(state))):
             return "state.full 非法"
         if state.get("winLine") is not None and _win_color(state) is None:
             return "state.winLine 非法"
@@ -786,7 +803,9 @@ class Gomoku(GameModule):
                 winners=[seat_of(winner)],
                 text=f"{'黑' if winner == 1 else '白'}连五",
             )
-        return Outcome(winners=[], text="棋盘下满") if state.get("full") else None
+        if state.get("full"):
+            return Outcome(winners=[], text="棋盘下满" if _is_full_draw(state) else DAMAGED_RESULT)
+        return None
 
     def seat_labels(self, state: dict[str, Any]) -> list[str]:
         return ["黑", "白"]

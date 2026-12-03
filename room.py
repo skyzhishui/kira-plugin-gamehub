@@ -30,6 +30,7 @@ import json
 import random
 import secrets
 import time
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
@@ -98,6 +99,15 @@ DEFAULT_HOST_NAME = "对手"
 # 规则陪练（kind=bot）出手前的拟人化延迟区间（秒）：引擎内联的 autoplay
 # 会让陪练在同一个请求里瞬间应手，房间层改为按此区间延迟调度。
 DEFAULT_BOT_DELAY_S = (1.0, 2.0)
+
+
+async def search_bot_move(match: Match, seat: int) -> str | None:
+    """Use the canonical rule bot without running chess search on the event loop."""
+    if match.kind == "chess":
+        # Copy on the loop before dispatch: this worker can outlive its awaiter
+        # on cancellation, and the live room must never share its mutable state.
+        return await asyncio.to_thread(bot_move, deepcopy(match), seat)
+    return bot_move(match, seat)
 
 
 def _default_now() -> int:
@@ -963,7 +973,8 @@ class GameRoom:
 
     async def ai_step(self, seat: int) -> Match | None:
         """One AI step (rule-bot fallback drive): fetch move → apply → persist
-        → broadcast, all under the lock.
+        → broadcast. Keep this room's lock through search and apply so the
+        chosen move still belongs to the current turn.
 
         This covers the "it is an AI seat's turn and nobody moved" deadlock:
         ``host.runtime._drive_ai`` lands here for bot-driven seats and for
@@ -986,7 +997,7 @@ class GameRoom:
             ):
                 self.ai_pending.discard(seat)
                 return None
-            move = bot_move(self.match, seat)
+            move = await search_bot_move(self.match, seat)
             if not move:
                 self.ai_pending.discard(seat)
                 return None
@@ -1182,7 +1193,8 @@ class GameRoom:
                 ):
                     self.bot_pending.discard(seat)
                     return
-                move = bot_move(self.match, seat)
+                # As in ai_step, serialize search and apply within this room.
+                move = await search_bot_move(self.match, seat)
                 if not move:
                     self.bot_pending.discard(seat)
                     return

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -433,6 +434,54 @@ async def test_ai_step_noop_after_game_over() -> None:
     assert room.status == "over"
     assert await room.ai_step(1) is None
     assert room.match.version == 2
+
+
+@pytest.mark.parametrize("opponent", ["ai", "bot"])
+async def test_chess_room_search_leaves_event_loop_responsive(monkeypatch, opponent):
+    manager = make_manager()
+    manager._bot_delay_override = lambda: 0.0
+    room, _, _ = await manager.create(
+        kind="chess", actor="alice", session_id="session-alice", opponent=opponent,
+    )
+    loop = asyncio.get_running_loop()
+    searching = asyncio.Event()
+    release = threading.Event()
+    completed = threading.Event()
+
+    def slow_bot(match, seat):
+        assert seat == 1
+        # Prove that even nested state is not shared with the live match.
+        match.state["history"].clear()
+        loop.call_soon_threadsafe(searching.set)
+        try:
+            assert release.wait(3), "event loop did not release the search"
+            return "e7e5"
+        finally:
+            completed.set()
+
+    monkeypatch.setattr("room.bot_move", slow_bot)
+    await room.apply(0, {"type": "move", "move": "e2e4"})
+    live_history = list(room.match.state["history"])
+    step = asyncio.create_task(room.ai_step(1)) if opponent == "ai" else None
+    try:
+        await asyncio.wait_for(searching.wait(), timeout=3)
+        # Schedule a separate event-loop callback while the search is blocked.
+        heartbeat = asyncio.Event()
+        loop.call_soon(heartbeat.set)
+        await heartbeat.wait()
+        assert not completed.is_set()
+        assert room.match.state["history"] == live_history
+        assert len(room.match.log) == 1
+    finally:
+        release.set()
+        if step is not None:
+            await step
+        else:
+            await wait_until(lambda: not room.bot_pending)
+
+    assert room.match.version == 3
+    assert room.match.state["last"]["uci"] == "e7e5"
+    assert [entry.seat for entry in room.match.log] == [0, 1]
 
 
 async def test_rule_bot_reply_is_paced_not_instant() -> None:

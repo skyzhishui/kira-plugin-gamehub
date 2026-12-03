@@ -610,7 +610,12 @@ export function mountTable(host, { onPlace } = {}) {
       node.disabled = !allowed;
       node.classList.toggle("playable", allowed);
       setStyleVars(node, fanVars(index, sorted.length, { rot: 5, lift: 6 }));
-      cardButtons.set(id, node);
+      // A face can appear more than once (for example two R5s): keep every
+      // button under its card ID so selection sync and animation unlock touch
+      // all copies instead of letting the last node overwrite the first.
+      const nodes = cardButtons.get(id);
+      if (nodes) nodes.push(node);
+      else cardButtons.set(id, [node]);
       handRow.appendChild(node);
     });
     handEl.appendChild(handRow);
@@ -619,10 +624,12 @@ export function mountTable(host, { onPlace } = {}) {
   function syncSelection() {
     const view = currentView();
     const card = selectedCard();
-    cardButtons.forEach((node, id) => {
+    cardButtons.forEach((nodes, id) => {
       const on = selected === id;
-      node.classList.toggle("selected", on);
-      node.setAttribute("aria-pressed", String(on));
+      nodes.forEach((node) => {
+        node.classList.toggle("selected", on);
+        node.setAttribute("aria-pressed", String(on));
+      });
     });
     if (drawnBtn) {
       const on = selected === drawnBtn.dataset.card;
@@ -699,7 +706,8 @@ export function mountTable(host, { onPlace } = {}) {
     if (typeof felt.getBoundingClientRect !== "function") return null;
     if (actor != null && actor === asYou) {
       const id = card ? String(card.id) : "";
-      const node = (id && cardButtons.get(id)) || drawnBtn || handEl;
+      const nodes = id && cardButtons.get(id);
+      const node = (nodes && nodes[0]) || drawnBtn || handEl;
       return centerOf(node);
     }
     const chip = actor != null && typeof playersEl.querySelector === "function"
@@ -717,7 +725,9 @@ export function mountTable(host, { onPlace } = {}) {
     if (!anim) return;
     settling += 1;
     root.dataset.settling = "1";
-    cardButtons.forEach((node) => { node.disabled = true; });
+    cardButtons.forEach((nodes) => {
+      nodes.forEach((node) => { node.disabled = true; });
+    });
     if (drawnBtn) drawnBtn.disabled = true;
     // 动效期间按钮也不要在视觉上「可点」：点击本来就会被 interactive() 拦住，
     // 这里同步禁用态，避免用户以为没反应。
@@ -732,10 +742,12 @@ export function mountTable(host, { onPlace } = {}) {
         // 只把牌重新点亮，不重建手牌节点：重建会丢掉键盘焦点。
         if (now) {
           const playable = interactive();
-          cardButtons.forEach((node, id) => {
+          cardButtons.forEach((nodes, id) => {
             const allowed = playable && canPlayCard(now, id);
-            node.disabled = !allowed;
-            node.classList.toggle("playable", allowed);
+            nodes.forEach((node) => {
+              node.disabled = !allowed;
+              node.classList.toggle("playable", allowed);
+            });
           });
           const drawnNow = drawnOf(now, you);
           if (drawnBtn && drawnNow) drawnBtn.disabled = !(playable && canPlayCard(now, drawnNow.card.id));
