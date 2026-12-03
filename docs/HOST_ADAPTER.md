@@ -54,11 +54,13 @@ Import conventions:
 An installation's human and agent have distinct identities, but cannot own two
 seats in the same room. The authority rejects a second admission with HTTP 409
 `installation_seated`. `/online` exposes only advisory room IDs under
-`installation_seated_rooms` (paired driver views count once; spectators do not count).
-Successful `/online/agent/control` responses include the same advisory list
-alongside `room_id`; the response is an acknowledgment, not a state snapshot.
-The authority remains responsible for occupancy, takeover and the local/pair
-control split (`room.control` never leaves the plugin).
+`installation_seated_rooms` (the two paired views of the same seat count once;
+spectating does not count). Successful `/online/agent/control` responses include
+the same advisory list alongside `room_id`; the response is an acknowledgment,
+not a state snapshot. The authority remains responsible for occupancy, takeover
+and the paired `room.driver` display hint; the plugin keeps the local
+`room.control {agent_driving}` toggle and never forwards it as an authority
+grant.
 
 Authenticated, writable browser sessions can send `room.resign` through
 `/online/command` using exactly `{seat, expected_chair_epoch}` and an optional
@@ -153,7 +155,11 @@ trigger itself:
   after each delivered text reply with `(batch_event, action, result)`.
   `host/group_chat.trigger_match_id(batch)` returns the match only when every
   trigger in the batch is scoped to the same match. Otherwise nothing is
-  written. A failed delivery (`result.ok` false) is never mirrored.
+  written. A failed delivery (`result.ok` false) is never mirrored. On the
+  online lobby/room sessions the same hook instead writes through
+  `host.remote_chat.OnlineChat`, and an ACK-derived `gh-online-<msg_id>` (also
+  for the adapter-owned lobby sticker send) finishes the one host-created
+  outgoing row via `finish_outgoing`; it never sends or inserts a second line.
 - Explicit attribution: the turn-tag terminal move calls
   `runtime.record_agent_line(sid, say, match_id=grant.match_id)` directly,
   because the reply tail is skipped after `event.stop()`.
@@ -479,11 +485,14 @@ Consequences: turn notices and talk prompts self-reference the host agent;
   `/matches/{id}/invite` (POST, needs the spectator listener),
   `/chat` (GET/POST), `/matches/{id}/mode` (GET/POST),
   `/matches/{id}/delegation` (POST), `/agent-avatar` (GET/POST),
-  `/host-avatar` (GET).
-- WS: `@register.ws("/matches/{match_id}/ws")` → `host/web.py::serve_ws`.
-  The host calls the handler with the socket only, so the match id is read from
-  `ws.path_params` and the seat token from `?t=`; the host JWT is read by the
-  host's own `require_ws_auth` dependency (`?token=` or `Authorization`).
+  `/host-avatar` (GET), `/online/chat/history` (GET),
+  `/online/chat/media/{kind}/{media_id}` (GET).
+- WS: `@register.ws("/matches/{match_id}/ws")` → `host/web.py::serve_ws`;
+  `@register.ws("/online/chat/ws")` → `host/online_chat_ws.py`. The host calls
+  the handler with the socket only, so the match id is read from
+  `ws.path_params`, the seat token from `?t=`, and the chat cursor from
+  `?epoch=&offset=`; the host JWT is read by the host's own
+  `require_ws_auth` dependency (`?token=` or `Authorization`).
 - Auth: the front end reads the host JWT from `localStorage["jwt_token"]`.
   It sends `Authorization: Bearer <jwt>` for REST and `?token=` for WebSocket
   connections. Host HTTP auth also accepts the `kira_token` cookie for

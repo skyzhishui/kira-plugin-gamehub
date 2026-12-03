@@ -20,9 +20,10 @@ import {
   roomToMatchView,
   seatOccupied,
 } from "./shared/online-core.js?v=k43";
-import { normalizeChatMedia, mountChatMedia, disposeChatMedia } from "./shared/kira-media.js?v=k1";
+import { normalizeChatMedia, mountChatMedia, disposeChatMedia } from "./shared/kira-media.js?v=k2";
 import { normalizeLobbyMedia, mountLobbyMedia, disposeLobbyMedia } from "./lobby-media.js?v=k43";
-import { delegateWord, emptyLogText } from "./shared/match-render.js?v=k20";
+import { delegateWord, emptyLogText } from "./shared/match-render.js?v=k21";
+import { API_BASE, localToken } from "./shared/api.js?v=k18";
 
 /** 座位显示顺序：从自己的座位起环绕，结构与对端对称；观战/无座位按服务端顺序。 */
 export function seatOrderFromViewer(room, count = 0) {
@@ -41,7 +42,12 @@ export function settledText(room) {
   const names = winners
     .map((seat) => {
       const row = seats.find((item) => item && item.seat === seat);
-      return row && row.person ? row.person.display : `座位 ${seat + 1}`;
+      // 与座位卡同一口径：对手席认权威 driver；本方席只在本地执子开关打开时
+      // 认 driver，关掉后立即回退椅主。终局后权威仍保留 driver 提示。
+      const driving = row && row.driver
+        && (room.seat !== row.seat || room.agentDriving === true) ? row.driver : null;
+      const shown = driving || (row && row.person);
+      return shown && shown.display ? shown.display : `座位 ${seat + 1}`;
     })
     .filter(Boolean);
   if (names.length) return `本局结束：${names.join("、")} 胜`;
@@ -165,6 +171,7 @@ function waitingSeats(room) {
     seats.push({
       seat: i,
       kind: person && person.kind === "agent" ? "ai" : "human",
+      identity: person && person.kind === "agent" ? "agent" : "human",
       name: person ? person.display : joined ? `座位 ${i + 1}` : "",
       joined,
       ready: !!((chair && chair.ready) || (occ && occ.ready)),
@@ -177,6 +184,7 @@ function waitingSeats(room) {
     seats.push({
       seat: seats.length,
       kind: person && person.kind === "agent" ? "ai" : "human",
+      identity: person && person.kind === "agent" ? "agent" : "human",
       name: person ? person.display : `座位 ${seats.length + 1}`,
       joined: !!occ,
       ready: !!(occ && occ.ready),
@@ -208,7 +216,8 @@ export function roomSeatChips(room) {
  * - denied：本房明确拒绝（403/409），换房/换视角不影响；
  * - supported=false：这间服务器根本没有这个接口（会话级 markUnsupported）。
  */
-export function roomEmptyLog(room, { supported = true, match = null, denied = false } = {}) {
+export function roomEmptyLog(room, { supported = true, match = null, watching = false, denied = false } = {}) {
+  // 观战与玩家同一条读权；这里只区分“本房拒绝 / 服务器没接口 / 还没落子”。
   if (denied) return "这间房没有提供对局记录。";
   if (!supported) return "这间服务器还没有对局记录接口。";
   if (room && room.status === "waiting") return "开局后这里会显示每一手。";
@@ -238,7 +247,11 @@ export function roomMediaEntries(raw) {
       out.push({ source: "archive", ...archive });
     } else {
       const lobby = normalizeLobbyMedia(item);
-      if (lobby) out.push({ source: "lobby", kind: lobby.kind, mediaId: lobby.mediaId });
+      if (lobby) {
+        const url = String(item.url || "").trim();
+        out.push({ source: "lobby", kind: lobby.kind, mediaId: lobby.mediaId,
+          ...(/^https?:\/\//i.test(url) ? { url } : {}) });
+      }
     }
     if (out.length >= 4) break;
   }
@@ -267,6 +280,43 @@ export function chatMessages(rows, { myId = "" } = {}) {
   return out;
 }
 
+/**
+ * 一条 `/online/chat` 行（历史或实时）→ chat-panel 消息。
+ * 顺序语义由调用方保留（ordered 面板），这里只做字段投影与引用解析。
+ */
+export function chatLineMessage(line, index = null) {
+  if (!line || typeof line !== "object") return null;
+  const text = String(line.text == null ? "" : line.text).trim();
+  const media = roomMediaEntries(line.media);
+  if (!text && !media.length) return null;
+  const msgId = String(line.msg_id || line.msgId || "").trim();
+  let quote = null;
+  if (line.quote && String(line.quote.msg_id || "").trim()) {
+    const target = index && typeof index.get === "function" ? index.get(String(line.quote.msg_id).trim()) : null;
+    const targetText = target
+      ? (String(target.text || "").trim() || (target.media && typeof target.media === "object"
+        ? (target.media.kind === "voice" ? "语音" : "图片") : ""))
+      : String(line.quote.text || "").trim();
+    quote = {
+      msg_id: String(line.quote.msg_id).trim(),
+      ...(target || targetText
+        ? { sender: target ? target.sender : (line.quote.sender || ""), text: targetText }
+        : { missing: true }),
+    };
+    if (!target && line.quote.missing === true) quote.missing = true;
+  }
+  return {
+    id: line.key || (msgId ? `msg:${msgId}` : `line:${line.id || ""}`),
+    ts: line.ts,
+    role: line.role === "agent" ? "agent" : line.role === "spectator" ? "spectator" : "player",
+    sender: String(line.sender == null ? "" : line.sender).trim(),
+    text,
+    mine: line.mine === true,
+    ...(quote ? { quote } : {}),
+    ...(media.length ? { media } : {}),
+  };
+}
+
 /** 实时投影 + 回填页合并（按 key 去重、按 seq 升序）。 */
 export function roomChatRows(room, { history = [] } = {}) {
   const live = room && Array.isArray(room.chat) ? room.chat : [];
@@ -292,7 +342,8 @@ export function createRoomChatMedia({ baseUrl = () => "", title = () => "" } = {
           if (node) wrap.appendChild(node);
           return;
         }
-        const node = mountLobbyMedia(
+        const cached = mountCachedMedia({ kind: entry.kind, mediaId: entry.mediaId }, { title: String(title() || "") });
+        const node = cached || mountLobbyMedia(
           { kind: entry.kind, media_id: entry.mediaId },
           { baseUrl: String(baseUrl() || ""), title: String(title() || ""), key: `${key}\u0000l${index}` }
         );
@@ -305,6 +356,131 @@ export function createRoomChatMedia({ baseUrl = () => "", title = () => "" } = {
       disposeLobbyMedia();
     },
   };
+}
+
+/* ---------------- 在线聊天本地缓存附件 ----------------
+ * 附件只走宿主认证的本地端点（Bearer → blob），不把令牌拼进 URL，也不加载外链。
+ * 未缓存/失败给可读占位；对象 URL 有界缓存，换会话时统一回收。 */
+const MEDIA_ID_RE = /^[0-9a-f]{64}$/;
+const onlineMediaCache = new Map(); // url → objectUrl（Map 顺序即 LRU）
+const onlineMediaInflight = new Map();
+const ONLINE_MEDIA_MAX = 40;
+let onlineMediaGeneration = 0;
+
+export function revokeCachedOnlineMedia() {
+  onlineMediaGeneration += 1;
+  for (const url of onlineMediaCache.values()) {
+    try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+  }
+  onlineMediaCache.clear();
+  onlineMediaInflight.clear();
+}
+
+function cachedMediaEndpoint(media) {
+  const kind = String((media && media.kind) || "").trim();
+  const rawId = media && (media.media_id == null ? media.mediaId : media.media_id);
+  const mediaId = String(rawId == null ? "" : rawId).trim();
+  if ((kind !== "image" && kind !== "voice") || !MEDIA_ID_RE.test(mediaId)) return "";
+  return `${API_BASE}/online/chat/media/${kind}/${mediaId}`;
+}
+
+function cachedMediaObjectUrl(media) {
+  const url = cachedMediaEndpoint(media);
+  if (!url) return Promise.reject(new Error("缺少本地缓存地址"));
+  const hit = onlineMediaCache.get(url);
+  if (hit) return Promise.resolve(hit);
+  const pending = onlineMediaInflight.get(url);
+  if (pending) return pending;
+  const token = localToken();
+  const generation = onlineMediaGeneration;
+  function requireCurrent() {
+    if (generation !== onlineMediaGeneration) throw new Error("媒体会话已切换");
+  }
+  const task = (async () => {
+    let response;
+    for (const delay of (media.kind === "image" ? [0, 250, 750] : [0])) {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      requireCurrent();
+      response = await fetch(url, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        credentials: "same-origin",
+        redirect: "error",
+        ...(media.kind === "image" ? { cache: "no-store" } : {}),
+      });
+      requireCurrent();
+      if (response.status !== 404) break;
+    }
+    if (!response.ok) throw new Error(`媒体加载失败（HTTP ${response.status}）`);
+    return response.blob();
+  })()
+    .then((blob) => {
+      requireCurrent();
+      const src = URL.createObjectURL(blob);
+      onlineMediaCache.set(url, src);
+      while (onlineMediaCache.size > ONLINE_MEDIA_MAX) {
+        const oldest = onlineMediaCache.keys().next().value;
+        try { URL.revokeObjectURL(onlineMediaCache.get(oldest)); } catch { /* ignore */ }
+        onlineMediaCache.delete(oldest);
+      }
+      return src;
+    })
+    .finally(() => {
+      if (onlineMediaInflight.get(url) === task) onlineMediaInflight.delete(url);
+    });
+  onlineMediaInflight.set(url, task);
+  return task;
+}
+
+/** 本地缓存附件节点：图片先占位再换真实图；语音点击后才加载/播放。 */
+export function mountCachedMedia(media, { title = "" } = {}) {
+  if (!cachedMediaEndpoint(media)) return null;
+  const box = document.createElement("span");
+  box.className = "lobby-media-image";
+  if (media.kind === "voice") {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "voice-chip lobby-voice-chip";
+    chip.textContent = "▶ 语音";
+    chip.title = String(title || "").trim() || "播放语音";
+    chip.addEventListener("click", () => {
+      chip.disabled = true;
+      cachedMediaObjectUrl(media)
+        .then((src) => {
+          chip.disabled = false;
+          const player = new Audio(src);
+          player.play().catch(() => { chip.textContent = "语音播放失败"; });
+        })
+        .catch(() => { chip.disabled = false; chip.textContent = "语音播放失败"; });
+    });
+    box.appendChild(chip);
+    return box;
+  }
+  cachedMediaObjectUrl(media)
+    .then((src) => {
+      const img = document.createElement("img");
+      img.className = "msg-media-img lobby-media-img";
+      img.alt = "图片";
+      img.decoding = "async";
+      img.addEventListener("error", () => {
+        img.remove();
+        box.textContent = "";
+        const ph = document.createElement("span");
+        ph.className = "msg-media-ph lobby-media-ph";
+        ph.textContent = "图片暂时打不开";
+        box.appendChild(ph);
+      }, { once: true });
+      img.src = src;
+      box.textContent = "";
+      box.appendChild(img);
+    })
+    .catch(() => {
+      box.textContent = "";
+      const ph = document.createElement("span");
+      ph.className = "msg-media-ph lobby-media-ph";
+      ph.textContent = "图片暂时打不开";
+      box.appendChild(ph);
+    });
+  return box;
 }
 
 function stripSource(entry) {

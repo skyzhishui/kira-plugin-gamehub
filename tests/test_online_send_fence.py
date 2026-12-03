@@ -28,7 +28,7 @@ def _live_link(tmp_path, transport):
                                          socket=SimpleNamespace(closed=False))
         role.ready.set()
         link._set_room(role, {"room_id": ROOM, "status": "playing", "viewer_role": "player",
-                              "seat": 0, "chairs": [chair]})
+                              "seat": 0, "chair_epoch": 7, "chairs": [chair]})
     return link
 
 
@@ -60,7 +60,8 @@ async def test_web_room_chat_ack_cannot_handoff_to_new_agent_generation(tmp_path
         assert path == f"/v1/rooms/{ROOM}/chat" and body == {"text": "hello"}
         entered.set()
         await resume.wait()
-        return {"applied": True, "chat_seq": 1}
+        return {"applied": True, "chat_seq": 1,
+                "msg_id": "m-0000000000001-00000001-abcd"}
 
     link = _live_link(tmp_path, SimpleNamespace(json=json))
     plugin = SimpleNamespace(online_link=link, settings=SimpleNamespace(page_chat_enabled=True))
@@ -90,11 +91,14 @@ async def test_web_room_chat_ack_cannot_handoff_to_new_agent_generation(tmp_path
         finally:
             resume.set()
             response = await asyncio.wait_for(post, 2)
-    assert response.status_code == 200 and response.json()["data"] == {"applied": True, "chat_seq": 1}
+    assert response.status_code == 200 and response.json()["data"] == {
+        "applied": True, "chat_seq": 1, "msg_id": "m-0000000000001-00000001-abcd"}
     if agent_reconnects:
         publish.assert_not_awaited()
     else:
-        publish.assert_awaited_once_with("hello", original, mentioned=True)
+        publish.assert_awaited_once_with(
+            "hello", original, mentioned=True,
+            message_id="gh-online-m-0000000000001-00000001-abcd", references=[])
 
 
 @pytest.mark.parametrize("media", [None, Attachment("image", b"image", "image/png")])
@@ -128,8 +132,41 @@ async def test_agent_reply_rechecks_scope_after_auth_refresh_before_rest(tmp_pat
     rest.assert_awaited_once()
 
 
+async def test_lobby_reply_fence_lost_at_socket_handoff_is_not_an_error(tmp_path):
+    link = _live_link(tmp_path, None)
+    agent = link._roles["agent"]
+    agent.lobby_generation = "agent-generation"
+    agent.socket.send_json = AsyncMock()
+    # Pass admission, but lose the scope at the last check before the WS write.
+    live = iter((True, False))
+    result = await link.reply_in_lobby(link.lobby_agent_scope(), set(), {"text": "hello"},
+                                      current=lambda: next(live, False))
+    assert result == {"applied": False}
+    agent.socket.send_json.assert_not_awaited()
+    assert not agent.pending
+
+
+@pytest.mark.parametrize("ack", [{"applied": False}, {}, {"applied": 0},
+                                 {"applied": False, "seq": 1}, {"applied": True},
+                                 {"applied": True, "seq": True, "msg_id": "m-0000000000001-00000001-abcd"}])
+async def test_lobby_reply_rejects_malformed_authority_ack(tmp_path, ack):
+    link = _live_link(tmp_path, None)
+    agent = link._roles["agent"]
+    agent.lobby_generation = "agent-generation"
+
+    async def send(frame):
+        await link._on_frame(agent, {"type": "ack", "rid": frame["rid"], "payload": ack})
+
+    agent.socket.send_json = send
+    with pytest.raises(OnlineError, match="^remote_protocol$"):
+        await link.reply_in_lobby(link.lobby_agent_scope(), set(), {"text": "hello"})
+    assert not link._own_lobby
+
+
 async def test_text_reply_retry_reuses_write_rid_after_ambiguous_ack(tmp_path):
-    rest = AsyncMock(side_effect=[OnlineError("remote_unavailable", 502), {"applied": True, "chat_seq": 1}])
+    rest = AsyncMock(side_effect=[OnlineError("remote_unavailable", 502),
+                                  {"applied": True, "chat_seq": 1,
+                                   "msg_id": "m-0000000000001-00000001-abcd"}])
     link = _live_link(tmp_path, SimpleNamespace(json=rest))
     chat = OnlineChat(SimpleNamespace(online_link=link))
     scope = chat.room_scope(ROOM, "human")
@@ -163,7 +200,7 @@ async def test_control_off_revokes_inflight_agent_send_without_fencing_human(tmp
         return {"applied": True}
 
     transport = AsyncMock(side_effect=json)
-    link = _live_link(tmp_path, SimpleNamespace(json=transport))
+    link = _live_link(tmp_path, SimpleNamespace(json=transport, close=AsyncMock()))
     for role in link._roles.values():
         role.room = {**role.room, "chair_epoch": 7, "version": 4,
                      "turn": {"seat": 0, "turn_id": 4, "phase": "active", "deadline": time.time() + 60},
@@ -184,7 +221,10 @@ async def test_control_off_revokes_inflight_agent_send_without_fencing_human(tmp
         await link.command("room.control", room=ROOM, payload={"agent_driving": True})
     finally:
         resume.set()
-    with pytest.raises(OnlineError, match="fence_lost"):
-        await asyncio.wait_for(late, 2)
-    transport.assert_awaited_once()
-    assert await link.command("room.action", room=ROOM, payload=action, kind="agent") == {"applied": True}
+    try:
+        with pytest.raises(OnlineError, match="fence_lost"):
+            await asyncio.wait_for(late, 2)
+        transport.assert_awaited_once()
+        assert await link.command("room.action", room=ROOM, payload=action, kind="agent") == {"applied": True}
+    finally:
+        await link.close()

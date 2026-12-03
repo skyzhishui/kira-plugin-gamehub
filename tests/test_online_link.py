@@ -154,18 +154,17 @@ async def test_cold_waiting_member_requires_authorized_resubscribe(tmp_path, aut
         cards = restarted.state()["lobby"]["rooms"]
         assert any(card["room_id"] == room for card in cards) == (visibility == "public")
 
-        # An unrelated installation is still refused; the paired identity of
-        # the seated member, however, is a waiting follower under the unified
-        # seat-driver protocol and may explicitly subscribe the same seat
-        # without taking it (no occupancy, no chair).
-        await stranger.wait_connected()
-        with pytest.raises(OnlineError, match="^not_in_room$"):
-            await stranger.command("room.subscribe", room=room)
+        for kind in ("human", "agent"):
+            await stranger.wait_connected(kind=kind)
+            with pytest.raises(OnlineError, match="^not_in_room$"):
+                await stranger.command("room.subscribe", room=room, kind=kind)
         assert stranger.installation_seated_rooms() == []
+        # A free paired agent can follow its human's active waiting membership;
+        # doing so does not create an agent seat or expose an agent-owned room.
         await restarted.wait_connected(kind="agent")
-        agent_follow = await restarted.command("room.subscribe", room=room, kind="agent")
-        assert agent_follow["status"] == "waiting"
-        assert (agent_follow["viewer_role"], agent_follow["seat"], agent_follow["chairs"]) == ("spectator", None, [])
+        paired = await restarted.command("room.subscribe", room=room, kind="agent")
+        assert (paired["room_id"], paired["status"], paired["seat"]) == (room, "waiting", None)
+        assert restarted.agent_room() is None
         assert restarted.installation_seated_rooms() == []
         if visibility == "public":
             await stranger.command("spectate.subscribe", room=room)
@@ -234,7 +233,9 @@ def _resign_link(tmp_path, kind="human"):
     role = _Role(kind, f"{kind}-id", room_id=_RESIGN_ROOM, socket=SimpleNamespace(closed=False))
     role.ready.set()
     role.room = {"room_id": _RESIGN_ROOM, "viewer_role": "player", "status": "playing", "seat": 1,
-                 "chair_epoch": 7, "turn": {"seat": 0, "phase": "expired", "deadline": 0}}
+                 "chair_epoch": 7, "turn": {"seat": 0, "phase": "expired", "deadline": 0},
+                 "chairs": [{"seat": 1, "occupied": True, "ready": True,
+                             "profile": {"identity_id": f"{kind}-id", "kind": kind, "display": "I"}}]}
     link._roles[kind] = role
     return link, role
 

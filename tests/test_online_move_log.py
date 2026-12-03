@@ -1,7 +1,7 @@
 """room.move.history：走子日志回补的翻译层（假传输，不打真实服务端）。
 
-浏览器只说 `{since}`；插件把它翻成 `GET /v1/rooms/{id}/moves?since=`，
-与 room.chat.history 同一套公开命令先例。读操作在终局之后仍然开放
+浏览器只说 `{since}`；插件把它翻成 `GET /v1/rooms/{id}/moves?since=`。
+读操作在终局之后仍然开放
 （settled/archived/abandoned 回放是重点），鉴权与状态由服务端裁决、错误透传。
 """
 
@@ -124,6 +124,8 @@ async def test_spectators_can_read_deciding_move_but_cannot_play(tmp_path):
     assert await link.command("room.move.history", room=ROOM, payload={"since": 0}) == PAGE
     with pytest.raises(OnlineError, match="spectator_readonly"):
         await link.command("room.action", room=ROOM, payload={})
+    with pytest.raises(OnlineError, match="spectator_readonly"):
+        await link.command("room.move.history", room=OTHER_ROOM, payload={})
     assert seen == [("human", f"/v1/rooms/{ROOM}/moves", None, {"since": 0})]
 
 
@@ -161,16 +163,6 @@ async def test_empty_first_page_keeps_the_null_cursor(tmp_path):
     assert await link.command("room.move.history", room=ROOM, payload={"since": 0}) == {
         "moves": [], "truncated": False, "next": None,
     }
-
-
-@pytest.mark.asyncio
-async def test_spectator_chat_history_stays_readable_after_settlement(tmp_path):
-    link, human, _ = make_link(tmp_path)
-    human.spectator_id = ROOM
-    human.spectator = {"room_id": ROOM, "status": "settled"}
-    seen = capture(link, page={"seq": 0, "events": []})
-    assert (await link.command("room.chat.history", room=ROOM, payload={"since": 0}))["events"] == []
-    assert seen == [("human", f"/v1/rooms/{ROOM}/chat", None, {"since": 0})]
 
 
 @pytest.mark.asyncio

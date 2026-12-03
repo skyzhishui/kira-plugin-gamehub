@@ -174,7 +174,9 @@ export function statusInfo(match, { delegateName = getHostAgentName } = {}) {
     const { index, seat } = w;
     if (match.me === index) return { kind: "your-turn", text: `轮到你${turnVerb(match)}` };
     if (seat.kind === "human" && !seat.joined) return { kind: "wait", text: "等待对手入座…" };
-    const identity = seatIdentity(match, seat, index);
+    // Online rooms stamp each seat with its own identity; only a local-match
+    // AI seat has no stamp and may fall back to the host persona name.
+    const identity = seat.identity || seatIdentity(match, seat, index);
     if (isCardGame(match)) {
       const verb = cardThinkingVerb(match);
       if (identity === "nori") return { kind: "thinking", text: `${who()}${verb}` };

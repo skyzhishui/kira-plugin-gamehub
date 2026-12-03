@@ -77,6 +77,8 @@ test("paged merges carry the attachment with the row (chat list backfill path)",
 import {
   chatMessages,
   createRoomChatMedia,
+  mountCachedMedia,
+  revokeCachedOnlineMedia,
   roomChatRows,
   roomMediaEntries,
 } from "../online-room.js";
@@ -262,34 +264,41 @@ test("附件节点：两套词表各进各的构建器，地址由各自既有 U
   assert.equal(chatMediaUrl({ kind: "image", ref: ARCHIVE_REF }), `${API_BASE}/chat-media/${ARCHIVE_REF}`);
   assert.equal(chatMediaUrl({ kind: "image", media_id: ID }), "", "归档只认 ref，不认房间的 media_id");
 
-  withFakeDom(() => {
-    const media = createRoomChatMedia({ baseUrl: () => "https://lobby.example" });
-    const wrap = media.mount([
-      { source: "lobby", kind: "image", mediaId: ID },
-      { source: "archive", kind: "image", ref: ARCHIVE_REF },
-    ], { key: "room:m-1" });
-    assert.ok(wrap, "合法附件要挂出节点");
-    // wire 图片 → 大厅节点家族（地址由 lobby-media 拼）。
-    const lobbyImages = byClass(wrap, "lobby-media-image");
-    assert.equal(lobbyImages.length, 1, "房间 wire 图片走大厅图片节点");
-    const src = findAll(lobbyImages[0], (n) => n.tagName === "IMG").map((n) => n.src);
-    assert.deepEqual(src, [`https://lobby.example/v1/lobby/media/image/${ID}`]);
-    // 归档图片 → 对局聊天节点家族（地址由 kira-media 拼，可能还在等解码）。
-    const archiveItems = byClass(wrap, "chat-win-media-item");
-    assert.equal(archiveItems.length, 1, "本机归档图片走对局聊天的图片节点");
-    assert.equal(byClass(archiveItems[0], "lobby-media-image").length, 0, "两套词表不互相套用");
-  });
+  let fetched = "";
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (url) => { fetched = String(url); return new Promise(() => {}); };
+  try {
+    withFakeDom(() => {
+      const media = createRoomChatMedia({ baseUrl: () => "https://lobby.example" });
+      const wrap = media.mount([
+        { source: "lobby", kind: "image", mediaId: ID },
+        { source: "archive", kind: "image", ref: ARCHIVE_REF },
+      ], { key: "room:m-1" });
+      assert.ok(wrap, "合法附件要挂出节点");
+      // wire 图片 → 本地缓存端点（宿主认证，Bearer 由 loader 带，不拼进 URL）。
+      const lobbyImages = byClass(wrap, "lobby-media-image");
+      assert.equal(lobbyImages.length, 1, "房间 wire 图片走本地缓存图片节点");
+      assert.equal(fetched, `${API_BASE}/online/chat/media/image/${ID}`,
+        "只向插件本地缓存端点取图，不直连 authority");
+      // 归档图片 → 对局聊天节点家族（地址由 kira-media 拼，可能还在等解码）。
+      const archiveItems = byClass(wrap, "chat-win-media-item");
+      assert.equal(archiveItems.length, 1, "本机归档图片走对局聊天的图片节点");
+      assert.equal(byClass(archiveItems[0], "lobby-media-image").length, 0, "两套词表不互相套用");
+    });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 });
 
 test("附件节点：语音用各自链路（大厅芯片 / 原生 audio），可读占位不发明地址", () => {
   withFakeDom(() => {
-    const media = createRoomChatMedia({ baseUrl: () => "" }); // authority 缺失
+    // 本地缓存端点不依赖 configured authority：语音芯片存在，点击后才加载。
+    const media = createRoomChatMedia({ baseUrl: () => "" });
     const node = media.mount([{ source: "lobby", kind: "voice", mediaId: ID }], { key: "k" });
-    const chips = byClass(node, "voice-chip");
-    const placeholders = byClass(node, "msg-media-ph");
-    assert.equal(chips.length, 0, "authority 缺失时不挂可点芯片");
-    assert.equal(placeholders.length, 1, "改成可读占位，不发试探请求");
-    assert.match(placeholders[0].textContent, /语音/);
+    const chips = byClass(node, "lobby-voice-chip");
+    assert.equal(chips.length, 1, "语音用本地缓存芯片，不向 authority 发请求");
+    assert.equal(byClass(node, "msg-media-ph").length, 0);
+    assert.match(chips[0].textContent, /语音/);
   });
   withFakeDom(() => {
     const media = createRoomChatMedia({ baseUrl: () => "https://lobby.example" });
@@ -305,4 +314,68 @@ test("实时投影 + 回填页按 key 合并，滚动收到的新行不重复", 
   const merged = roomChatRows({ chat: live }, { history });
   assert.deepEqual(merged.map((row) => row.seq), [1, 2]);
   assert.equal(chatMessages(merged).length, 2, "同一 seq 不会被渲染两遍");
+});
+
+test("mounted room sticker recovers from 404 without accepting stale fetches after reset", async (t) => {
+  const originalDocument = globalThis.document;
+  const originalFetch = globalThis.fetch;
+  const originalCreateUrl = URL.createObjectURL;
+  globalThis.document = makeFakeDocument().document;
+  URL.createObjectURL = (value) => `blob:${value}`;
+  revokeCachedOnlineMedia();
+  t.after(() => {
+    revokeCachedOnlineMedia();
+    globalThis.document = originalDocument;
+    globalThis.fetch = originalFetch;
+    URL.createObjectURL = originalCreateUrl;
+  });
+  const requests = [];
+  let completeOld;
+  let completeNew;
+  const ok = (value) => ({ ok: true, status: 200, blob: async () => value });
+  globalThis.fetch = (url, opts) => {
+    requests.push([url, opts.redirect]);
+    if (requests.length === 1) return new Promise((resolve) => { completeOld = resolve; });
+    if (requests.length === 2) return Promise.resolve({ ok: false, status: 404 });
+    return new Promise((resolve) => { completeNew = resolve; });
+  };
+  const media = { kind: "image", media_id: ID };
+  const oldNode = mountCachedMedia(media);
+  revokeCachedOnlineMedia();
+  const newNode = createRoomChatMedia().mount(roomMediaEntries(media));
+  completeOld(ok("stale"));
+  await new Promise((resolve) => setImmediate(resolve));
+  const secondNode = mountCachedMedia(media); // must share the new in-flight retry
+  await new Promise((resolve) => setTimeout(resolve, 325));
+  completeNew(ok("sticker"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(byClass(oldNode, "lobby-media-img").length, 0);
+  assert.equal(byClass(newNode, "lobby-media-img")[0]?.src, "blob:sticker");
+  assert.equal(byClass(secondNode, "lobby-media-img")[0]?.src, "blob:sticker");
+  assert.deepEqual(requests, Array.from({length: 3}, () => [`${API_BASE}/online/chat/media/image/${ID}`, "error"]));
+});
+
+test("a genuinely missing online image stops after two retries and displays a placeholder", async (t) => {
+  const originalDocument = globalThis.document;
+  const originalFetch = globalThis.fetch;
+  globalThis.document = makeFakeDocument().document;
+  revokeCachedOnlineMedia();
+  t.after(() => {
+    revokeCachedOnlineMedia();
+    globalThis.document = originalDocument;
+    globalThis.fetch = originalFetch;
+  });
+  const requests = [];
+  let lastRequest;
+  const requested = new Promise((resolve) => { lastRequest = resolve; });
+  globalThis.fetch = async (url) => {
+    requests.push(url);
+    if (requests.length === 3) lastRequest();
+    return { ok: false, status: 404 };
+  };
+  const node = mountCachedMedia({ kind: "image", media_id: ID });
+  await requested;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(requests, Array(3).fill(`${API_BASE}/online/chat/media/image/${ID}`));
+  assert.match(byClass(node, "lobby-media-ph")[0]?.textContent, /图片暂时打不开/);
 });

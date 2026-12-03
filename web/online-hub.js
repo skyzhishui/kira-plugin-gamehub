@@ -17,28 +17,29 @@
  *   POST /online/agent/control，浏览器永远拿不到 agent 的会话凭据。
  */
 
-import { hostApi } from "./shared/api.js?v=k18";
+import { API_BASE, WS_BASE, api, hostApi, localToken } from "./shared/api.js?v=k18";
 import { toast } from "./shared/toast.js";
 import { GAME_NAMES } from "./shared/matches.js?v=k18";
 import { confettiBurst } from "./shared/confetti.js";
 // 在线房间与本地对局页共用同一套渲染核心与聊天面板。
-import { createMatchRender, delegateWord, turnVerb } from "./shared/match-render.js?v=k20";
-import { createChatPanel } from "./chat-panel.js?v=k21";
+import { createMatchRender, delegateWord, turnVerb } from "./shared/match-render.js?v=k21";
+import { createChatPanel } from "./chat-panel.js?v=k23";
 import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
 import {
-  chatMessages,
+  chatLineMessage,
   createRoomChatMedia,
+  mountCachedMedia,
+  revokeCachedOnlineMedia,
   mergeMoveRows,
   movePageOf,
   movesLog,
   normalizeMoves,
-  roomChatRows,
   roomEmptyLog,
   roomMatch,
   roomSeatChips,
   roomStatusOverride,
   settledText,
-} from "./online-room.js?v=k10";
+} from "./online-room.js?v=k13";
 import {
   BOARD_KINDS,
   MAX_CHAT_MENTIONS,
@@ -54,11 +55,9 @@ import {
   lobbyMediaKindLabel,
   looksLikeRoomId,
   mountLobbyMedia,
-  mergeChatEvents,
   mySeat,
   myTurn,
   newRid,
-  normalizeEvents,
   normalizeOnlineState,
   normalizeServerUrl,
   noticeText,
@@ -78,6 +77,12 @@ import {
   waitingReadiness,
 } from "./shared/online-core.js?v=k43";
 import { createOnlineLinkControl } from "./online-link-control.js?v=k2";
+import {
+  ackMsgId,
+  chatSocketUrl,
+  createChatLink,
+  createChatStore,
+} from "./chat-live.js?v=k5";
 
 const $ = (id) => document.getElementById(id);
 
@@ -100,11 +105,12 @@ function el(tag, cls, text) {
 const ONLINE_COMMAND = {
   lobbyChat: "lobby.chat",
   roomChat: "room.chat",
-  roomChatHistory: "room.chat.history",
   // 走子日志分页（J3 落地）：客户端只送 since 游标，鉴权/截断由服务端裁决。
   roomMoveHistory: "room.move.history",
   roomCreate: "room.create",
   roomJoin: "room.join",
+  // 本机 AI 在席时的「加入游戏」：只订阅本安装 driver 席位，不换椅主、不改执子。
+  roomSubscribe: "room.subscribe",
   roomLeave: "room.leave",
   roomReady: "room.ready",
   roomStart: "room.start",
@@ -113,7 +119,6 @@ const ONLINE_COMMAND = {
   roomResign: "room.resign",
   roomTakeover: "room.takeover",
   roomControl: "room.control",
-  roomSubscribe: "room.subscribe",
   roomSeatTransfer: "room.seat.transfer",
   spectate: "spectate.subscribe",
   unspectate: "spectate.unsubscribe",
@@ -160,10 +165,12 @@ const ONLINE = {
   takeoverDenied: new Set(),
   takeoverRoom: "",
   delegateBusy: false,
-  historyBusy: false,
-  historyRoom: "",   // 刚回填过聊天历史的 room id
-  historyEvents: [], // 回填到的完整聊天页（与实时投影合并展示）
-  historyTried: new Set(), // 本会话自动回填过的房间（服务端标了 truncated 才试一次）
+  // 在线聊天：本地历史（首载）+ 实时尾（WS）+ 乐观行；页面只做增量节点。
+  lobbyChat: null,       // { col, scroller, store, nodes, last, status… }
+  lobbyChatLink: null,   // createChatLink 实例
+  lobbyChatWindow: 0,
+  lobbyChatGap: null,
+  roomChat: null,        // { id, panel, store, link… }
   roomError: "",     // 房间级错误（入席/开局/落子被拒等），随重渲染保留
   timers: [],        // 短轮询定时器
   noticeTimer: 0,    // 回合提醒倒计时
@@ -269,10 +276,14 @@ function resetOnlineChatState() {
   clearTimeout(ONLINE.resignTimer);
   ONLINE.resignTimer = 0;
   ONLINE.avatarPublish = { confirm: false, busy: false, error: "" };
-  ONLINE.chatRoomId = "";
-  ONLINE.historyRoom = "";
-  ONLINE.historyEvents = [];
-  ONLINE.historyTried.clear();
+  stopLobbyChatLink();
+  if (typeof revokeCachedOnlineMedia === "function") revokeCachedOnlineMedia();
+  ONLINE.lobbyChat = null;
+  ONLINE.lobbyChatWindow = 0;
+  ONLINE.lobbyChatGap = null;
+  teardownRoomChat();
+  // 房间壳里挂着聊天面板：不拆壳会让下一次进房复用一份已经脱离 DOM 的面板。
+  removeRoomShell();
   resetMoveLog("");
   ONLINE.selectedUid = "";
   ONLINE.selectedRoom = "";
@@ -773,9 +784,11 @@ function renderLineBody(node, text, mentions) {
   }
 }
 
-/** 一条消息的附件节点：地址只从 configured authority 拼；失败给可读占位。 */
+/** 一条消息的附件节点：本地缓存地址优先，否则从 configured authority 拼；失败给可读占位。 */
 function lobbyMediaNode(line) {
   if (!line || !line.media) return null;
+  const cached = mountCachedMedia(line.media, { title: line.text || "" });
+  if (cached) return cached;
   return mountLobbyMedia(line.media, {
     baseUrl: (ONLINE.data && ONLINE.data.base_url) || "",
     title: line.text || "",
@@ -796,77 +809,89 @@ function lobbyLineText(line) {
   return media || text || "消息";
 }
 
-/** 引用块正文：权威摘录优先；目标在当前窗口且是媒体行时给出「图片/语音」。 */
+/** 引用块正文：本地摘录优先；目标在当前窗口且是媒体行时给出「图片/语音」。 */
 function quoteExcerptText(quote, quoted) {
-  const excerpt = String((quote && quote.excerpt) || "").trim();
+  const excerpt = String((quote && quote.text) || "").trim();
   if (excerpt) return excerpt;
-  if (!quoted) return "原消息已不在当前窗口";
+  if (!quoted) return "引用了未知消息";
   return String(quoted.text || "").trim() || lobbyMediaLabel(quoted) || "消息";
 }
 
-/** 一条大厅消息行。`interactive` 才挂右键/长按/键盘菜单（房间聊天不开）。 */
-function lobbyLine(line, { people, bySeq, interactive, isNew }) {
+/** 引用块：只按 msg_id 在本地历史窗口 + 实时尾里找；找不到就写明未知。 */
+function quoteBlockNode(quote, quoted, { selector = "", collisions = null } = {}) {
+  if (!quote) return null;
+  const block = el("blockquote", "line-quote");
+  const quotedName = quoted
+    ? personLabel({ display: quoted.sender, identity_id: quoted.uid }, collisions)
+    : String(quote.sender || "").trim();
+  if (quoted) {
+    block.classList.add(quoted.role === "agent" ? "is-agent" : "is-human");
+    if (quoted.uid) block.dataset.uid = quoted.uid;
+  }
+  if (quotedName) block.appendChild(el("span", "line-quote-name", quotedName));
+  block.appendChild(el("span", "line-quote-text", quoteExcerptText(quote, quoted)));
+  if (quoted && quoted.msgId && selector) {
+    block.title = "跳到原消息";
+    block.tabIndex = 0;
+    block.setAttribute("role", "button");
+    block.setAttribute("aria-label", `跳到 ${quotedName || "被引用"} 的原消息`);
+    const jump = () => {
+      const target = document.querySelector(`${selector} [data-msg-id="${quoted.msgId}"]`);
+      if (!target) return;
+      target.scrollIntoView({ block: "center" });
+      target.classList.add("is-flash");
+      setTimeout(() => target.classList.remove("is-flash"), 1200);
+    };
+    block.addEventListener("click", (e) => { e.stopPropagation(); jump(); });
+    block.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      e.preventDefault();
+      e.stopPropagation();
+      jump();
+    });
+  } else {
+    block.classList.add("is-orphan");
+  }
+  return block;
+}
+
+/** 一条大厅消息行。`interactive` 才挂右键/长按/键盘菜单（引用）。 */
+function lobbyLine(line, { people, interactive, isNew, store }) {
   const collisions = sharedDisplayNames(people);
-  const row = el("div", `online-line lobby-line${line.kind === "agent" ? " is-agent" : ""}${isNew ? " is-new" : ""}`);
+  const isAgent = line.role === "agent";
+  const row = el("div", `online-line lobby-line${isAgent ? " is-agent" : ""}${isNew ? " is-new" : ""}`);
   row.dataset.msgId = line.msgId || "";
-  row.dataset.seq = line.seq == null ? "" : String(line.seq);
   row.dataset.uid = line.uid || "";
-  row.dataset.kind = line.kind || "human";
+  row.dataset.kind = isAgent ? "agent" : "human";
+  if (line.pending) {
+    row.dataset.pending = "1";
+    row.classList.add("is-pending");
+  }
   if (line.uid && isLocalHuman({ identity_id: line.uid })) row.classList.add("is-me");
 
   const av = avatarNode({
     identity_id: line.uid,
-    display: line.display,
-    kind: line.kind || "human",
-    avatar_url: line.avatarUrl || "",
+    display: line.sender,
+    kind: isAgent ? "agent" : "human",
   });
   av.classList.add("is-inline");
   row.appendChild(av);
 
   const main = el("div", "line-main");
   const head = el("div", "line-head");
-  const name = el("b", "line-name", personLabel({ display: line.display, identity_id: line.uid }, collisions));
-  name.title = line.display;
+  const name = el("b", "line-name", personLabel({ display: line.sender, identity_id: line.uid }, collisions));
+  name.title = line.sender;
   head.appendChild(name);
-  head.appendChild(el("span", `online-role ${line.kind === "agent" ? "is-agent" : "is-human"}`, profileLabel(line.kind || "human")));
+  head.appendChild(el("span", `online-role ${isAgent ? "is-agent" : "is-human"}`, profileLabel(isAgent ? "agent" : "human")));
   if (line.uid && isLocalHuman({ identity_id: line.uid })) head.appendChild(el("span", "line-you", "你"));
   const clock = chatClock(line.ts);
   if (clock) head.appendChild(el("time", "line-time", clock));
   main.appendChild(head);
 
   if (line.quote) {
-    const quoted = bySeq.get(line.quote.seq);
-    const quotedName = quoted ? personLabel({ display: quoted.display, identity_id: quoted.uid }, collisions) : "";
-    const block = el("blockquote", "line-quote");
-    if (quoted && quoted.uid) {
-      block.classList.add(quoted.kind === "agent" ? "is-agent" : "is-human");
-      block.dataset.uid = quoted.uid;
-    }
-    if (quotedName) block.appendChild(el("span", "line-quote-name", quotedName));
-    block.appendChild(el("span", "line-quote-text", quoteExcerptText(line.quote, quoted)));
-    if (quoted) {
-      block.title = "跳到原消息";
-      block.tabIndex = 0;
-      block.setAttribute("role", "button");
-      block.setAttribute("aria-label", `跳到 ${quotedName || "被引用"} 的原消息`);
-      const jump = () => {
-        const target = document.querySelector(`#online-lobby .online-line[data-seq="${quoted.seq}"]`);
-        if (!target) return;
-        target.scrollIntoView({ block: "center" });
-        target.classList.add("is-flash");
-        setTimeout(() => target.classList.remove("is-flash"), 1200);
-      };
-      block.addEventListener("click", (e) => { e.stopPropagation(); jump(); });
-      block.addEventListener("keydown", (e) => {
-        if (e.key !== "Enter" && e.key !== " ") return;
-        e.preventDefault();
-        e.stopPropagation();
-        jump();
-      });
-    } else {
-      block.classList.add("is-orphan");
-    }
-    main.appendChild(block);
+    const quoted = store ? store.byId(line.quote.msg_id) : null;
+    const block = quoteBlockNode(line.quote, quoted, { selector: "#online-lobby", collisions });
+    if (block) main.appendChild(block);
   }
 
   const body = el("div", "line-body");
@@ -889,7 +914,7 @@ function lobbyLine(line, { people, bySeq, interactive, isNew }) {
   if (interactive) {
     row.tabIndex = 0;
     row.setAttribute("role", "article");
-    row.setAttribute("aria-label", `${line.display}${clock ? `，${clock}` : ""}：${lobbyLineText(line)}`);
+    row.setAttribute("aria-label", `${line.sender}${clock ? `，${clock}` : ""}：${lobbyLineText(line)}`);
     const more = el("button", "line-more", "⋯");
     more.type = "button";
     more.setAttribute("aria-haspopup", "menu");
@@ -905,12 +930,55 @@ function lobbyLine(line, { people, bySeq, interactive, isNew }) {
   return row;
 }
 
-/** 大厅聊天列：标题 + 可滚动消息区 + 引用/提及条 + 输入区。 */
-function lobbyChatColumn(events) {
+/* ---------------- 大厅聊天：本地历史 + 实时增量 ----------------
+ *
+ * 首载只拉一次 `/online/chat/history`，之后 WS 的 `chat` 帧逐条追加；
+ * 节点只做增量（新行 append、ACK 转正/失败 remove），不整块重画。
+ * 历史窗口按宿主顺序原样渲染，实时尾按 msg_id 排序去重。
+ */
+
+const LOBBY_EMPTY_TEXT = "大厅还没人说话，打个招呼吧";
+
+/** 聊天 WS 地址：宿主 bearer 走 query（浏览器 WS 不能带 Authorization 头）。 */
+function chatWsUrl(scope, room, cursor) {
+  return chatSocketUrl({ basePath: WS_BASE, scope, room, cursor, token: localToken() });
+}
+
+function chatHistoryRequest(scope, room) {
+  const params = new URLSearchParams({ scope });
+  if (room) params.set("room", room);
+  return api(`/online/chat/history?${params}`);
+}
+
+function ensureLobbyChatView() {
+  if (ONLINE.lobbyChat) return ONLINE.lobbyChat;
+  const view = {
+    col: null,
+    scroller: null,
+    live: null,
+    jump: null,
+    status: null,
+    gap: null,
+    empty: null,
+    store: createChatStore({ scope: "lobby", mineId: myIdentityId() }),
+    nodes: new Map(),
+    last: null,
+    dayKey: "",
+    replyBar: null,
+    mentionBar: null,
+    input: null,
+    send: null,
+  };
+  view.col = buildLobbyChatColumn(view);
+  ONLINE.lobbyChat = view;
+  syncLobbyChatComposer(view);
+  return view;
+}
+
+function buildLobbyChatColumn(view) {
   const col = el("section", "hall-block chat lobby-chat");
   col.setAttribute("aria-label", "大厅聊天");
   const head = blockHead("大厅聊天", null, "长按或右键可引用");
-  // 放大/还原：宽窄屏都出按钮（几何由 CSS 断点决定），状态由 applyLobbyChatSheet 统一写回。
   const expand = el("button", "chat-expand");
   expand.type = "button";
   expand.id = "lobby-chat-expand";
@@ -918,63 +986,44 @@ function lobbyChatColumn(events) {
   expand.addEventListener("click", toggleLobbyChatSheet);
   head.appendChild(expand);
   col.appendChild(head);
-  const people = lobbyPeople();
-  const lines = Array.isArray(events) ? events : [];
-  const bySeq = new Map();
-  for (const line of lines) if (line.seq != null) bySeq.set(line.seq, line);
+
+  const status = el("p", "chat-status hidden");
+  status.id = "lobby-chat-status";
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  col.appendChild(status);
+  view.status = status;
 
   const scroller = el("div", "online-chat");
   scroller.id = "lobby-chat";
-  // role=log 表示「日志」，但 aria-live 不挂在整块列表上：轮询会重建节点，
-  // 挂在这里每次重绘都会把全部消息重播一遍。新消息数走下面独立的 live region。
   scroller.setAttribute("role", "log");
   scroller.setAttribute("aria-label", "大厅聊天记录");
   scroller.tabIndex = 0;
+  view.scroller = scroller;
+  // 滚动锚点只绑一次：面板跨轮询复用，不能在每次重绘时叠加监听。
+  scroller.addEventListener("scroll", () => {
+    const distance = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
+    ONLINE.lobbyScroll = { top: scroller.scrollTop, atBottom: distance <= 24 };
+    if (ONLINE.lobbyScroll.atBottom) ONLINE.lobbyNewCount = 0;
+    updateChatJump();
+  }, { passive: true });
+
   const live = el("p", "chat-live sr-only");
   live.id = "lobby-chat-live";
   live.setAttribute("aria-live", "polite");
   live.setAttribute("aria-atomic", "true");
-
-  const maxSeq = lines.reduce((max, line) => (Number.isInteger(line.seq) ? Math.max(max, line.seq) : max), 0);
-  const seen = ONLINE.lobbySeenSeq;
-  const unseen = seen > 0
-    ? lines.filter((line) => Number.isInteger(line.seq) && line.seq > seen).length
-    : 0;
-  if (unseen && !ONLINE.lobbyScroll.atBottom) {
-    ONLINE.lobbyNewCount += unseen;
-    // 贴底阅读时新消息已经出现在眼前，不再播报。
-    live.textContent = unseen === 1 ? "有 1 条新消息" : `有 ${unseen} 条新消息`;
-  } else if (ONLINE.lobbyScroll.atBottom) {
-    ONLINE.lobbyNewCount = 0;
-  }
-  let prev = null;
-  let dayKey = "";
-  for (const line of lines) {
-    // 跨天插一条日期分隔，并把分组断开：昨天的最后一句不和今天的第一句连写。
-    const day = chatDayInfo(line.ts);
-    if (day && day.key !== dayKey) {
-      dayKey = day.key;
-      prev = null;
-      scroller.appendChild(el("div", "chat-day", day.label));
-    }
-    const grouped = prev && prev.uid === line.uid && line.uid
-      && (!line.ts || !prev.ts || Math.abs(line.ts - prev.ts) <= CHAT_GROUP_WINDOW_MS / 1000);
-    const row = lobbyLine(line, {
-      people,
-      bySeq,
-      interactive: true,
-      isNew: seen > 0 && Number.isInteger(line.seq) && line.seq > seen,
-    });
-    if (grouped) row.classList.add("is-grouped");
-    scroller.appendChild(row);
-    prev = line;
-  }
-  if (!lines.length) scroller.appendChild(el("p", "online-empty", "大厅还没人说话，打个招呼吧"));
-  ONLINE.lobbySeenSeq = Math.max(seen, maxSeq);
+  view.live = live;
 
   const wrap = el("div", "chat-scroll-wrap");
   wrap.appendChild(scroller);
   wrap.appendChild(live);
+
+  const gap = el("p", "chat-gap hidden");
+  gap.id = "lobby-chat-gap";
+  gap.setAttribute("role", "status");
+  view.gap = gap;
+  wrap.appendChild(gap);
+
   const jump = el("button", "chat-jump hidden");
   jump.type = "button";
   jump.setAttribute("aria-label", "回到最新消息");
@@ -986,10 +1035,278 @@ function lobbyChatColumn(events) {
     updateChatJump();
   });
   wrap.appendChild(jump);
+  view.jump = jump;
   col.appendChild(wrap);
 
-  col.appendChild(lobbyComposer());
+  col.appendChild(buildLobbyChatComposer(view));
+  renderLobbyChatHistory(view);
   return col;
+}
+
+function buildLobbyChatComposer(view) {
+  const wrap = el("div", "online-compose lobby-compose");
+  view.replyBar = el("div", "compose-attach reply-attach hidden");
+  view.mentionBar = el("div", "compose-attach mention-attach hidden");
+  wrap.appendChild(view.replyBar);
+  wrap.appendChild(view.mentionBar);
+
+  const row = el("div", "compose-row");
+  const input = el("input", "compose-input");
+  input.type = "text";
+  input.maxLength = 280;
+  input.placeholder = "在大厅说一句，输入 @ 可提到在线玩家";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.setAttribute("aria-label", "在大厅说一句");
+  input.addEventListener("keydown", (e) => onComposerKey(e, input));
+  input.setAttribute("aria-autocomplete", "list");
+  input.setAttribute("aria-controls", "mention-pop");
+  input.addEventListener("input", () => {
+    ++lobbyComposeRevision;
+    ONLINE.lobbyDraft = input.value;
+    onComposerInput(input);
+  });
+  input.addEventListener("blur", () => {
+    const open = ONLINE.lobbyMention;
+    setTimeout(() => { if (ONLINE.lobbyMention === open) closeMentionPop(); }, 120);
+  });
+  const send = el("button", "btn primary sm", "发送");
+  send.type = "button";
+  send.addEventListener("click", () => sendLobbyChat(input));
+  row.appendChild(input);
+  row.appendChild(send);
+  wrap.appendChild(row);
+  view.input = input;
+  view.send = send;
+  return wrap;
+}
+
+/** 引用/@ 条与输入框状态：面板不重建，靠这里就地同步。 */
+function syncLobbyChatComposer(view = ONLINE.lobbyChat) {
+  if (!view || !view.input) return;
+  const disabled = !ONLINE.data || !ONLINE.data.writable;
+  view.input.disabled = disabled;
+  view.send.disabled = disabled;
+  if (document.activeElement !== view.input) view.input.value = ONLINE.lobbyDraft || "";
+
+  view.replyBar.textContent = "";
+  view.replyBar.classList.toggle("hidden", !ONLINE.lobbyReply);
+  if (ONLINE.lobbyReply) {
+    view.replyBar.appendChild(el("span", "attach-label", "引用"));
+    view.replyBar.appendChild(el("span", "attach-text", ONLINE.lobbyReply.excerpt || "这条消息"));
+    const clear = el("button", "attach-clear", "×");
+    clear.type = "button";
+    clear.setAttribute("aria-label", "取消引用");
+    clear.addEventListener("click", () => {
+      ++lobbyComposeRevision;
+      ONLINE.lobbyReply = null;
+      syncLobbyChatComposer(view);
+      renderOnline();
+    });
+    view.replyBar.appendChild(clear);
+  }
+
+  view.mentionBar.textContent = "";
+  view.mentionBar.classList.toggle("hidden", !ONLINE.lobbyMentions.length);
+  if (ONLINE.lobbyMentions.length) {
+    const collisionNames = sharedDisplayNames(lobbyPeople());
+    for (const m of ONLINE.lobbyMentions) {
+      const label = personLabel({ display: m.display, identity_id: m.identity_id }, collisionNames);
+      const chip = el("span", "mention-chip", `@${label || shortUid(m.identity_id)}`);
+      chip.dataset.uid = m.identity_id;
+      const clear = el("button", "attach-clear", "×");
+      clear.type = "button";
+      clear.setAttribute("aria-label", `移除 @${m.display || ""}`);
+      clear.addEventListener("click", () => {
+        ++lobbyComposeRevision;
+        ONLINE.lobbyMentions = ONLINE.lobbyMentions.filter((item) => item.identity_id !== m.identity_id);
+        syncLobbyChatComposer(view);
+        renderOnline();
+      });
+      chip.appendChild(clear);
+      view.mentionBar.appendChild(chip);
+    }
+  }
+}
+
+function setLobbyChatStatus(view, state) {
+  if (!view || !view.status) return;
+  const text = state === "loading" ? "正在同步大厅聊天…"
+    : state === "connecting" ? "正在连接聊天…"
+      : state === "retrying" ? "聊天连接断开，正在重连…"
+        : state === "error" ? "聊天连接出错，正在重试…"
+          : "";
+  view.status.textContent = text;
+  view.status.classList.toggle("hidden", !text);
+}
+
+function setLobbyChatGap(view, info) {
+  ONLINE.lobbyChatGap = info || null;
+  if (!view || !view.gap) return;
+  const gap = info && info.gap === true;
+  view.gap.textContent = "";
+  view.gap.classList.toggle("hidden", !gap);
+  if (!gap) return;
+  view.gap.appendChild(document.createTextNode(info.exhausted
+    ? "有消息可能没接上。"
+    : `有消息可能没接上，正在重试（还剩 ${info.remaining} 次）。`));
+  if (!info.exhausted) return;
+  const retry = el("button", "btn ghost sm chat-gap-retry", "重新同步");
+  retry.type = "button";
+  retry.addEventListener("click", () => restartLobbyChat());
+  view.gap.appendChild(retry);
+}
+
+function startLobbyChatLink() {
+  if (!ONLINE.data || !ONLINE.data.connected) return;
+  if (ONLINE.lobbyChatLink) return;
+  const view = ensureLobbyChatView();
+  const link = createChatLink({
+    loadHistory: () => chatHistoryRequest("lobby", ""),
+    wsUrl: (cursor) => chatWsUrl("lobby", "", cursor),
+    onHistory: (data) => {
+      if (!data || !Array.isArray(data.lines)) return;
+      view.store.setHistory(data.lines);
+      ONLINE.lobbyChatWindow = data.window || 0;
+      setLobbyChatGap(view, null);
+      renderLobbyChatHistory(view);
+    },
+    onLine: (line) => {
+      const result = view.store.appendLive(line);
+      applyLobbyChatDelta(view, result);
+    },
+    onStatus: (state) => setLobbyChatStatus(view, state),
+    onGap: (info) => setLobbyChatGap(view, info),
+  });
+  ONLINE.lobbyChatLink = link;
+  link.start();
+}
+
+function stopLobbyChatLink() {
+  if (!ONLINE.lobbyChatLink) return;
+  ONLINE.lobbyChatLink.stop();
+  ONLINE.lobbyChatLink = null;
+}
+
+function restartLobbyChat() {
+  stopLobbyChatLink();
+  const view = ONLINE.lobbyChat;
+  if (view) {
+    view.store.reset();
+    renderLobbyChatHistory(view);
+    setLobbyChatGap(view, null);
+  }
+  startLobbyChatLink();
+}
+
+function emptyLobbyChatNode() {
+  return el("p", "online-empty", LOBBY_EMPTY_TEXT);
+}
+
+function renderLobbyChatHistory(view) {
+  const scroller = view.scroller;
+  scroller.textContent = "";
+  view.nodes.clear();
+  view.last = null;
+  view.dayKey = "";
+  const lines = view.store.lines();
+  for (const line of lines) appendLobbyChatLine(view, line, { fresh: false });
+  view.empty = lines.length ? null : emptyLobbyChatNode();
+  if (view.empty) scroller.appendChild(view.empty);
+  // 首载按阅读锚点落位：贴底读最新，向上翻着保持原位。
+  scroller.scrollTop = ONLINE.lobbyScroll.atBottom ? scroller.scrollHeight : ONLINE.lobbyScroll.top;
+  updateChatJump();
+}
+
+/** 按 store 的权威顺序找这一行该插在哪个已存在节点之前；末尾/找不到返回 null。 */
+function chatLineBeforeNode(view, line) {
+  const lines = view.store.lines();
+  const at = lines.findIndex((item) => item.key === line.key);
+  if (at < 0) return null;
+  for (let i = at + 1; i < lines.length; i += 1) {
+    const node = view.nodes.get(lines[i].key);
+    if (node && node.isConnected) return node;
+  }
+  return null;
+}
+
+function appendLobbyChatLine(view, line, { fresh = false, before = null } = {}) {
+  if (view.empty) {
+    view.empty.remove();
+    view.empty = null;
+  }
+  const scroller = view.scroller;
+  const atEnd = !before;
+  if (!line.pending && atEnd) {
+    const day = chatDayInfo(line.ts);
+    if (day && day.key !== view.dayKey) {
+      view.dayKey = day.key;
+      view.last = null;
+      const marker = el("div", "chat-day", day.label);
+      scroller.appendChild(marker);
+    }
+  }
+  const grouped = atEnd && !line.pending && view.last && view.last.uid === line.uid && line.uid
+    && line.ts && view.last.ts && Math.abs(line.ts - view.last.ts) <= CHAT_GROUP_WINDOW_MS;
+  const row = lobbyLine(line, { people: lobbyPeople(), interactive: true, isNew: fresh, store: view.store });
+  if (grouped) row.classList.add("is-grouped");
+  if (before) scroller.insertBefore(row, before);
+  else scroller.appendChild(row);
+  view.nodes.set(line.key, row);
+  if (atEnd && !line.pending) {
+    view.last = line;
+  }
+  return row;
+}
+
+function updateLobbyChatLine(view, line) {
+  const old = view.nodes.get(line.key);
+  if (!old) {
+    appendLobbyChatLine(view, line, { fresh: false, before: chatLineBeforeNode(view, line) });
+    return;
+  }
+  const row = lobbyLine(line, { people: lobbyPeople(), interactive: true, isNew: false, store: view.store });
+  // ACK 转正后行可能换了权威顺序：按 store 重新插入，不能原地替换。
+  const before = chatLineBeforeNode(view, line);
+  if (before) view.scroller.insertBefore(row, before);
+  else view.scroller.appendChild(row);
+  old.remove();
+  view.nodes.set(line.key, row);
+}
+
+function removeLobbyChatLine(view, key) {
+  const node = view.nodes.get(key);
+  if (!node) return;
+  node.remove();
+  view.nodes.delete(key);
+  if (!view.nodes.size) {
+    view.empty = emptyLobbyChatNode();
+    view.scroller.appendChild(view.empty);
+  }
+}
+
+/** 实时增量：新行按 store 的权威顺序插入；乐观行始终在尾部按发送顺序排队。 */
+function applyLobbyChatDelta(view, result) {
+  if (!result) return;
+  let added = 0;
+  for (const line of result.added || []) {
+    appendLobbyChatLine(view, line, { fresh: true, before: chatLineBeforeNode(view, line) });
+    added += 1;
+  }
+  for (const line of result.updated || []) updateLobbyChatLine(view, line);
+  for (const key of result.removed || []) removeLobbyChatLine(view, key);
+  if (!added) return;
+  if (ONLINE.lobbyScroll.atBottom) {
+    view.scroller.scrollTop = view.scroller.scrollHeight;
+  } else {
+    ONLINE.lobbyNewCount += added;
+    view.live.textContent = added === 1 ? "有 1 条新消息" : `有 ${added} 条新消息`;
+  }
+  updateChatJump();
+}
+
+function lobbyChatColumn() {
+  return ensureLobbyChatView().col;
 }
 
 function updateChatJump() {
@@ -1204,79 +1521,6 @@ function bindLobbyChatSheet() {
   });
 }
 
-function lobbyComposer() {
-  const wrap = el("div", "online-compose lobby-compose");
-  const disabled = !ONLINE.data || !ONLINE.data.writable;
-
-  if (ONLINE.lobbyReply) {
-    const reply = el("div", "compose-attach reply-attach");
-    reply.appendChild(el("span", "attach-label", "引用"));
-    reply.appendChild(el("span", "attach-text", ONLINE.lobbyReply.excerpt || "这条消息"));
-    const clear = el("button", "attach-clear", "×");
-    clear.type = "button";
-    clear.setAttribute("aria-label", "取消引用");
-    clear.addEventListener("click", () => {
-      ++lobbyComposeRevision;
-      ONLINE.lobbyReply = null;
-      renderOnline();
-    });
-    reply.appendChild(clear);
-    wrap.appendChild(reply);
-  }
-  if (ONLINE.lobbyMentions.length) {
-    const chips = el("div", "compose-attach mention-attach");
-    const collisionNames = sharedDisplayNames(lobbyPeople());
-    for (const m of ONLINE.lobbyMentions) {
-      // chip 与 @ 候选用同一套消歧标签，同名时不会一个带尾号、一个不带。
-      const label = personLabel({ display: m.display, identity_id: m.identity_id }, collisionNames);
-      const chip = el("span", "mention-chip", `@${label || shortUid(m.identity_id)}`);
-      chip.dataset.uid = m.identity_id;
-      const clear = el("button", "attach-clear", "×");
-      clear.type = "button";
-      clear.setAttribute("aria-label", `移除 @${label || ""}`);
-      clear.addEventListener("click", () => {
-        ++lobbyComposeRevision;
-        ONLINE.lobbyMentions = ONLINE.lobbyMentions.filter((item) => item.identity_id !== m.identity_id);
-        renderOnline();
-      });
-      chip.appendChild(clear);
-      chips.appendChild(chip);
-    }
-    wrap.appendChild(chips);
-  }
-
-  const row = el("div", "compose-row");
-  const input = el("input", "compose-input");
-  input.type = "text";
-  input.maxLength = 280;
-  input.placeholder = "在大厅说一句，输入 @ 可提到在线玩家";
-  input.autocomplete = "off";
-  input.spellcheck = false;
-  input.setAttribute("aria-label", "在大厅说一句");
-  input.setAttribute("aria-autocomplete", "list");
-  input.setAttribute("aria-controls", "mention-pop");
-  input.disabled = disabled;
-  const send = el("button", "btn primary sm", "发送");
-  send.type = "button";
-  send.disabled = disabled;
-  send.addEventListener("click", () => sendLobbyChat(input));
-  input.addEventListener("keydown", (e) => onComposerKey(e, input));
-  input.addEventListener("input", () => {
-    ++lobbyComposeRevision;
-    ONLINE.lobbyDraft = input.value;
-    onComposerInput(input);
-  });
-  input.value = ONLINE.lobbyDraft || "";
-  input.addEventListener("blur", () => {
-    const open = ONLINE.lobbyMention;
-    setTimeout(() => { if (ONLINE.lobbyMention === open) closeMentionPop(); }, 120);
-  });
-  row.appendChild(input);
-  row.appendChild(send);
-  wrap.appendChild(row);
-  return wrap;
-}
-
 function onComposerKey(e, input) {
   if (ONLINE.lobbyMention) {
     const rows = Array.from(document.querySelectorAll("#mention-pop .mention-item"));
@@ -1306,6 +1550,7 @@ function onComposerKey(e, input) {
   if (e.key === "Backspace" && !input.value && ONLINE.lobbyMentions.length) {
     ++lobbyComposeRevision;
     ONLINE.lobbyMentions = ONLINE.lobbyMentions.slice(0, -1);
+    syncLobbyChatComposer();
     renderOnline();
   }
 }
@@ -1421,6 +1666,7 @@ function pickMention(person, input = document.querySelector("#online-lobby .comp
     input.setSelectionRange(pos, pos);
   }
   closeMentionPop();
+  syncLobbyChatComposer();
   renderOnline();
   const next = document.querySelector("#online-lobby .compose-input");
   if (next) next.focus();
@@ -1492,10 +1738,11 @@ function openChatMenu(row, line, x, y) {
         ++lobbyComposeRevision;
         ONLINE.lobbyReply = {
           msgId: line.msgId,
-          seq: line.seq,
-          excerpt: line.quote ? "" : (line.text || lobbyMediaLabel(line)),
-          display: line.display,
+          // 引用只带 msg_id；这里只是输入区的本地预览，真值以行内摘录为准。
+          excerpt: line.text || lobbyMediaLabel(line),
+          sender: line.sender,
         };
+        syncLobbyChatComposer();
         renderOnline();
         focusLobbyComposer();
       },
@@ -1600,9 +1847,11 @@ function focusLobbyComposer() {
 
 /** 发送大厅聊天：没引用/@ 时载荷与历史逐字节相同；失败把草稿/引用/@ 一起放回。 */
 async function sendLobbyChat(input) {
-  if (input !== document.querySelector("#online-lobby .compose-input")) return;
-  const text = ONLINE.lobbyDraft.trim();
+  const liveInput = document.querySelector("#online-lobby .compose-input");
+  if (liveInput && input !== liveInput) return;
+  const text = String((ONLINE.lobbyDraft || (input && input.value) || "")).trim();
   if (!text || !ONLINE.data || !ONLINE.data.writable) return;
+  // 候选期间离线的人先剔掉，别把可预期的 400 甩给用户。
   const roster = lobbyPeople();
   const online = new Set(roster.map((p) => p.identity_id));
   const dropped = ONLINE.lobbyMentions.filter((m) => !online.has(m.identity_id));
@@ -1616,23 +1865,46 @@ async function sendLobbyChat(input) {
   const mentions = [...picked, ...typed];
   if (dropped.length) toast("有人已离开大厅，已移除对应的 @", "error");
   const quote = ONLINE.lobbyReply;
-  const payload = chatPayload({ text, mentions, quote });
+  const payload = chatPayload({ text, mentions });
+  // 引用只上行 msg_id：目标是否存在由服务端忽略，本地按 msg_id 解析。
+  if (quote && quote.msgId) payload.quote = { msg_id: quote.msgId };
+  const rid = newRid();
+  const view = ONLINE.lobbyChat;
+  const me = ONLINE.data.profiles && ONLINE.data.profiles.human;
+  if (view) {
+    const pending = view.store.send({
+      rid, text, sender: (me && me.display) || "", uid: (me && me.identity_id) || "",
+    });
+    if (pending) {
+      appendLobbyChatLine(view, pending, { fresh: true, before: chatLineBeforeNode(view, pending) });
+      if (ONLINE.lobbyScroll.atBottom) view.scroller.scrollTop = view.scroller.scrollHeight;
+    }
+  }
   const session = onlineSession;
   const revision = ++lobbyComposeRevision;
-  input.value = "";
+  if (input) input.value = "";
   ONLINE.lobbyDraft = "";
   ONLINE.lobbyReply = null;
   ONLINE.lobbyMentions = [];
   closeMentionPop();
   closeChatMenu();
+  syncLobbyChatComposer(view);
   renderOnline();
-  const result = await onlineCommand(ONLINE_COMMAND.lobbyChat, { payload });
-  if (!result.ok && session === onlineSession && revision === lobbyComposeRevision) {
+  const result = await onlineCommand(ONLINE_COMMAND.lobbyChat, { payload, rid });
+  if (result.ok && !(result.data && result.data.applied === false)) {
+    const msgId = ackMsgId(result.data, rid);
+    if (view && msgId) applyLobbyChatDelta(view, view.store.ack(rid, msgId));
+    return;
+  }
+  if (view) applyLobbyChatDelta(view, view.store.fail(rid));
+  if (session === onlineSession && revision === lobbyComposeRevision) {
     // 输入框可能已被轮询换掉：只恢复当前会话中尚未被编辑的草稿。
     ONLINE.lobbyDraft = text;
     ONLINE.lobbyReply = quote;
     // 失败只恢复选择器挑出来的 @；手打的 @ 仍在正文里，不额外变 chip。
     ONLINE.lobbyMentions = picked;
+    restoreComposerText("#online-lobby", text);
+    syncLobbyChatComposer(view);
     renderOnline();
   }
 }
@@ -1780,9 +2052,11 @@ function renderLobbyBlocks(slot, lobby) {
   slot.textContent = "";
   slot.appendChild(rosterBlock(lobby.roster));
   slot.appendChild(roomsBlock(lobby));
-  slot.appendChild(lobbyChatColumn(lobby.events));
+  // 聊天列是常驻节点：轮询只把它挂回去，消息区由 WS 增量维护，不整块重画。
+  slot.appendChild(lobbyChatColumn());
   // 重绘出来的节点是新的：把「放大」状态和面板高度补回去。
   applyLobbyChatSheet();
+  startLobbyChatLink();
   syncOnlineTab();
 }
 
@@ -1841,6 +2115,7 @@ function mentionFromRoster(person) {
     input.value = `${input.value}${prefix}@${person.display} `;
     ONLINE.lobbyDraft = input.value;
   }
+  syncLobbyChatComposer();
   renderOnline();
   focusLobbyComposer();
 }
@@ -1909,7 +2184,7 @@ function roomCard(card) {
   box.appendChild(main);
 
   const actions = el("div", "room-actions");
-  // 本安装已在这桌占席：另一身份（人类/AI）的加入入口收起，只保留对应入口。
+// 本安装已在这桌占席：另一身份（人类/AI）的加入入口收起，只保留对应入口。
   // AI 在席不等于「不能加入」：本方玩家走「加入游戏」订阅同一席，不占第二席。
   const conflict = seatedConflict(card.id);
   const paired = pairedAgentRoom(card.id);
@@ -1918,7 +2193,7 @@ function roomCard(card) {
     chip.title = seatedConflictNote(conflict);
     meta.appendChild(chip);
   }
-  const pairedLive = paired && ["waiting", "starting", "playing"].includes(card.status);
+const pairedLive = paired && ["waiting", "starting", "playing"].includes(card.status);
   if (playable && pairedLive && !ONLINE.data.room && !ONLINE.data.spectatorRoom) {
     actions.appendChild(roomAction("加入游戏", "primary", `online-paired-join-${card.id}`,
       () => joinPairedRoom(card.id), { disabled: ONLINE.pairedJoinRoom === card.id }));
@@ -2256,12 +2531,16 @@ function renderHall() {
   if (!data || !data.connected) {
     hall.classList.add("hidden");
     ONLINE.hallView = "";
+    // 聊天链接连的是本机插件，不随大厅服务器的 connected 状态停：断线期间
+    // 它自己退避重试，回来时不必等下一帧重建才恢复。
     disposeLobbyMedia();
     return;
   }
   if (!lobby && !shown) {
     hall.classList.add("hidden");
     removeRoomShell();
+    stopLobbyChatLink();
+    teardownRoomChat();
     ONLINE.roomFrame = "";
     ONLINE.hallView = "";
     disposeLobbyMedia();
@@ -2276,6 +2555,7 @@ function renderHall() {
     // 房间/观战接管时大厅列被清空：放大态和 body 上的遮罩要一起收掉，
     // 否则房间视图会被半透明遮罩盖住，回大厅还会自动重新展开。
     closeLobbyChatSheet();
+    stopLobbyChatLink();
   }
 
   const title = $("hall-title");
@@ -2322,6 +2602,7 @@ function renderHall() {
   // 房间/观战分支会给大厅列加 hidden；回大厅必须摘掉，否则只剩一栏抬头、
   // 三列全被 display:none 吞掉（表现为“退出房间后大厅空白”）。
   lobbySlot.classList.remove("hidden");
+  teardownRoomChat();
   renderLobbyBlocks(lobbySlot, lobby);
 }
 
@@ -2803,10 +3084,13 @@ function buildRoomShell({ slot, room, watch }) {
   side.appendChild(chatHost);
   // 聊天回填入口（服务端实时投影只带最近一段）：与记录面板的分页同一节奏。
   const chatFoot = el("div", "chat-foot");
-  const chatMore = el("button", "btn ghost sm chat-more", "载入更早的聊天");
-  chatMore.type = "button";
-  chatMore.id = "online-chat-history";
-  chatFoot.appendChild(chatMore);
+  const chatStatus = el("span", "chat-status hidden");
+  chatStatus.setAttribute("role", "status");
+  const chatRetry = el("button", "btn ghost sm chat-more hidden", "重新同步");
+  chatRetry.type = "button";
+  chatRetry.id = "online-chat-retry";
+  chatFoot.appendChild(chatStatus);
+  chatFoot.appendChild(chatRetry);
 
   rootEl.appendChild(stage);
   rootEl.appendChild(side);
@@ -2833,7 +3117,8 @@ function buildRoomShell({ slot, room, watch }) {
     logFoot,
     chatHost,
     chatFoot,
-    chatMore,
+    chatStatus,
+    chatRetry,
     chat: null,
     renderer: null,
     boardTries: 0,
@@ -2877,9 +3162,9 @@ function buildRoomShell({ slot, room, watch }) {
     const current = boardRoom();
     if (current) loadMoveHistory(current);
   });
-  chatMore.addEventListener("click", () => {
+  chatRetry.addEventListener("click", () => {
     const current = boardRoom();
-    if (current) loadChatHistory(current);
+    if (current) restartRoomChat(shell, current);
   });
 
   shell.chat = createChatPanel({
@@ -2891,26 +3176,41 @@ function buildRoomShell({ slot, room, watch }) {
     getAgentName: () => agentName(),
     // 失败时面板自己给内联提示；命令层已经 toast 过，不再重复。
     onError: null,
+    ordered: true,
+    // 实时尾按权威 msg_id 排序；乐观行（rid:）永远垫底。
+    orderKey: (m) => (String(m.id).startsWith("rid:") ? null : m.id),
+    optimisticId: () => `rid:${newRid()}`,
     transport: {
       async load() {
-        return { enabled: roomChatEnabled(shell.room), messages: roomChatMessages(shell.room) };
+        // 历史由 WS 链接首载（见 startRoomChatLink），面板这里只负责渲染。
+        return { enabled: roomChatEnabled(shell.room), messages: [] };
       },
-      async send(text) {
+      async send(text, { optimisticId = "" } = {}) {
         const current = shell.room;
+        const entry = roomChatEntry(current.id);
+        const rid = String(optimisticId).replace(/^rid:/, "") || newRid();
         const result = await onlineCommand(ONLINE_COMMAND.roomChat, {
           room: current.id,
           payload: { text },
+          rid,
         });
-        if (!result.ok) throw new Error(ONLINE.lastCommandError || "消息没发出去，请重试");
-        // 命令响应已经应用了新帧：把这条回显按权威字段交回面板（按 id 去重）。
-        const rows = roomChatRows(shell.room, {
-          history: ONLINE.historyRoom === shell.room.id ? ONLINE.historyEvents : [],
-        });
-        const last = rows[rows.length - 1] || null;
-        const mine = last && String(last.text || "").trim() === text
-          ? chatMessages([last], { myId: myIdentityId() })[0] || null
-          : null;
-        return { message: mine };
+        if (!result.ok || (result.data && result.data.applied === false)) {
+          throw new Error(ONLINE.lastCommandError || "消息没发出去，请重试");
+        }
+        const msgId = ackMsgId(result.data, rid);
+        if (!msgId || ONLINE.roomChat !== entry) return { replaceId: optimisticId };
+        const me = ONLINE.data.profiles && ONLINE.data.profiles.human;
+        const line = {
+          key: `msg:${msgId}`, id: msgId, msg_id: msgId, role: "player",
+          sender: (me && me.display) || "", uid: (me && me.identity_id) || "",
+          text, ts: Date.now(), mine: true,
+        };
+        // The archive or a live echo may have won the race with the ACK.
+        if (entry.store.byId(msgId)) return { replaceId: optimisticId };
+        const { added } = entry.store.appendLive(line);
+        const accepted = added[0];
+        return { message: accepted && entry.store.byId(msgId) === accepted
+          ? chatLineMessage(accepted, entry.index) : null, replaceId: optimisticId };
       },
     },
     media: createRoomChatMedia({
@@ -3010,33 +3310,85 @@ function syncNoticeLine(shell, room) {
   node.className = next.className;
 }
 
-/** 聊天：面板本身常驻，只把权威新行喂进去（不重绘整表、不动阅读位置）。 */
-function syncRoomChat(shell, room) {
-  const panel = shell.chat;
-  if (!panel) return;
-  panel.setEnabled(roomChatEnabled(room));
-  const rows = roomChatRows(room, {
-    history: ONLINE.historyRoom === room.id ? ONLINE.historyEvents : [],
-  });
-  panel.sync(chatMessages(rows, { myId: myIdentityId() }));
-  syncChatFoot(shell, room);
-  // 服务端明说这段聊天被截断过：进房后自动回填一次（不反复重试）。
-  if (room.chatTruncated && !ONLINE.historyTried.has(room.id) && ONLINE.data.writable) {
-    ONLINE.historyTried.add(room.id);
-    setTimeout(() => loadChatHistory(room), 0);
-  }
+/** 房间聊天状态：面板常驻，链接按 room id 常驻；切房/离开时整体收掉。 */
+function roomChatEntry(roomId) {
+  if (ONLINE.roomChat && ONLINE.roomChat.id === roomId) return ONLINE.roomChat;
+  teardownRoomChat();
+  const store = createChatStore({ scope: "room", mineId: myIdentityId() });
+  ONLINE.roomChat = { id: roomId, link: null, store, index: { get: store.byId } };
+  return ONLINE.roomChat;
 }
 
-/** 玩家和观战者都可回填聊天，包括终局。 */
-function syncChatFoot(shell, room) {
-  const more = shell.chatMore;
-  if (!more) return;
-  const readable = !!(ONLINE.data && ONLINE.data.writable);
-  more.classList.toggle("hidden", !readable);
-  if (!readable) return;
-  const loaded = ONLINE.historyRoom === room.id;
-  more.disabled = ONLINE.historyBusy || loaded;
-  more.textContent = ONLINE.historyBusy ? "载入中…" : loaded ? "已载入完整记录" : "载入更早的聊天";
+function teardownRoomChat() {
+  stopRoomChatLink();
+  ONLINE.roomChat = null;
+}
+
+function stopRoomChatLink() {
+  if (!ONLINE.roomChat || !ONLINE.roomChat.link) return;
+  ONLINE.roomChat.link.stop();
+  ONLINE.roomChat.link = null;
+}
+
+function setRoomChatStatus(shell, text) {
+  if (!shell || !shell.chatStatus) return;
+  shell.chatStatus.textContent = text || "";
+  shell.chatStatus.classList.toggle("hidden", !text);
+}
+
+function setRoomChatGap(shell, info) {
+  if (!shell || !shell.chatRetry) return;
+  const gap = !!(info && info.gap);
+  shell.chatRetry.classList.toggle("hidden", !gap || !info.exhausted);
+  shell.chatRetry.disabled = !gap || !info.exhausted;
+}
+
+function startRoomChatLink(shell, room) {
+  const entry = roomChatEntry(room.id);
+  if (entry.link) return;
+  const link = createChatLink({
+    loadHistory: () => chatHistoryRequest("room", room.id),
+    wsUrl: (cursor) => chatWsUrl("room", room.id, cursor),
+    onHistory: (data) => {
+      if (!data || !Array.isArray(data.lines)) return;
+      entry.store.setHistory(data.lines);
+      const { history, tail } = entry.store.state();
+      const messages = (rows) => rows.map((line) => chatLineMessage(line, entry.index)).filter(Boolean);
+      shell.chat.replaceAll(messages(history), { liveTail: messages(tail) });
+      setRoomChatGap(shell, null);
+      setRoomChatStatus(shell, "");
+    },
+    onLine: (line) => {
+      const { added, updated } = entry.store.appendLive(line);
+      const accepted = added[0] || updated[0];
+      if (!accepted || entry.store.byId(accepted.msgId) !== accepted) return;
+      const message = chatLineMessage(accepted, entry.index);
+      if (message) shell.chat.sync([message]);
+    },
+    onStatus: (state) => {
+      setRoomChatStatus(shell, state === "loading" ? "正在同步房间聊天…"
+        : state === "connecting" ? "正在连接聊天…"
+          : state === "retrying" ? "聊天连接断开，正在重连…"
+            : state === "error" ? "聊天连接出错，正在重试…" : "");
+      if (state === "loading") setRoomChatGap(shell, null);
+    },
+    onGap: (info) => {
+      setRoomChatGap(shell, info);
+      if (info && info.gap) {
+        setRoomChatStatus(shell, info.exhausted
+          ? "有消息可能没接上。"
+          : `有消息可能没接上，正在重试（还剩 ${info.remaining} 次）。`);
+      }
+    },
+  });
+  entry.link = link;
+  link.start();
+}
+
+function restartRoomChat(shell, room) {
+  stopRoomChatLink();
+  setRoomChatGap(shell, null);
+  startRoomChatLink(shell, room);
 }
 
 /**
@@ -3064,12 +3416,13 @@ function roomChatEnabled(room) {
   return room.viewerRole === "player";
 }
 
-/** 房间聊天行（权威投影 + 回填页）。 */
-function roomChatMessages(room) {
-  const rows = roomChatRows(room, {
-    history: ONLINE.historyRoom === room.id ? ONLINE.historyEvents : [],
-  });
-  return chatMessages(rows, { myId: myIdentityId() });
+/** 聊天：面板本身常驻；链接负责首载历史与实时增量。 */
+function syncRoomChat(shell, room) {
+  const panel = shell.chat;
+  if (!panel) return;
+  panel.setEnabled(roomChatEnabled(room));
+  if (ONLINE.roomChat && ONLINE.roomChat.id !== room.id) teardownRoomChat();
+  startRoomChatLink(shell, room);
 }
 
 /** 记录面板底部的分页状态：能不能继续拉、拉到哪了。 */
@@ -3397,10 +3750,9 @@ function roomUiKey(room) {
     ONLINE.readyBusy ? "rb" : "", ONLINE.startBusy ? "sb" : "", ONLINE.agentBusy ? "ab" : "",
     ONLINE.agentInvited === room.id ? "inv" : "", ONLINE.delegateBusy ? "db" : "",
     ONLINE.seatTransferBusy ? "st" : "",
-    ONLINE.takeoverBusy ? "tb" : "", ONLINE.historyBusy ? "hb" : "",
+    ONLINE.takeoverBusy ? "tb" : "",
     ONLINE.moveBusy ? "mb" : "", ONLINE.logBusy ? "lb" : "",
     ONLINE.resignArmed === room.id ? "armed" : "", capability("resign") ? "res" : "",
-    ONLINE.historyRoom === room.id ? "hist" : "",
     ONLINE.moveRoom === room.id ? `mv${ONLINE.moveRows.length}:${ONLINE.moveTruncated ? 1 : 0}` : "mv0",
     ONLINE.moveDenied === room.id ? "mvdeny" : "",
     ONLINE.data && ONLINE.data.agentRoom ? ONLINE.data.agentRoom.status : "",
@@ -3418,6 +3770,7 @@ function removeRoomShell() {
   } catch {
     /* 销毁失败不影响换房 */
   }
+  teardownRoomChat();
   if (shell.root && shell.root.parentNode) shell.root.parentNode.removeChild(shell.root);
 }
 
@@ -3442,14 +3795,9 @@ function renderRoom(slot, room) {
   }
   ONLINE.roomFrame = uiKey;
 
-  // 换了房间就丢掉上一间的「已邀请/错误/回填」残留
+  // 换了房间就丢掉上一间的「已邀请/错误」残留
   if (ONLINE.agentInvited && ONLINE.agentInvited !== room.id) ONLINE.agentInvited = "";
-  if (ONLINE.historyRoom && ONLINE.historyRoom !== room.id) {
-    ONLINE.historyRoom = "";
-    ONLINE.historyEvents = [];
-  }
   if (!room.id) ONLINE.roomError = "";
-  if (ONLINE.chatRoomId !== room.id) ONLINE.chatRoomId = room.id;
   if (ONLINE.moveRoom !== room.id) resetMoveLog(room.id);
 
   const seated = agentSeated(room);
@@ -3491,6 +3839,7 @@ function resetMoveLog(roomId = "") {
 function ensureMoveLog(room) {
   if (!room || !room.id) return;
   if (ONLINE.moveRoom !== room.id) resetMoveLog(room.id);
+  // 观战与玩家同一条读权（服务端 room_moves_history 允许 admitted spectator）。
   if (!room.view) return; // 还没开局：没有走子可记
   if (!(ONLINE.data && ONLINE.data.writable)) return;
   if (ONLINE.logBusy || !capability("moves")) return;
@@ -3590,6 +3939,7 @@ async function loadMoveHistory(room, { auto = false, version = null } = {}) {
       markUnsupported("moves");
       ONLINE.moveRetryAt = 0;
     } else if (status === 403 || status === 409) {
+      // 观战席与玩家使用同一条自动补拉路径（服务端允许 admitted spectator 读取）。
       // 观战/无权/回合态拒绝：只影响这一间房，不封全局能力（换房当玩家仍可拉）。
       ONLINE.moveDenied = room.id;
       ONLINE.moveRetryAt = 0;
@@ -3751,8 +4101,6 @@ function ownsAiSeat(room) {
   return !!(row && row.person && row.person.identity_id === agent.identity_id);
 }
 
-/* ---------------- 动作 ---------------- */
-
 /** 建房：room.create 只带 kind，房间可见性用服务端默认（public）。 */
 async function createOnlineRoom(kind) {
   const pick = String(kind || "").trim();
@@ -3804,7 +4152,6 @@ async function joinOnlineRoom(roomId) {
   }
 }
 
-/** 观战：spectate.subscribe 后使用独立的 spectator_room。 */
 /**
  * 加入本机 AI 正在坐的同一席（订阅本安装的 driver 视图）。
  * 这不是接管：席位仍属 AI，`chair_epoch` 与执子状态都不变；也不发占席写命令。
@@ -4093,44 +4440,6 @@ async function takeOverAgentSeat(room) {
 }
 
 /**
- * 聊天回填：`room.chat.history {since:0}`。
- * 服务端的实时投影只带最近一段；这里显式拉完整记录并替换当前聊天页
- * （事件按 seq 去重由服务端保证，前端只做展示）。
- */
-async function loadChatHistory(room) {
-  const current = boardRoom();
-  if (ONLINE.historyBusy || !ONLINE.data?.writable || !room.id || current?.id !== room.id) return;
-  ONLINE.historyBusy = true;
-  ONLINE.roomError = "";
-  renderOnline();
-  try {
-    const page = await hostApi("/online/command", {
-      method: "POST",
-      body: commandFrame({
-        type: ONLINE_COMMAND.roomChatHistory,
-        room: room.id,
-        payload: { since: 0 },
-        rid: newRid(),
-      }),
-    });
-    const events = normalizeEvents(page && page.events);
-    if (events.length && boardRoom()?.id === room.id) {
-      // 回填页与实时投影合并展示（不替换实时投影：轮询后新消息还在）
-      ONLINE.historyRoom = room.id;
-      ONLINE.historyEvents = mergeChatEvents(events, boardRoom().chat);
-      toast("已载入更早的聊天", "ok");
-    } else {
-      ONLINE.roomError = "服务端没有更早的聊天记录";
-    }
-  } catch (err) {
-    ONLINE.roomError = onlineErrorText(err);
-  } finally {
-    ONLINE.historyBusy = false;
-    renderOnline();
-  }
-}
-
-/**
  * 邀请 AI 入席：POST /online/agent/join {}（宿主鉴权 + 只读部署会被服务端拦）。
  * 后端是「发出后异步入席」，返回的 state 可能还没包含座位，所以成功后短轮询几次。
  */
@@ -4234,16 +4543,20 @@ function captureLobbyScroll() {
 function restoreLobbyScroll() {
   const box = document.querySelector("#online-lobby #lobby-chat");
   if (!box) return;
+  // 滚动监听在列创建时只绑一次（面板跨轮询复用），这里只还原阅读锚点。
   if (ONLINE.lobbyScroll.atBottom) box.scrollTop = box.scrollHeight;
   else box.scrollTop = ONLINE.lobbyScroll.top;
-  box.addEventListener("scroll", () => {
-    const distance = box.scrollHeight - box.clientHeight - box.scrollTop;
-    const atBottom = distance <= 24;
-    ONLINE.lobbyScroll = { top: box.scrollTop, atBottom };
-    if (atBottom) ONLINE.lobbyNewCount = 0;
-    // 每次滚动都同步一次「回到最新」入口：离开底部就出现，贴底就收起。
-    updateChatJump();
-  }, { passive: true });
+}
+
+/** 失败回填：先写进当前视图里的活输入框，再重绘（只补空输入框）。 */
+function restoreComposerText(scope, text) {
+  const input = document.querySelector(`${scope} .online-compose input`);
+  if (!input || input.disabled || input.value) return;
+  input.value = text;
+  if (document.activeElement === input) {
+    const end = text.length;
+    try { input.setSelectionRange(end, end); } catch { /* 老浏览器忽略 */ }
+  }
 }
 
 /* ---------------- 渲染：在线卡 ---------------- */
@@ -4435,7 +4748,7 @@ function renderOnline() {
 
 /* ---------------- 命令 ---------------- */
 
-async function onlineCommand(type, { room = "", payload } = {}) {
+async function onlineCommand(type, { room = "", payload, rid = "" } = {}) {
   if (!ONLINE.data || !ONLINE.data.writable) {
     toast(errorCopy("online_read_only"), "error");
     return { ok: false };
@@ -4444,7 +4757,7 @@ async function onlineCommand(type, { room = "", payload } = {}) {
   try {
     const data = await hostApi("/online/command", {
       method: "POST",
-      body: commandFrame({ type, room, payload, rid: newRid() }),
+      body: commandFrame({ type, room, payload, rid: rid || newRid() }),
     });
     if (session !== onlineSession) return { ok: false };
     ONLINE.roomError = "";
@@ -4452,9 +4765,13 @@ async function onlineCommand(type, { room = "", payload } = {}) {
     // 命令响应比任何在途 GET 都新：占一个更大的号，旧 GET 回来时会被丢弃。
     onlineLastCmdSeq = ++onlineReqSeq;
     // Commands may return a non-state result (e.g. lobby chat ack): only a
-    // state-shaped reply is adopted; otherwise refresh from GET /online.
+    // state-shaped reply is adopted; a chat ACK is complete on its own and
+    // must not trigger an extra GET /online.
     const looksLikeState = data && typeof data === "object"
       && ["configured", "connected", "lobby", "profiles", "room"].some((key) => key in data);
+    // 真实聊天 ACK 是 `{applied, msg_id, seq/chat_seq}`，不带 rid；用 applied+msg_id
+    // 认它，别因缺 rid 把一次完整回执当成未知结果再 GET。
+    const ackShaped = data && typeof data === "object" && "applied" in data && "msg_id" in data;
     if (looksLikeState) {
       const next = adoptOnline(data);
       ONLINE.lastApplied = next && next.room
@@ -4462,7 +4779,7 @@ async function onlineCommand(type, { room = "", payload } = {}) {
         : null;
       ONLINE.state = resolveState(ONLINE.data, "ok");
       renderOnline();
-    } else {
+    } else if (!ackShaped) {
       await loadOnline({ quiet: true });
       if (session !== onlineSession) return { ok: false };
     }

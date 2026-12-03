@@ -303,6 +303,27 @@ test("座位卡片：代下 pill 只在本方人类座位、且未终局时出�
   assert.equal(findClass(seatsHost, "delegate-pill").length, 0);
 }));
 
+test("座位卡片：本人让 AI 代下时卡面画 AI 且不挂「你」，停掉后「你」回来", () => withDom(() => {
+  const { renderer, seatsHost } = mount();
+  renderer.seats({
+    kind: "gomoku", me: 0, delegated: true,
+    seats: [{ ...seat({ name: "诺里" }), actingAi: true }, seat({ kind: "ai", name: "对手 AI" })],
+    status: { waitingOn: [0] }, view: { toPlay: 1 },
+  });
+  let cards = byClass(seatsHost, "seat");
+  assert.equal(findClass(cards[0], "you").length, 0, "AI 代下席不再冒充「你」");
+  assert.equal(cards[0].textContent.includes("你"), false);
+  assert.equal(findClass(cards[0], "delegate-pill").length, 1, "代下说明仍保留");
+
+  renderer.seats({
+    kind: "gomoku", me: 0, delegated: false,
+    seats: [{ ...seat({ name: "阿空" }), actingAi: false }, seat({ kind: "ai", name: "对手 AI" })],
+    status: { waitingOn: [0] }, view: { toPlay: 1 },
+  });
+  cards = byClass(seatsHost, "seat");
+  assert.equal(findClass(cards[0], "you").length, 1, "人类执子时「你」照常显示");
+}));
+
 test("座位卡片：牌类两人局用头像 + 剩余张数角标，不再挂第二张头像", () => withDom(() => {
   const { renderer, seatsHost } = mount();
   renderer.seats({

@@ -7,7 +7,7 @@
 | --- | --- | --- |
 | `aeroplane.ts`（规则/视图/bot/文案） | `__init__.py` + `rules.py` + `bot.py` | `GameModule` 契约、纯 JSON state、宽松动作解析、中英文事件与局面文案、确定性 bot |
 | `aeroplane-board.ts`（纯几何） | `board.py` | 15×15 格点、52 环线、四色起飞点/入口/飞线/跑道（前端 JS 独立实现，常量同源） |
-| `engine/test/aeroplane.test.ts` | `tests/test_engine_aeroplane_rules.py` / `test_engine_aeroplane_bot.py` / `tests/golden/engine/aeroplane-*.json` | 逐条翻译 + 跨引擎 digest 对拍 |
+| `engine/test/aeroplane.test.ts` | `rules.py` + `bot.py` | 规则与 bot 逐条翻译 |
 
 ## 状态与投影
 
@@ -48,10 +48,7 @@
 ## 验证
 
 ```bash
-../../.venv/bin/python -m pytest -q tests/test_engine_aeroplane_rules.py tests/test_engine_aeroplane_bot.py
-../../.venv/bin/python -m pytest -q tests/test_engine_golden.py
 ../../.venv/bin/python scripts/engine_sync_check.py --check   # 两仓同步（manifest 需先 --update）
 ```
 
-golden（`aeroplane-race`、`aeroplane-takeoff56`）由上游 TS 引擎在 Node
-（type-stripping）下按同一 seed 与 bot 序列生成，Python 逐步 digest 对拍全部一致。
+本检出没有单独的飞行棋用例模块；规则与 bot 的共享文件由上面的同步校验维护。

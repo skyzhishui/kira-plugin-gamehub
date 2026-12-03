@@ -27,11 +27,8 @@
 在插件根目录用宿主虚拟环境执行：
 
 ```bash
-../../.venv/bin/python -m pytest tests/test_engine_chess_rules.py tests/test_engine_chess_bot.py
-../../.venv/bin/python -m pytest tests/test_engine_chess_module.py
-../../.venv/bin/python -m pytest tests/test_chess_integration.py tests/test_chess_capability.py
 ../../.venv/bin/python -m pytest tests/test_engine_golden.py
 ../../.venv/bin/python scripts/engine_sync_check.py --check
 ```
 
-逐层验证规则 perft 与解析文案、对拍着法（`CHESS_BOT_PARITY=1`）与运行预算、模块接线、主助手/陪练集成、完整棋谱回放和两仓清单。模块接线通过不代表跨仓同步或计时达标。
+回放用例（`chess-fools-mate`、`chess-special-repetition`）逐手校验规则状态 digest 与终局。规则回放通过不代表跨仓同步或计时达标。

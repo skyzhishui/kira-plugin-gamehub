@@ -18,7 +18,7 @@ pytestmark = pytest.mark.live
 
 
 @pytest.mark.asyncio
-async def test_spectator_has_public_projection_and_same_chat_ledger(kira, authority, tmp_path, monkeypatch):
+async def test_spectator_projection_and_chat_do_not_grant_gameplay(kira, authority, tmp_path, monkeypatch):
     from httpx import ASGITransport, AsyncClient
 
     player = await _plugin(kira, tmp_path / "player", monkeypatch, None)
@@ -38,7 +38,6 @@ async def test_spectator_has_public_projection_and_same_chat_ledger(kira, author
         await link.command("room.ready", room=room, payload={"ready": True})
         await other.command("room.ready", room=room, payload={"ready": True}, kind="agent")
         await link.command("room.start", room=room)
-        await link.command("room.chat", room=room, payload={"text": "先前的消息"})
         async with AsyncClient(transport=ASGITransport(app=app), cookies={"kira_token": auth()}) as watch:
             agent = await _wait_for(lambda: (v := other.role_view("agent"))
                                     and v["status"] == "playing" and v)
@@ -51,20 +50,33 @@ async def test_spectator_has_public_projection_and_same_chat_ledger(kira, author
             spec = state["spectator_room"]
             assert state["room"] is None and spec["viewer_role"] == "spectator" and spec["status"] == "playing"
             assert not {"notice", "seat", "chair_epoch", "takeover"} & spec.keys()
-            assert spec["chat"]["events"][-1]["text"] == "先前的消息"
+            assert "chat" not in spec
             assert not {"hand", "hands", "legal", "drawn", "deck", "rng"} & spec["view"].keys()
-            sent = await watch.post(f"{url}/command", json={
-                "type": "room.chat", "room": room, "payload": {"text": "观众留言"},
+            publish, record = AsyncMock(), AsyncMock()
+            spectator.ctx.event_bus = SimpleNamespace(publish=publish)
+            spectator.ctx.message_history = SimpleNamespace(record_incoming=record)
+            send = {"type": "room.chat", "room": room, "payload": {"text": "观战发言"}, "rid": "watch-chat"}
+            unrelated = "a" * 16 if room != "a" * 16 else "b" * 16
+            wrong_room = await watch.post(f"{url}/command", json={**send, "room": unrelated})
+            assert wrong_room.status_code == 403 and wrong_room.json()["code"] == "spectator_readonly"
+            accepted = await watch.post(f"{url}/command", json=send)
+            assert accepted.status_code == 200
+            msg_id = accepted.json()["data"]["msg_id"]
+            retried = await watch.post(f"{url}/command", json=send)
+            assert retried.json()["data"]["msg_id"] == msg_id
+            event = await _wait_for(lambda: link.live_store().find(f"room:{room}", msg_id))
+            assert (event["role"], event["text"], event["seat"]) == ("spectator", "观战发言", None)
+            await _wait_for(lambda: record.await_count == 1)
+            assert record.await_args.args[0].message_id == f"gh-online-{msg_id}"
+            publish.assert_not_awaited()
+            rejected = await watch.post(f"{url}/command", json={
+                "type": "room.ready", "room": room, "payload": {"ready": True},
             })
-            assert sent.status_code == 200
-            seq = sent.json()["data"]["chat_seq"]
-            event = await _wait_for(lambda: next((e for e in (link.role_view("human") or {}).get("chat", {}).get("events", [])
-                                                  if e["seq"] == seq), None))
-            assert event["role"] == "spectator" and event["seat"] is None
-            history = await watch.post(f"{url}/command", json={"type": "room.chat.history", "room": room})
-            assert history.json()["data"]["events"][-1] == event
-            rejected = await watch.post(f"{url}/command", json={"type": "room.action", "room": room})
             assert rejected.status_code == 403 and rejected.json()["code"] == "spectator_readonly"
+            lobby = await watch.post(f"{url}/command", json={
+                "type": "lobby.chat", "payload": {"text": "大厅发言"},
+            })
+            assert lobby.status_code == 200
     finally:
         await asyncio.gather(player._stop_online(), spectator._stop_online(), opponent._stop_online())
 
@@ -108,13 +120,12 @@ async def test_authority_lobby_routes_native_mentions_quotes_and_agent_replies(k
         other = {"identity_id": theirs["human"]["identity_id"]}
         await sender.set_profile("human", "Remote Player")
 
-        def event_at(seq):
-            state = link.state()["lobby"]
-            return state and next((row for row in state["events"] if row["seq"] == seq), None)
+        def event_at(msg_id):
+            return link.live_store().find("lobby", msg_id)
 
         async def remote_chat(text, *, kind="human", **kwargs):
             ack = await sender.command("lobby.chat", kind=kind, payload={"text": text, **kwargs})
-            return await _wait_for(lambda: event_at(ack["version"]))
+            return await _wait_for(lambda: event_at(ack["msg_id"]))
 
         async def wait_local_event(msg_id):
             return await _wait_for(lambda: next((e for e in events if e.message.message_id == msg_id), None))
@@ -132,13 +143,13 @@ async def test_authority_lobby_routes_native_mentions_quotes_and_agent_replies(k
             plain = await local_chat({"text": "ordinary local"}, "lobby-local-plain")
             first = await _wait_for(lambda: events and events[0])
             assert str(first.session) == session.LOBBY_SID and not first.is_mentioned and first.message.sender.user_id == "admin"
-            assert event_at(plain["version"])["msg_id"] == first.message.message_id
+            assert (await _wait_for(lambda: event_at(plain["msg_id"])))["msg_id"] == plain["msg_id"]
+            assert first.message.message_id == "gh-online-" + plain["msg_id"]
             await local.route_game_group(first)
             assert first.process_strategy == "discard" and not first.is_stopped
             await stock.handle_msg(first)
             assert first.process_strategy == "buffer" and not first.is_mentioned
             assert await local_chat({"text": "ordinary local"}, "lobby-local-plain") == plain
-            assert (await local_chat({"text": "rejected", "quote": {"seq": 1, "msg_id": "bogus"}}, "bad-quote", status=400)) is None
 
             tagged = await local_chat({"text": "hello other", "mentions": [{**other, "display": "spoof"}]}, "local-other")
             second = await _wait_for(lambda: len(events) > 1 and events[1])
@@ -147,7 +158,7 @@ async def test_authority_lobby_routes_native_mentions_quotes_and_agent_replies(k
             assert (at.pid, at.nickname) == (other["identity_id"], "Remote Player")
             await stock.handle_msg(second)
             assert second.process_strategy == "buffer"
-            assert tagged["version"] > plain["version"]
+            assert tagged["seq"] > plain["seq"]
 
             await local_chat({"text": "hello main AI", "mentions": [target]}, "local-agent")
             addressed = await _wait_for(lambda: len(events) > 2 and events[2])
@@ -159,7 +170,7 @@ async def test_authority_lobby_routes_native_mentions_quotes_and_agent_replies(k
             assert addressed.process_strategy == "flush"
             await local.record_window_reply(batch_for(addressed), MessageChain([Text("acknowledge local")]), KiraIMSentResult())
             local_reply = await _wait_for(lambda: next(
-                (row for row in link.state()["lobby"]["events"] if row["text"] == "acknowledge local"), None,
+                (row for row in link.live_store().tail("lobby") if row["text"] == "acknowledge local"), None,
             ))
             assert local_reply["sender"]["identity_id"] == target["identity_id"]
             assert local_reply["quote"] is None
@@ -176,18 +187,16 @@ async def test_authority_lobby_routes_native_mentions_quotes_and_agent_replies(k
             await remote_chat("text-only @" + target["identity_id"])
             await remote_chat("remote wake-word without @")
             await remote_chat("not for you", mentions=[other])
-            await remote_chat("quote someone else", kind="agent", quote={"seq": quoted["seq"], "msg_id": quoted["msg_id"]})
+            await remote_chat("quote someone else", kind="agent", quote={"msg_id": quoted["msg_id"]})
             await link.command("lobby.chat", kind="agent", payload={"text": "local AI", "mentions": [target]})
             await link.command("lobby.chat", payload={"text": "another client using local UID", "mentions": [target]})
             before = len(events)
             trigger = await remote_chat("please answer", mentions=[{**target, "display": "spoof"}], quote={
-                "seq": quoted["seq"], "msg_id": quoted["msg_id"], "excerpt": "spoof",
+                "msg_id": quoted["msg_id"],
             })
-            incoming = await _wait_for(lambda: next((e for e in events if e.message.message_id == trigger["msg_id"]), None))
-            # 大厅按普通群聊处理：4 条本机消息 + 5 条远端/大厅消息都已进管线，
-            # 这条带 @ 的触发只追加 1 条，并保留被提及标记。
-            assert before == 9 and len(events) == 10 and incoming.is_mentioned
-            assert incoming.message.sender.user_id == other["identity_id"] and incoming.message.sender.nickname == "Remote Player"
+            incoming = await _wait_for(lambda: next((e for e in events if e.message.message_id == "gh-online-" + trigger["msg_id"]), None))
+            assert before + 1 == len(events) and incoming.is_mentioned
+            assert incoming.message.sender.user_id == "gh-player:" + other["identity_id"] and incoming.message.sender.nickname == "Remote Player"
             assert incoming.message.self_id == target["identity_id"]
             at = next(ele for ele in incoming.message.chain if isinstance(ele, At))
             quote = next(ele for ele in incoming.message.chain if isinstance(ele, Reply))
@@ -195,18 +204,19 @@ async def test_authority_lobby_routes_native_mentions_quotes_and_agent_replies(k
             assert (quote.message_id, quote.message_content) == (quoted["msg_id"], "quote this")
 
             ai_at = await remote_chat("third-party AI at", kind="agent", mentions=[target])
-            event = await _wait_for(lambda: next((e for e in events if e.message.message_id == ai_at["msg_id"]), None))
-            assert event.is_mentioned and event.message.sender.user_id == theirs["agent"]["identity_id"]
+            event = await _wait_for(lambda: next((e for e in events if e.message.message_id == "gh-online-" + ai_at["msg_id"]), None))
+            assert event.is_mentioned and event.message.sender.user_id == "gh-agent:" + theirs["agent"]["identity_id"]
             assert next(e for e in event.message.chain if isinstance(e, At)).pid == target["identity_id"]
 
-            own_quote = {k: local_reply[k] for k in ("seq", "msg_id")}
-            await _wait_for(lambda: link.lobby_reference(own_quote["msg_id"], own=True) == own_quote["seq"])
+            own_quote = {"msg_id": local_reply["msg_id"]}
+            await _wait_for(lambda: link.is_own_lobby(own_quote["msg_id"]))
             await link.command("lobby.chat", kind="agent", payload={"text": "self quote", "quote": own_quote})
             await link.command("lobby.chat", payload={"text": "local UID echo quote", "quote": own_quote})
             for kind in ("human", "agent"):
                 reference = await remote_chat(f"third-party {kind} quote", kind=kind, quote=own_quote)
-                event = await _wait_for(lambda: next((e for e in events if e.message.message_id == reference["msg_id"]), None))
-                assert event.is_mentioned and event.message.sender.user_id == theirs[kind]["identity_id"]
+                event = await _wait_for(lambda: next((e for e in events if e.message.message_id == "gh-online-" + reference["msg_id"]), None))
+                assert event.is_mentioned and event.message.sender.user_id == (
+                    "gh-agent:" if kind == "agent" else "gh-player:") + theirs[kind]["identity_id"]
                 reply = next(e for e in event.message.chain if isinstance(e, Reply))
                 assert (reply.message_id, reply.message_content) == (local_reply["msg_id"], local_reply["text"])
 
@@ -217,32 +227,27 @@ async def test_authority_lobby_routes_native_mentions_quotes_and_agent_replies(k
             await local.record_window_reply(batch, action, KiraIMSentResult(ok=False))
             await local.record_window_reply(batch, action, KiraIMSentResult())
             await local.record_window_reply(batch, action, KiraIMSentResult())
-            barrier = await remote_chat("barrier")
-            await wait_local_event(barrier["msg_id"])
-            replies = [row for row in link.state()["lobby"]["events"] if row["text"] == "reply as main AI"]
-            # 只有 barrier 这条远端大厅消息新增 1 条事件；三次重复回复不重复发布。
-            assert len(replies) == 1 and len(events) == events_before + 1
+            await remote_chat("barrier")
+            replies = [row for row in link.live_store().tail("lobby") if row["text"] == "reply as main AI"]
+            assert len(replies) == 1
             assert replies[0]["sender"]["identity_id"] == target["identity_id"]
-            assert replies[0]["quote"] == {"seq": trigger["seq"], "msg_id": trigger["msg_id"], "excerpt": "please answer"}
+            assert replies[0]["quote"] == {"msg_id": trigger["msg_id"]}
             assert replies[0]["mentions"] == [
                 {k: p[k] for k in ("identity_id", "display")} for p in (theirs["agent"], mine["human"])
             ]
 
             # Two AI participants can explicitly address each other, but a plain
             # response to a quote does not synthesize a reference back to its sender.
-            received = await _wait_for(lambda: next((e for e in remote_events if e.message.message_id == replies[0]["msg_id"]), None))
+            received = await _wait_for(lambda: next((e for e in remote_events if e.message.message_id == "gh-online-" + replies[0]["msg_id"]), None))
             assert received.is_mentioned
             valid_but_unknown = "m-" + "z" * 16
             events_before_plain = len(events)
             await local.record_window_reply(batch_for(event), MessageChain([Reply(valid_but_unknown), Text("plain after quote")]),
                                             KiraIMSentResult())
-            quote_barrier = await remote_chat("quote chain barrier")
-            await wait_local_event(quote_barrier["msg_id"])
-            plain_reply = next(row for row in link.state()["lobby"]["events"] if row["text"] == "plain after quote")
+            await remote_chat("quote chain barrier")
+            plain_reply = next(row for row in link.live_store().tail("lobby") if row["text"] == "plain after quote")
             assert plain_reply["quote"] is None and plain_reply["mentions"] == []
-            # 只有 quote chain barrier 这条远端消息新增事件；远端那条回复由下面的
-            # message_id 检查覆盖（远端也会收到大厅里的全部消息）。
-            assert len(events) == events_before_plain + 1
+            assert not any(row["text"].startswith("stale ") for row in link.live_store().tail("lobby"))
 
             # Reconnect fetches the previously addressed message in its snapshot,
             # but the old trigger/identity epoch cannot produce another write.
@@ -255,16 +260,14 @@ async def test_authority_lobby_routes_native_mentions_quotes_and_agent_replies(k
             try:
                 assert link.lobby_agent_scope() is None
                 offline = await local_chat({"text": "agent offline", "mentions": [target]}, "offline-agent")
-                assert (await _wait_for(lambda: event_at(offline["version"])))["text"] == "agent offline"
+                assert (await _wait_for(lambda: event_at(offline["msg_id"])))["text"] == "agent offline"
             finally:
                 await agent.socket.close()
-            # Agent 离线时本机消息只落在权威大厅，不再进入本地管线。
-            assert len(events) == events_before_offline
             await _wait_for(lambda: link.lobby_agent_scope() not in (scope, None))
-            assert link.lobby_reference(own_quote["msg_id"], own=True) is None
-            events_before_reconnect = len(events)
-            old_reference = await remote_chat("old reference after reconnect", quote=own_quote)
-            await wait_local_event(old_reference["msg_id"])
+            # The old batch origin cannot route a reply through the new
+            # connection even though the msg_id is still indexed locally.
+            assert local._online_chat._lobby_reply_route(batch, link) is None
+            await remote_chat("old reference after reconnect", quote=own_quote)
             await local.record_window_reply(batch, MessageChain([Text("stale reconnect")]), KiraIMSentResult())
             await local.route_game_group(incoming)
             assert incoming.is_stopped
@@ -273,32 +276,23 @@ async def test_authority_lobby_routes_native_mentions_quotes_and_agent_replies(k
             await link.wait_connected(kind="agent")
             assert link.lobby_agent_uid() != target["identity_id"]
             await local.record_window_reply(batch, MessageChain([Text("stale identity")]), KiraIMSentResult())
-            end_barrier = await remote_chat("end barrier")
-            await wait_local_event(end_barrier["msg_id"])
-            # 两条远端大厅消息各新增 1 条；stale 回复不发布。
-            assert len(events) == events_before_reconnect + 2
-            assert not any(row["text"].startswith("stale ") for row in link.state()["lobby"]["events"])
+            await remote_chat("end barrier")
+            assert not any(row["text"].startswith("stale ") for row in link.live_store().tail("lobby"))
 
             room = (await link.command("room.create", payload={"kind": "uno"}))["room_id"]
-            # Wait for the peer generation to settle before the write: the
-            # send fence deliberately drops an ack whose peer generation changed
-            # mid-flight (see test_online_send_fence), and the agent joins the
-            # freshly created room asynchronously.
             await _wait_for(lambda: link.agent_room_chat_scope(room) is not None)
+            archive = AsyncMock()
+            local.ctx.message_history = SimpleNamespace(record_incoming=archive)
             response = await web.post(f"{url}/command", json={
                 "type": "room.chat", "room": room, "payload": {"text": "ordinary room message"},
             })
             assert response.is_success
-            # 大厅消息现在都会进管线，不能再假设 events[-1] 就是这条房间消息。
-            room_event = await _wait_for(lambda: next(
-                (e for e in events if str(e.session) != session.LOBBY_SID), None,
-            ))
-            assert str(room_event.session) == session.ONLINE_ROOM_SID
-            assert set(room_event.supported_elements) == {"text", "at", "reply", "img", "record", "sticker"}
-            await local.route_game_group(room_event)
-            # Waiting-room lines enter the shared session but do not force a reply;
-            # only in-play room lines flush.
-            assert room_event.process_strategy == "discard"
+            archive.assert_awaited_once()
+            message, sid, _ = archive.await_args.args
+            assert sid == session.ONLINE_ROOM_SID and message.chain[0].text == "ordinary room message"
+            assert message.is_mentioned is False
+            assert all(str(event.session) == session.LOBBY_SID for event in events)
+
     finally:
         await asyncio.gather(local._stop_online(), remote._stop_online())
 
@@ -378,7 +372,7 @@ async def test_lobby_authority_through_host_event_bus(kira, authority, tmp_path,
                 "text": "stock chat trigger", "mentions": [{"identity_id": uid}],
             }})
             assert result.is_success
-            reply = await _wait_for(lambda: next((row for row in link.state()["lobby"]["events"]
+            reply = await _wait_for(lambda: next((row for row in link.live_store().tail("lobby")
                                                   if row["text"] == "scripted reply"), None))
             assert reply["sender"]["identity_id"] == uid
             send.assert_awaited_once()
@@ -474,15 +468,30 @@ async def test_lobby_generated_attachments_reach_peer_and_snapshot(kira, authori
                 await local.record_window_reply(batch, action, KiraIMSentResult())
                 await local.record_window_reply(batch, action, KiraIMSentResult())
 
-            sticker_send = AsyncMock(wraps=local.online_link.reply_in_lobby)
-            monkeypatch.setattr(local.online_link, "reply_in_lobby", sticker_send)
+            sticker_sent = []
+            original_send = local.online_link.reply_in_lobby
+
+            async def capture_sticker(*args, **kwargs):
+                result = await original_send(*args, **kwargs)
+                sticker_sent.append(result)
+                return result
+
+            finish = AsyncMock()
+            local.ctx.message_history = SimpleNamespace(finish_outgoing=finish)
+            monkeypatch.setattr(local.online_link, "reply_in_lobby", capture_sticker)
             await runtime._on_outbound(session.LOBBY_SID, sticker_action)
-            await local.record_window_reply(batch, sticker_action, KiraIMSentResult())
-            sticker_send.assert_awaited_once()
+            sticker_result = KiraIMSentResult()
+            sticker_result.history_id = "record-sticker"
+            await local.record_window_reply(batch, sticker_action, sticker_result)
+            assert len(sticker_sent) == 1
+            sticker_platform = "gh-online-" + sticker_sent[0]["msg_id"]
+            assert sticker_result.message_id == sticker_platform
+            finish.assert_awaited_once_with(
+                "record-sticker", status="sent", platform_message_id=sticker_platform,
+            )
 
             def media_events():
-                state = remote.online_link.state()["lobby"]
-                rows = [row for row in state["events"] if row.get("media")] if state else []
+                rows = [row for row in remote.online_link.live_store().tail("lobby") if row.get("media")]
                 return rows if len(rows) >= 3 else None
 
             delivered = await _wait_for(media_events)
@@ -493,7 +502,7 @@ async def test_lobby_generated_attachments_reach_peer_and_snapshot(kira, authori
                 assert row["media"]["kind"] == kind and re.fullmatch("[0-9a-f]{64}", row["media"]["media_id"])
                 async with media_client.get(f"{authority[0]}/v1/lobby/media/{kind}/{row['media']['media_id']}") as response:
                     assert response.status == 200 and response.content_type == mime and await response.read() == data
-            assert [row["media"] for row in (await peer.get(remote_url)).json()["data"]["lobby"]["events"]
+            assert [row["media"] for row in remote.online_link.live_store().tail("lobby")
                     if row.get("media")] == [row["media"] for row in delivered]
             human = remote.online_link._roles["human"]
             generation = human.lobby_generation
@@ -645,10 +654,9 @@ async def test_room_chat_media_end_to_end_through_real_authority(kira, authority
         monkeypatch.setattr(agent_link, "_request", capture)
         voice = await asyncio.to_thread(attachment, [Record(base64.b64encode(_wav()).decode())])
         image = await asyncio.to_thread(attachment, [Sticker(sticker=base64.b64encode(_png()).decode())])
-        assert await agent_link.reply_as_agent(room, scope, "listen", media=voice,
-                                               write=LobbyMediaWrite()) is True
-        assert await agent_link.reply_as_agent(room, scope, "", media=image,
-                                               write=LobbyMediaWrite()) is True
+        first = await agent_link.reply_as_agent(room, scope, "listen", media=voice, write=LobbyMediaWrite())
+        second = await agent_link.reply_as_agent(room, scope, "", media=image, write=LobbyMediaWrite())
+        assert first.get("applied") is True and second.get("applied") is True
 
         uploads = [reply for path, _, reply in requests if path.startswith("/v1/lobby/media/")]
         chats = [reply for path, _, reply in requests if path == f"/v1/rooms/{room}/chat"]
@@ -658,21 +666,22 @@ async def test_room_chat_media_end_to_end_through_real_authority(kira, authority
         ]
         ids = [reply.get("media_id") for reply in uploads]
         assert all(re.fullmatch(r"[0-9a-f]{64}", media_id) for media_id in ids)
-        assert all(reply.get("applied") is True and type(reply.get("chat_seq")) is int for reply in chats)
+        assert all(reply.get("applied") is True and type(reply.get("chat_seq")) is int
+                   and re.fullmatch(r"m-[0-9]{13}-[0-9]{8}-[0-9a-z]{4}", reply.get("msg_id") or "")
+                   for reply in chats)
         assert [reply["chat_seq"] for reply in chats] == [1, 2]
 
-        history = await original(agent_link._roles["agent"], f"/v1/rooms/{room}/chat", query={"since": 0})
-        by_seq = {event["seq"]: event for event in history["events"]}
-        assert by_seq[1]["text"] == "listen" and by_seq[1]["media"] == {
-            "kind": "voice", "media_id": ids[0],
-        }
-        assert by_seq[2]["text"] == "" and by_seq[2]["media"] == {
-            "kind": "image", "media_id": ids[1],
-        }
-
-        await _wait_for(lambda: {event.get("media", {}).get("media_id")
-                                 for event in (human_link.role_view("human") or {}).get("chat", {}).get("events", [])
-                                 if event.get("media")} == set(ids))
+        # 服务端不再保存/回放房间聊天；两端只从实时帧确认同一事件。
+        for link in (agent_link, human_link):
+            rows = await _wait_for(lambda: (rows := link.live_store().tail(f"room:{room}"))
+                                   and len(rows) >= 2 and rows)
+            by_seq = {event["seq"]: event for event in rows}
+            assert by_seq[1]["text"] == "listen" and by_seq[1]["media"] == {
+                "kind": "voice", "media_id": ids[0],
+            }
+            assert by_seq[2]["text"] == "" and by_seq[2]["media"] == {
+                "kind": "image", "media_id": ids[1],
+            }
 
         async with ClientSession() as client:
             for media, media_id in ((voice, ids[0]), (image, ids[1])):

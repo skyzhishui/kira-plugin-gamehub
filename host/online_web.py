@@ -137,8 +137,15 @@ class OnlineWeb:
                     return _response(await self._plugin._online_chat.terminal(link, room, terminal, payload, body.get("rid")))
                 scope = self._plugin._online_chat.room_scope(room, "human") if room_chat else None
                 if command == "lobby.chat":
-                    return _response(await link.command(command, room=room, payload=payload, rid=body.get("rid"),
-                                                        local_lobby_chat=True))
+                    result = await link.command(command, room=room, payload=payload, rid=body.get("rid"),
+                                                local_lobby_chat=True)
+                    if isinstance(payload, dict):
+                        try:
+                            await self._plugin._online_chat.acknowledged_lobby(link, payload, result)
+                        except Exception:
+                            from core.plugin import logger
+                            logger.warning("GameHub online lobby ACK could not enter the host pipeline")
+                    return _response(result)
                 result = await link.command(command, room=room, payload=payload, rid=body.get("rid"))
                 if room_chat:
                     await self._plugin._online_chat.accepted(link, command, room, payload, result, generation=scope)

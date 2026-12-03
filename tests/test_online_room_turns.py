@@ -62,7 +62,7 @@ class Link:
     async def command(self, command, **kwargs):
         if command == "room.move.history":
             return {"moves": []}
-        if command in ("room.ready", "room.start"):
+        if command in ("room.ready", "room.start", "room.control"):
             self.writes.append((command, kwargs))
             return {"applied": True}
         kwargs["on_agent_dispatch"]()
@@ -384,10 +384,8 @@ def test_teammate_snapshot_uses_the_authoritative_occupants():
     own, opp = data["seat"], 1 - data["seat"]
     data["chairs"][opp]["profile"] = {"kind": "agent", "display": "对面 AI"}
     room = OnlineRoom(OnlineRooms(SimpleNamespace(), Link(data)), data)
-    assert room.match.seats[opp].name == "对面 AI"
-    assert room.match.seats[opp].kind == "ai"
-    assert room.match.seats[own].name == f"Player{own}"
-    assert room.match.seats[own].kind == "human"
+    assert (room.match.seats[opp].name, room.match.seats[opp].kind) == ("对面 AI", "ai")
+    assert (room.match.seats[own].name, room.match.seats[own].kind) == (f"Player{own}", "human")
 
 
 def test_anonymous_occupied_chair_keeps_its_seat_name():
@@ -399,6 +397,7 @@ def test_anonymous_occupied_chair_keeps_its_seat_name():
     room = OnlineRoom(OnlineRooms(SimpleNamespace(), Link(data)), data)
     assert room.match.seats[1].name == "座位1"
     assert room.match.seats[1].kind == "human"
+    assert room.match.seats[1].joined
 
 
 @pytest.mark.asyncio
@@ -438,3 +437,51 @@ async def test_human_occupant_uses_teammate_events_and_closes_on_deciding_move()
     finally:
         await online.close()
         await director.stop()
+
+
+@pytest.mark.parametrize("teammate", [False, True])
+@pytest.mark.parametrize("remote_kind", ["human", "agent"])
+def test_online_seats_use_actual_occupant_profiles(teammate, remote_kind):
+    from context import _header_lines
+    from online_room import OnlineRoom
+
+    data = snapshot(teammate)
+    data["seat"] = data["turn"]["seat"] = 1
+    module = games.get("gomoku")
+    state = module.create(CreateContext(seed=7, players=2))
+    data["view"] = {"kind": "gomoku", **module.view(state, 1)}
+    data["chairs"][1] = {"seat": 1, "profile": {"display": "本席主人", "kind": "human" if teammate else "agent"},
+                         "driver_identity": {"display": "代下 AI", "kind": "agent"}}
+    data["chairs"][0] = {"seat": 0, "occupied": True}
+    data["occupants"] = [{"seat": 0, "profile": {"display": "对手", "kind": remote_kind}}]
+    room = OnlineRoom(OnlineRooms(SimpleNamespace(), Link(data)), data)
+    assert [(seat.name, seat.kind) for seat in room.match.seats] == [
+        ("对手", "ai" if remote_kind == "agent" else "human"), ("本席主人", "human" if teammate else "ai"),
+    ]
+    assert room.match.mode_options["human_seat" if teammate else "nori_seat"] == 1
+    grant = SimpleNamespace(seat=1, kind="delegated_human" if teammate else "nori_turn")
+    header = "\n".join(_header_lines(SimpleNamespace(), room.match, grant=grant))
+    assert "对手：对手" in header
+    assert ("受 本席主人 委托" in header) is teammate
+    assert "轮到 对手（你）" not in header
+
+
+@pytest.mark.asyncio
+async def test_delegation_can_stop_after_turn_expires():
+    from online_room import OnlineRoom
+
+    data = snapshot(teammate=True)
+    data["turn"]["deadline"] = time.time() - 1
+    link = Link(data)
+    online = OnlineRooms(SimpleNamespace(), link)
+    room = online.rooms[data["room_id"]] = OnlineRoom(online, data)
+    assert not room.turn_is_current()
+    def stop(room_id):
+        link.stopped_room = room_id
+        return True
+
+    link.stop_agent_driving = stop
+    assert await room.disable_delegation() is True
+    assert link.stopped_room == room.room_id
+    online.rooms.clear()
+    assert await room.disable_delegation() is False

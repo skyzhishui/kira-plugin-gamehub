@@ -32,6 +32,7 @@ from .host.remote_chat import OnlineChat, bypass_game_hooks
 from .host.session import GAME_SID, LOBBY_SID, ONLINE_ROOM_PREFIX, ONLINE_ROOM_SID
 from .host.tool_access import tool_access_allowed
 from .online import OnlineError, OnlineLink
+from .online_media import OnlineMediaStore
 from .online_room import OnlineRooms
 
 PLUGIN_ID = "kira-plugin-gamehub"
@@ -148,6 +149,7 @@ class GamehubPlugin(BasePlugin):
         self._ready = False
         self.spectator_server = None
         self.online_link: OnlineLink | None = None
+        self.online_media: OnlineMediaStore | None = None
         self._online_agent: OnlineRooms | None = None
         self._online_web = OnlineWeb(self)
         self._online_chat = OnlineChat(self)
@@ -257,24 +259,38 @@ class GamehubPlugin(BasePlugin):
             return
         try:
             link = OnlineLink(Path(self.data_dir), on_lobby_chat=self._online_chat.lobby,
-                              on_spectator_chat=self._online_chat.spectator)
+                              on_chat_mirror=self._online_chat.chat_mirror,
+                              on_chat_media=self.queue_online_media,
+                              cache_chat_media=self.cache_outbound_online_media)
         except OnlineError:
             logger.warning("GameHub online host policy is invalid; online play disabled")
             return
+        media = OnlineMediaStore(
+            Path(self.data_dir) / "online-media",
+            max_bytes=int(getattr(self.settings, "online_media_cache_mb", 256)) * 1024 * 1024,
+            max_age_s=float(getattr(self.settings, "online_media_cache_days", 7)) * 24 * 3600,
+            concurrency=int(getattr(self.settings, "online_media_download_concurrency", 4)),
+            retries=int(getattr(self.settings, "online_media_download_retries", 2)),
+            fetch=link.fetch_media,
+        )
         agent = OnlineRooms(self, link)
         agent.start()
         self.online_link = link
+        self.online_media = media
         try:
             await link.start()
         except BaseException:
             self.online_link = None
+            self.online_media = None
             await agent.close()
+            await media.close()
             await link.close()
             raise
         self._online_agent = agent
 
     async def _stop_online(self) -> None:
         link, self.online_link = self.online_link, None
+        media, self.online_media = self.online_media, None
         agent, self._online_agent = self._online_agent, None
         try:
             if agent is not None:
@@ -282,6 +298,26 @@ class GamehubPlugin(BasePlugin):
         finally:
             if link is not None:
                 await link.close()
+            if media is not None:
+                await media.close()
+
+    def queue_online_media(self, ref: tuple[str, str] | dict | None):
+        """实时收到远端媒体时排队下载；返回后台任务供镜像等待缓存落地。"""
+        if isinstance(ref, dict):
+            ref = ref.get("kind"), ref.get("media_id")
+        if not isinstance(ref, tuple) or len(ref) != 2:
+            return None
+        store = self.online_media
+        if store is not None:
+            return store.ensure(ref[0], ref[1])
+        return None
+
+    def cache_outbound_online_media(self, kind: str, media_id: str, digest: str, data: bytes) -> None:
+        store = self.online_media
+        if store is not None:
+            store.cache(kind, media_id, data)
+            if digest != media_id:
+                store.cache(kind, digest, data)
 
     async def join_online_agent(self) -> None:
         if self._online_agent is None:
@@ -584,8 +620,24 @@ class GamehubPlugin(BasePlugin):
             return  # a failed delivery never reached the room, so no window line
         if sid in (ONLINE_ROOM_SID, LOBBY_SID):
             chat = getattr(self, "_online_chat", None)
-            if chat is not None:
-                await chat.delivered(event, action)
+            if chat is None:
+                return
+            platform_id = await chat.delivered(event, action)
+            # The host owns the single outgoing row; the adapter send happened
+            # before the authority ACK, so expose the authority id on the
+            # result and finish that same row instead of inserting a second
+            # bot line.
+            if platform_id and result is not None:
+                result.message_id = platform_id
+            history_id = getattr(result, "history_id", None)
+            if platform_id and history_id:
+                service = getattr(self.ctx, "message_history", None)
+                if service is not None:
+                    try:
+                        await service.finish_outgoing(
+                            history_id, status="sent", platform_message_id=platform_id)
+                    except Exception:
+                        logger.warning(f"{PLUGIN_ID}: outgoing online chat id could not be backfilled")
             return
         match_id = trigger_match_id(event)
         if not match_id:
@@ -758,6 +810,41 @@ class GamehubPlugin(BasePlugin):
     @register.api(method="POST", path="/online/agent/control", auth=True)
     async def api_online_agent_control(self, request: Request):
         return await self._online_web.write(request, "agent_control")
+
+    @register.api(method="GET", path="/online/chat/history", auth=True)
+    async def api_online_chat_history(self, scope: str = "", room: str = "", limit: str = ""):
+        return await self._call(self.api.online_chat_history(scope, room or None, limit or None))
+
+    @register.api(method="GET", path="/online/chat/media/{kind}/{media_id}", auth=True)
+    async def api_online_chat_media(self, kind: str, media_id: str):
+        """Serve one cached online-chat attachment from the plugin data dir."""
+        from fastapi import HTTPException
+        from fastapi.responses import FileResponse
+
+        store = self.online_media
+        if store is None:
+            raise HTTPException(status_code=503, detail="online media unavailable")
+        path = store.locate(kind, media_id)
+        media_type = store.content_type(kind, media_id) if path is not None else None
+        if path is None or media_type is None:
+            raise HTTPException(status_code=404, detail="media not found")
+        return FileResponse(
+            str(path), media_type=media_type,
+            headers={"Cache-Control": "private, max-age=86400",
+                     "X-Content-Type-Options": "nosniff"},
+        )
+
+    @register.ws(path="/online/chat/ws")
+    async def online_chat_ws(self, websocket):
+        """Live chat frames; the host framework authenticates ?token=."""
+        from .host.online_chat_ws import serve_online_chat_ws
+
+        try:
+            await websocket.accept()
+        except Exception as e:  # noqa: BLE001 - the client may have vanished
+            logger.warning(f"{PLUGIN_ID}: chat websocket accept failed: {e}")
+            return
+        await serve_online_chat_ws(self, websocket)
 
     @register.api(method="GET", path="/identity")
     async def api_get_identity(self):

@@ -45,8 +45,21 @@ const GLYPHS = {
 };
 
 function cssVar(canvas, name, fallback) {
-  const v = getComputedStyle(canvas).getPropertyValue(name).trim();
-  return v || fallback;
+  // 主题变量定义在 :root / html[data-theme]。首次 mount 或换席后重建时
+  // canvas 可能还没插入 DOM，getComputedStyle(canvas) 读不到继承变量，
+  // 会回退到浅色，看起来像“换席位换皮肤”。始终从 documentElement 读。
+  try {
+    const doc = (canvas && canvas.ownerDocument) || (typeof document === "undefined" ? null : document);
+    if (doc) {
+      const v = getComputedStyle(doc.documentElement).getPropertyValue(name).trim();
+      if (v) return v;
+    }
+  } catch { /* detached / 无 DOM 环境：走 fallback */ }
+  try {
+    return getComputedStyle(canvas).getPropertyValue(name).trim() || fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 function motionReduced() {

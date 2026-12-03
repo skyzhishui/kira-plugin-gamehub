@@ -169,7 +169,9 @@ test("发送路径确实把 resolveTypedMentions 的并集交给 chatPayload", (
   assert.match(body, /const mentions = \[\.\.\.picked, \.\.\.typed\];/);
   // typed 只出现两次（声明 + 原样并进 mentions）：链外再 filter/slice 会偷偷再丢人。
   assert.equal(body.match(/\btyped\b/g).length, 2, "typed 不该在合并链之外被二次过滤/截断");
-  assert.match(src, /chatPayload\(\{ text, mentions, quote \}\)/);
+  assert.match(src, /chatPayload\(\{ text, mentions \}\)/);
+  // 引用只上行 msg_id（不再带 seq/摘录）。
+  assert.match(src, /payload\.quote = \{ msg_id: quote\.msgId \}/);
 });
 
 test("重名的长昵称不退回短昵称：@小林美 不解析，@小林 仍是唯一的那位", () => {

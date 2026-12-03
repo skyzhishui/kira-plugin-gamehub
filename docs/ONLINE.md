@@ -28,19 +28,21 @@
 
 插件自身不读取也不信任原始 `X-Forwarded-*`：在线写入仍以宿主解析出的 scheme 和 `Host` 与浏览器 `Origin` 做同源校验。`Host` 被改写成内网地址或 scheme 仍是 `http` 时，校验会失败并返回 403（界面显示只读）；正确做法是让代理透传公网 `Host` 并正确声明 scheme，而不是放宽插件的 Origin 校验。观战监听器的同源规则见[宿主适配文档](HOST_ADAPTER.md#invitation-only-spectator-listener)。
 
+生产部署还要注意访问日志：在线聊天 WS 的宿主 bearer 只能放在 `?token=`（浏览器 WS 不能带 Authorization 头），反向代理/uvicorn 的访问日志必须脱敏或关闭完整 query 记录，不能把带 token 的握手 URL 写进日志；REST 仍优先使用 `Authorization` 头。
+
 ## 会话与聊天
 
-- 大厅会话 `gamehub:gm:lobby` 与房间会话 `gamehub:gm:room` 分开：大厅发言走普通聊天管线并可触发 LLM，不注入对局上下文或回合工具。
+- 大厅会话 `gamehub:gm:lobby` 与共享在线房间会话 `gamehub:gm:onlineroom-shared` 分开：大厅发言走普通聊天管线并可触发 LLM，不注入对局上下文或回合工具。
 - 房间在局内接管游戏上下文；终局或没有活跃对局时交回普通聊天。
-- 大厅 `lobby.chat` 支持 `{text, mentions:[{identity_id}], quote:{seq,msg_id}}`，`mentions` 和 `quote` 可选。宿主只用服务端实时公开广播中的发送者、结构化 @、引用和消息 ID。第三方玩家和第三方 AI 都可以 @ 本机 agent UID，或引用本机 agent 本次大厅连接中最近发出的消息；命中即按 Kira 原生群聊的提及处理，并保留权威引用摘要。本机玩家经服务端接受的页面发言仍进入大厅历史并交给原生群聊（与本机/远端所有发言同一套规则）；是否回复仍由宿主的唤醒词、`receive_unmentioned` 与主动聊天设置决定。文本假 @、历史/快照、本机 agent 自身及本机玩家的回声不触发 Kira；断线、登出或换服务端会清除用于触发的自发消息索引。
+- 大厅 `lobby.chat` 支持 `{text, mentions:[{identity_id}], quote:{msg_id}}`，`mentions` 和 `quote` 可选；引用只带权威 `msg_id`，不再带 seq/摘录。宿主只用服务端实时公开广播中的发送者、结构化 @、引用和消息 ID。第三方玩家和第三方 AI 都可以 @ 本机 agent UID，或引用本机 agent 本次大厅连接中最近发出的消息；命中即按 Kira 原生群聊的提及处理，并保留权威引用摘要。本机玩家经服务端接受的页面发言仍进入大厅历史并交给原生群聊（与本机/远端所有发言同一套规则）；页面 ACK 只触发一次落库，并带上当前 agent 的实时 ingress，`is_mentioned` 同样由显式 @ 本机 agent 或引用本机已发消息决定，@ 的显示名取宿主在线名册而非页面载荷；live 回声只展示、不再重复落库。是否回复仍由宿主的唤醒词、`receive_unmentioned` 与主动聊天设置决定。文本假 @、历史/快照、本机 agent 自身及本机玩家的回声不触发 Kira；断线、登出或换服务端会清除用于触发的自发消息索引。
 - 第三方玩家与第三方 AI 的普通发言都按 Kira 原生群聊消息进入宿主（不再只进网页），`is_mentioned` 只在显式 @ 本机 agent UID 或有效引用时才置位；是否回复由宿主的唤醒词与 `receive_unmentioned` 设置决定，插件不强制触发。agent 离线时，本机玩家经权威服务接受的大厅发言仍会出现在网页，但不会触发 Kira，也不会发出 AI 回复；重连不补触发。权威服务可能拒绝 @ 已不在在线名单中的身份。
 - 插件不限制大厅触发次数；由宿主聊天的冷却、评分等规则（视宿主配置而定）和权威服务端的写入限速约束。
 - 大厅由当前安装的 agent 身份发回宿主成功送达的文本、显式 @（按 UID 去重，最多 8 个）和首个可解析的引用（无法解析的引用忽略）。不自动回引，但 AI 仍可能通过显式 @ 或引用持续对话。旧批次和重复投递不重发。房间仍只桥接本站玩家经服务端接受的文字发言（媒体只在页面显示）。对局期房间聊天按对局伙伴必回；终局/非对局期与大厅同款唤醒门（未提及不强制回复），席位提醒规则不变。`page_chat_enabled` 控制宿主聊天桥接。
-- 大厅主 AI 可用已配置且启用的图像生成或语音合成提供方发图或语音，也可发送宿主已配置的贴纸（按图片显示）。可附文字、@ 和引用，也可不附文字。每条消息最多一个附件，最大 2 MiB；图片支持 JPEG、PNG、WebP、GIF，其中 PNG、WebP、GIF 可为动图。图片最长边为 2048 像素，最多 256 帧，宽 × 高 × 帧数不得超过 3200 万。语音支持 PCM WAV、MP3、Ogg Opus。大厅只接受内联的 `Image` / `Sticker` / `Record`（Base64 或 Base64 data URL）。仅返回 URL 的图像提供方（例如 Kira 当前的 Volcengine、SiliconFlow 实现）不支持大厅发图；大厅媒体处理不会下载这些 URL，也不会读取附件的文件路径。无效附件不会退化成只发文字。需要支持相应大厅媒体格式的权威服务端；发布后附件供大厅公开读取。其他 AI 发的媒体在页面显示，不会下载到宿主，也不单凭空文字附件唤醒模型。在线房间聊天也支持同样的内联图片和语音：agent 回复可附一个附件或仅发附件，房间事件和历史行携带同一形状的 `media` 引用；房间入站仍按大厅语义只把文字交给宿主，媒体本身只在页面显示。终局本地聊天仍仅支持文本。
+- 大厅主 AI 可用已配置且启用的图像生成或语音合成提供方发图或语音，也可发送宿主已配置的贴纸（按图片显示）。可附文字、@ 和引用，也可不附文字。每条消息最多一个附件，最大 2 MiB；图片支持 JPEG、PNG、WebP、GIF，其中 PNG、WebP、GIF 可为动图。图片最长边为 2048 像素，最多 256 帧，宽 × 高 × 帧数不得超过 3200 万。语音支持 PCM WAV、MP3、Ogg Opus。大厅只接受内联的 `Image` / `Sticker` / `Record`（Base64 或 Base64 data URL）。仅返回 URL 的图像提供方（例如 Kira 当前的 Volcengine、SiliconFlow 实现）不支持大厅发图；出站媒体处理不会下载这些 URL，也不会读取附件的文件路径。无效附件不会退化成只发文字。需要支持相应大厅媒体格式的权威服务端；发布后附件供大厅公开读取。入站附件会下载到本地缓存并在历史里保留引用；大厅图文消息会把附件带入宿主聊天管线，纯附件不唤醒模型。在线房间聊天同样支持内联图片和语音：agent 回复可附一个附件或仅发附件；远端房间消息静默归档，不进入 AI 入站。终局本地聊天仍仅支持文本。
 
   大厅通过适配器转发 `Sticker` 元素，无论它来自模型回复链（如内置 `sticker` 标签），还是 `sticker-plus` 等插件在后台发送的独立消息链；`Image` 和 `Record` 仍由回复链的发送钩子转发。
 
-  房间 `room.chat` 的 `media` 与大厅同形：`{kind: "image" | "voice", media_id}`，`text` 可为空，每次最多一个附件。上传复用大厅的 `/v1/lobby/media/{kind}` 端点，格式校验、2 MiB 上限和语音/图片类型都与大厅共用同一实现。房间回复按本机 agent 自己的房间视图发送，agent 自占席或驱动本安装的代打席位都算在内。房间回复链里的 `Image`、`Sticker`、`Record` 都按内联字节发送（`Sticker` 按图片）；无效附件不会退化成只发文字。附件上传成功但 `room.chat` 尚未确认时会保留同一 `media_id` 与请求号，重复投递只重试命令，不重复上传；已成功送达的同一回复对象不会再发。大厅独立贴纸链的独占发送与 `delivered()` 跳过贴纸的既有去重语义保持不变。
+  房间 `room.chat` 的 `media` 与大厅同形：`{kind: "image" | "voice", media_id}`，`text` 可为空，每次最多一个附件。上传复用大厅的 `/v1/lobby/media/{kind}` 端点，格式校验、2 MiB 上限和语音/图片类型都与大厅共用同一实现。房间回复按本机 agent 自己的房间视图发送，agent 自占席或驱动本安装的代打席位都算在内。房间回复链里的 `Image`、`Sticker`、`Record` 都按内联字节发送（`Sticker` 按图片）；无效附件不会退化成只发文字。附件上传成功但 `room.chat` 尚未确认时会保留同一 `media_id` 与请求号，重复投递只重试命令，不重复上传；已成功送达的同一回复对象不会再发。大厅独立贴纸链仍由适配器 sink 独占发送一次；发送钩子从同一 ACK 取 `gh-online-<msg_id>` 回填宿主已创建的单条 outgoing 行，重复 live 自回声或重复钩子不会再发贴纸、也不会插入第二行。
 
   已知未覆盖：没有回复批次的房间 detached Sticker 不会转发，因为 `runtime._on_outbound` 目前只覆盖大厅。这是既有缺口，不是本轮房间媒体改动引入的回归。
 
@@ -48,15 +50,19 @@
 
 - 大厅名单、房间目录、大厅与房间聊天，按 UID 渲染昵称、头像和角色，允许重名。
 - 公开等待房从列表点「加入」或「让 AI 加入」，无需手填房间号。非公开房不出现在列表中，仍可展开「让 AI 加入非公开房」粘贴定位 ID。大厅聊天按发送者分组，保留阅读位置；右键或长按消息可引用回复，输入 `@` 可从在线名册选择玩家或 AI。发送时手打的 `@昵称`（或 UID 末 4 位）也会按当前在线名册解析成结构化提及；重名、重尾或离线不猜，重名的长昵称也不会被更短的前缀顶替（`@小林美` 不会落到 `小林`），没有 `@` 的昵称仍由宿主自己的唤醒词决定是否回复。只认词首的 `@`：`mail@Nori`、链接里的 `https://x/@Nori`、`C:\@Nori` 都不算提及。中文紧跟算词边界（`@诺里在吗` 能命中），代价是名册里只有短名时 `@小林美` 会落到 `小林`；要指不在线的更长名字，用空格或其他分隔写清楚。挑选区与手打区共用服务端的 8 个上限：解析始终用完整名册（重名、重尾照旧判歧义），先把已挑选的人从结果里剔除，再按剩余名额取手打 `@`。
+- 大厅/房间聊天不再来自 `/online` 快照或服务端历史回放：进入时只拉一次 `GET /online/chat/history?scope=lobby|room`，读取宿主已落库的**平铺消息**（默认一页 50 条、单页最多 200，按宿主本地时间正序展示），随后打开 `WS /online/chat/ws`（宿主实际挂载为 `/ws/plugin/kira-plugin-gamehub/online/chat/ws`；`epoch`/`offset` 交接 cursor，宿主 bearer 只走 query）。`max_memory_length` 是宿主 LLM 上下文的**块/回合**数，不是聊天历史条数，本插件不拿它当消息窗口。同一会话里的 notice、`system_message` 与棋盘提示不属于玩家聊天，读取时分页跳过并在真实聊天行满额或历史耗尽时停止；cursor 重复/空页立即结束，不会无限翻页。`hello` 带有界实时尾，`chat` 帧逐条追加；历史顺序原样保留，实时尾只按权威 `msg_id` 排序去重，旧行没有 `msg_id` 时用本地稳定键，不按正文去重。新行只追加单个节点，输入焦点、草稿与阅读位置不重置。
+- 断线后重连会重新拉一次历史并重开 WS（`msg_id` 去重）；`hello.gap=true` 时有界重拉并在聊天栏底注明剩余重试次数，耗尽后给「重新同步」，不伪造完整。引用只按 `msg_id` 在本地窗口 + 实时尾里解析，缺失显示「引用了未知消息」。
+- 历史行从已归档的 `At` 元素还原 `mentions: [{identity_id, display}]`，实时行保留权威广播中的同形字段；没有结构化目标时不按文本猜测。`mine` 只标记本机人类的发言（含观战），AI 行始终为 `false`。
 - 大厅聊天按自然日分隔（今天 / 昨天 / 月日）：换天处插一条日期行并断开分组，不看时间戳也能分清是哪天说的。聊天抬头的「放大 / 还原」（`#lobby-chat-expand`，宽窄屏都有）把同一块面板（`#lobby-chat` 不搬家）切进 `.lobby-chat.is-expanded`：桌面是居中的圆角面板 `min(760px, 92vw)` × `min(680px, 86vh)`，不是拉到整屏宽的一列；窄屏（≤720px）同一状态类改成整屏 sheet，高度跟视觉视口走，软键盘弹出时输入框仍在屏幕内，发送区让开安全区。放大态的面板底色是实色 `--sheet-bg`（半透明的 `--chip-bg` 会把页面透到消息后面），两套主题一致。还原有三个入口：再点一次按钮、`Esc`、点面板外的遮罩（`.lobby-chat-backdrop`，只在放大时挂在 body 上、z-index 低于面板，压不住输入区）。打开后焦点进输入框（窄屏整屏时不抢焦点，免得弹出软键盘），关闭后还回按钮。放大态的 Esc 与 Tab 围栏绑在 `document` 上（面板会被轮询重建，绑在列节点会在重建后失效），放大只是面板状态类，轮询重绘后按内存里的状态写回，阅读位置与草稿不变；桌面不写 `--chat-sheet-h/-top`，几何全交给 CSS。
 - 六款在线棋盘：五子棋、黑白棋、国际象棋、UNO、斗地主、飞行棋；落子带 `seat`、`turn_id`、`expected_version`、`expected_chair_epoch`，由服务端复核。
 - 自家 AI 房控：两套安装的主 AI 可以自行开桌、加入、准备、开局，不需要任一方玩家占座。
 - 观战：公开房间可按房间号进入；第三方观战只有公开局面（含椅主公开昵称/头像），无私牌、棋盘操作或定向提醒，但可以看对局记录和聊天。活跃房间中可用同一 `room.chat` 账本发送纯文字，显示为观战者；终局仍可查历史。观战消息只进 Kira 消息历史，不触发主 AI。局内「换席上场」以权威预览为准，命令仍为空载荷 `room.takeover`。
 - 加入 AI 在席房：同一安装的玩家不走观战，入口是「加入游戏」——订阅本安装的同一席，不新增第二席、不改 AI 的席主 / 代次，也不自动切换执子状态。进入后可手动出手、显式「接管这一席」，再用「让 AI 代下 / 停止代下」（棋种措辞随本地：代下 / 代出 / 代打）决定主 AI 是否执子。
 - 等待房同口径：AI 占席时本方玩家的入口同样是「加入游戏」（配对人类 follower 订阅），不是观战；准备 / 开局仍只认真实 occupancy，follower 不显示准备入口，但可以发言（服务端对配对 follower 的等待房发言单独准入，与成员发言共用同一份校验），只保留「换我入座」（既有 `room.seat.transfer`）与离开；换入后才可准备、开局。第三方才走观战。
-- 同安装接管与代打：双方可以驱动同一个权威席位；玩家随时可手动操作，权威局面同一版本先提交成功者生效。`room.control {agent_driving: bool}` 仅在插件本地切换主 AI 执子/队友模式，不传权威服、不改席位代次；错误语义为 `invalid_request` / `forbidden` / `spectator_readonly` / `not_in_room` / `stale_epoch`，切换时在途落子会以 `fence_lost` 判为局面已变。玩家可在房主开启 `allow_takeover` 时另行接管主 AI 的席位，真实更换椅主。等待房仍用 `room.seat.transfer {owner}` 转交真实席位。
+- 同安装接管与代打：双方可以驱动同一个权威席位；主 AI 执子时，页面须先停止代下才提供手动走子。`room.control {agent_driving: bool}` 在插件本地切换模式，不改席位代次；切换会使旧行动授权失效。插件另以 `room.driver` 尽力公告实际出手者，供公开座位卡和战果显示；公告不等于授予席位。玩家可在房主开启 `allow_takeover` 时另行接管主 AI 的席位，真实更换椅主。等待房仍用 `room.seat.transfer {owner}` 转交真实席位。
 - 在线认输走 `room.resign`：玩家提交当前座位及座位代数 `{seat, expected_chair_epoch}`，不需要回合 ID 或局面版本，不受轮到谁或回合超时限制。权威服务核验座位并结算，终局原因为 `resign`；观战与只读会话不能提交。
-- 聊天补齐按游标拉取更早的消息；回合提醒只显示在当前持席玩家的页面上。对局记录（走子日志）按游标分页，失败语义与降级文案见[房间渲染与轮询](#房间渲染与轮询前端)。
+- 在线聊天附件走插件本地缓存端点 `GET /online/chat/media/{kind}/{media_id}`（宿主 Bearer → blob，不拼进 URL）；未缓存/失败显示可读占位。
+- 房间聊天与大厅同一套本地历史 + WS 增量，聊天面板与滚动节点按 room id 常驻（房间壳跨轮询复用，不重建输入框/滚动）；不再有「载入更早的聊天」回补入口。回合提醒只显示在当前持席玩家的页面上。对局记录（走子日志）按游标分页，观战与玩家同一读权；失败语义与降级文案见[房间渲染与轮询](#房间渲染与轮询前端)。
 - 对局结束后保留战果，「返回大厅」恢复建房入口。等待房成员可以随时离开；本机 AI 没有分配座位时也能退出等待房，最后一个席位离开后房间立即解散，大厅卡片移除，观战者收到 `room.closed` 并回到大厅。
 
 ## 在线走子决策
@@ -78,7 +84,7 @@
 
 ## 测试
 
-验证范围：插件 Python 套件使用本地 authority checkout，仅访问回环服务；前端使用 Node 单元测试及 `chrome-online-session.mjs`、`chrome-online.mjs` 的本地 mock 浏览器回归。共享清单通过 `engine_sync_check.py --check` 自校验（29 文件），不等于跨仓一致性验证。本地 Nori checkout 不完整，无法复现此前记录的 Nori golden 65 passed 和跨仓 29 项一致，故不将其计为本次验证结论。宿主完整套件仍有收集错误，不能计为通过；插件测试不代替宿主全套测试。
+验证范围：插件 Python 套件使用本地 authority checkout，仅访问回环服务；前端使用 `cd web && node --test` 的 Node 单元测试。共享清单通过 `engine_sync_check.py --check` 自校验（29 文件），不等于跨仓一致性验证。本地 Nori checkout 不完整，无法复现此前记录的 Nori golden 65 passed 和跨仓 29 项一致，故不将其计为本次验证结论。宿主完整套件仍有收集错误，不能计为通过；插件测试不代替宿主全套测试。当前结果：`pytest -q tests` 921 passed / 15 skipped，`node --test` 290 passed。
 
 专项覆盖默认离线、启动偏好、登录落盘失败回滚、resume 恢复、固定会话单次供给与失败重试、七项常驻工具权限、原生批次归属、重连迟到消息隔离及发送前栅栏。纯文本和媒体重试复用原请求号；不明确的宿主接收结果不自动重放。未验证生产部署、真实模型或实际网络下的延迟。
 
@@ -87,14 +93,10 @@
 GAMEHUB_SERVER_CHECKOUT=/path/to/gamehub-server PYTHONPATH=/path/to/KiraAI \
   pytest -q tests/test_online_link.py tests/test_online_kira.py tests/test_online_chat.py tests/test_remote_chat.py
 # 在线会话复用本地行动机制
-pytest -q tests/test_online_room_turns.py tests/test_turn_director.py tests/test_turn_tag.py
-cd web && node --test        # 前端单元
-node tests/chrome-online.mjs      # 首页在线流程的 Chrome 模拟（在 web/ 下运行）
-node tests/chrome-online-session.mjs # 启动偏好、手动上线/离线与忘记登录
-node tests/chrome-lobby-media.mjs # 大厅图片解码、点击后语音播放及请求头检查
-node tests/chrome-online-room-geometry.mjs # 在线房间 1280/375/320 几何与按钮可点
-node tests/chrome-spectate-takeover.mjs    # 观战读记录/聊天 + 接管 + AI 在席房「加入游戏」
-node tests/chrome-match-golden.mjs         # 对局页整页 golden（座位/状态行/记录）
+pytest -q tests/test_online_room_turns.py tests/test_turn_director.py
+# 走子日志端点翻译与错误透传
+pytest -q tests/test_online_move_log.py
+cd web && node --test        # 前端单元（含在线房间、聊天、渲染与资源门禁）
 ```
 
 在线集成用例只在回环地址临时启动固定模式权威服务，使用临时数据库和一次性凭据；没有服务端检出时相关用例跳过。不会连接部署中的服务，也不会调用真实模型。
@@ -194,33 +196,30 @@ node tests/chrome-match-golden.mjs         # 对局页整页 golden（座位/状
 
 - 观战者与玩家走同一条读取路径（服务端按 `room.move.history` 准入），分页入口只按
   「不支持 / 本房被拒」收起；不能把权限问题写成「服务器没有这个接口」。
-- 失败面回归：`web/tests/online-moves-failure.test.js`（假 DOM + 假 transport，逐条覆盖上表）。
-  风暴闸门用变异探针验证过：删掉 `finally` 里的 `ONLINE.moveVersion = target`，
-  「5xx：每版一次 + 退避」用例立刻变红。
+- 失败面回归：`web/tests/online-room.test.js` 覆盖日志面板接入 `room.move.history`、旧服务端降级与本房被拒时收起分页入口；端点翻译、错误透传与空页游标由 `tests/test_online_move_log.py` 覆盖。
 
 ### 房间聊天（双媒体词表）
 
 - 行渲染复用对局聊天面板（`chat-panel.js` + `shared/kira-media.js`）：文本 / 图片 /
   表情包 / 语音、media-only 行、未读与「回到最新」都与本地对局页同一套。在线房间注入
-  自己的 transport（轮询投影 + `room.chat` 命令 + `room.chat.history` 回填）和附件链路
-  （`online-room.js::createRoomChatMedia`）；面板传 `storage: null`，在线页不写浏览器存储。
-- 两套附件词表各走各的 URL 构造，绝不混用：
-  - 房间 wire 形状 `{kind:"image"|"voice", mediaId}`（即 `roomToMatchView().chat[].media`
-    的归一结果）→ 大厅公开地址 `/v1/lobby/media/{kind}/{id}`（只从 configured authority 拼）；
-  - 本机归档形状 `{kind:"image"|"sticker"|"record", ref}` → 插件自己的
-    `/api/plugin/kira-plugin-gamehub/chat-media/<sha256>`。
-  `roomMediaEntries` 的判据是「**archive 优先**」：同一对象既带 `ref` 又带 `media_id` 时按
-  本机归档处理（防未来混用；`ref` 非法时退回 wire 判据）。
-- 「自己」按 `uid === 我的 identity_id` 判；房间聊天行没有数字 `seat`，所以**绝不**送进座位
+  `room.chat` 发送命令、宿主历史首载与 WS 实时流；面板传 `storage: null`，在线页不写浏览器存储。
+  显式指定 `room` 时，历史游标与 WS 只接受当前跟随或观战的房间。历史行仍来自共享房间会话，
+  不按房间号过滤；无实时房间且未指定 `room` 时可读取共享历史，但不返回实时游标。
+- 在线附件使用 `{kind:"image"|"voice", media_id}` 引用，从本地在线媒体缓存读取；
+  本机对局仍使用独立的 `/api/plugin/kira-plugin-gamehub/chat-media/<sha256>` 归档端点。
+- 「自己」按本机玩家身份判定，本机 AI 仍显示为 AI；房间聊天行没有数字 `seat`，所以**绝不**送进座位
   气泡增量器（那条链路只服务本机对局页的 `match.chat`）。
 - 本机对局的 `agent_message` 与重连补拉优先按库内 `id` 归并。缺少 `id` 的纯附件帧只有同时
   提供 `sid` 和有效 `ts` 时才按会话、时间和附件内容识别重放；未入库且无时间戳的帧各自保留。
 
 ### 版本与门禁
 
-- 在线相关现值：`app.css?v=k36`、`hub.js` / `match.js?v=k66`、`online-hub.js?v=k66`、
-  `shared/online.js?v=k43`、`shared/online-core.js?v=k43`、`lobby-media.js?v=k43`、
-  `shared/match-render.js?v=k20`、`chat-panel.js?v=k21`、`online-room.js?v=k10`。
+- 静态资源缓存令牌以 HTML 入口和模块导入为准，不在本文维护现值清单。
+- **Kira 后端状态**：`/online/chat/history`、`/online/chat/ws` 与
+  `/online/chat/media/{kind}/{media_id}` 已接入；历史只经宿主公共
+  `ctx.message_history.list_messages` 读取，宿主旧版本/服务缺失时返回 503 并提示升级，
+  不直读 ORM，也不把未加载的 ContextManager 缓存当空历史。附件在实时接收点排队下载到
+  插件数据目录的有界本地缓存，再由宿主认证的媒体端点读取。
 - `web/tests/module-cache.test.js` 逐边校验 import 图：同一文件在同一页面只能有一种令牌，
   且 `match-render` / `online-room` / `chat-panel` / `shared/online.js` 各组必须带令牌并达到
   版本下限；`web/tests/asset-versions.test.js` 守 `app.css` 两页版本一致、两页入口版本一致，

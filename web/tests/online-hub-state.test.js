@@ -14,13 +14,13 @@ const snapshot = (version, seq, rooms = [room]) => ({
 });
 const reply = (data) => ({ ok: true, json: async () => ({ ok: true, data }) });
 
-async function setup(t) {
+async function setup(t, { roomChat = false } = {}) {
   const card = { dataset: {}, classList: { remove() {}, toggle() {} } };
   const panel = { classList: { contains: () => true, toggle() {} } };
   const element = () => {
     const listeners = new Map();
     const classes = new Set();
-    return { children: [], dataset: {}, style: {}, attributes: {},
+    const node = { children: [], dataset: {}, style: {}, attributes: {}, _text: "",
       setAttribute(name, value) { this.attributes[name] = String(value); },
       getAttribute(name) { return this.attributes[name] ?? null; },
       hasAttribute(name) { return this.attributes[name] != null; },
@@ -43,7 +43,17 @@ async function setup(t) {
       prepend(n) { n.parent = this; this.children.unshift(n); },
       insertBefore(n, ref) { n.parent = this; this.children.splice(Math.max(0, this.children.indexOf(ref)), 0, n); },
       addEventListener(type, fn) { listeners.set(type, fn); },
-      fire(type) { return listeners.get(type)?.(); } };
+      fire(type, event) { return listeners.get(type)?.(event); } };
+    // 浏览器语义：textContent = "" 清空子节点（重建引用/@ 条依赖这一点）。
+    Object.defineProperty(node, "textContent", {
+      configurable: true,
+      get: () => node._text + node.children.map((child) => child.textContent || "").join(""),
+      set: (value) => {
+        node._text = String(value == null ? "" : value);
+        if (node._text === "") node.children = [];
+      },
+    });
+    return node;
   };
   const nodes = { online: card, "panel-online": panel };
   const document = {
@@ -55,7 +65,17 @@ async function setup(t) {
   };
   globalThis.document = document;
   globalThis.window = { confirm: () => true };
-  t.after(() => { delete globalThis.document; delete globalThis.window; });
+  const savedLocation = Object.getOwnPropertyDescriptor(globalThis, "location");
+  Object.defineProperty(globalThis, "location", {
+    configurable: true,
+    value: { origin: "https://test.invalid", host: "test.invalid", protocol: "https:" },
+  });
+  t.after(() => {
+    delete globalThis.document;
+    delete globalThis.window;
+    if (savedLocation) Object.defineProperty(globalThis, "location", savedLocation);
+    else delete globalThis.location;
+  });
   const savedStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => null } });
   t.after(() => {
@@ -68,9 +88,9 @@ async function setup(t) {
   t.mock.method(globalThis, "clearTimeout", (id) => timers.delete(id));
   const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Unexpected fetch"); });
   // Exercise the real controller without exposing its internals in the browser module.
-  const code = `${source}\nexport { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, pickMention, closeChatMenu,
-    joinPairedRoom, roomChatEnabled, agentSeated,
-    lobbyComposer, mentionFromRoster, openChatMenu, publishAgentAvatar, resignButton, renderRoom, roomSeatAvatar };\n// ${t.name}`;
+  const code = `${source}\nstartLobbyChatLink = () => {}; ${roomChat ? "" : "startRoomChatLink = () => {};"}\nexport { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, pickMention, closeChatMenu,
+    joinPairedRoom, roomChatEnabled, agentSeated, ensureLobbyChatView,
+    mentionFromRoster, openChatMenu, publishAgentAvatar, resignButton, renderRoom, roomSeatAvatar, stopRoomChatLink };\n// ${t.name}`;
   const hub = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
   const toasts = () => document.body.children.find((node) => node.className === "toast-root")?.children ?? [];
   return { ...hub, fetch, nodes, timers, toasts };
@@ -266,10 +286,13 @@ async function chatSetup(t) {
   hub.fetch.mock.mockImplementationOnce(async () => reply(chatLobby));
   await hub.loadOnline();
   const mountComposer = () => {
-    const wrapper = hub.lobbyComposer();
-    const [input, send] = wrapper.children.at(-1).children;
+    // 聊天列常驻：同一个输入区在多次「重建」之间复用（这正是目标行为）。
+    const view = hub.ensureLobbyChatView();
+    const input = view.input;
+    const send = view.send;
     hub.nodes.composer = input;
-    return { wrapper, input, send: () => send.fire("click"), type(value) { input.value = value; input.fire("input"); } };
+    return { wrapper: view.col, replyBar: view.replyBar, mentionBar: view.mentionBar, input,
+      send: () => send.fire("click"), type(value) { input.value = value; input.fire("input"); } };
   };
   const chooseQuote = (line) => {
     const menus = globalThis.document.body.children;
@@ -303,7 +326,8 @@ test("a failed send restores an untouched draft and attachments into the rebuilt
   nodes.online.dataset.state = "not rendered";
   finish(declined());
   await pending;
-  assert.equal(original.input.value, ""); // The old node is never used for recovery.
+  // 面板常驻：original 与 current 是同一个输入框；失败只回填到空输入框。
+  assert.equal(original.input, current.input);
   assert.equal(ONLINE.lobbyReply.msgId, quoted(1).msgId);
   assert.deepEqual(ONLINE.lobbyMentions, [sameName[0]]);
   assert.equal(current.input.value, "first @Same Name");
@@ -360,8 +384,8 @@ test("same-name roster mentions put raw names in the body and keep distinct chip
   for (const person of sameName) mentionFromRoster(person);
   const rebuilt = mountComposer();
   assert.equal(rebuilt.input.value, "hello @Same Name @Same Name ");
-  const chips = rebuilt.wrapper.children[0].children;
-  assert.deepEqual(chips.map((chip) => [chip.textContent, chip.dataset.uid]), [
+  const chips = rebuilt.mentionBar.children;
+  assert.deepEqual(chips.map((chip) => [chip._text, chip.dataset.uid]), [
     ["@Same Name · AAAA", sameName[0].identity_id], ["@Same Name · BBBB", sameName[1].identity_id],
   ]);
   fetch.mock.mockImplementationOnce(async () => declined());
@@ -418,6 +442,44 @@ const roomState = (status, version, seq) => ({
   room: { room_id: room, kind: "gomoku", status, version, seq, chat: [], seat: null, host_identity: "id_host" },
 });
 
+test("room spectator chat stays writable while the room is live, and closes with the room", async (t) => {
+  const { ONLINE, roomChatEnabled } = await setup(t);
+  ONLINE.data = { connected: true, writable: true, room: null, spectatorRoom: { id: room }, profiles: {} };
+  const watchingRoom = { id: room, status: "playing", viewerRole: "spectator", seat: null };
+  assert.equal(roomChatEnabled(watchingRoom), true, "已准入观战者可以发言");
+  assert.equal(roomChatEnabled(watchingRoom, { watch: true }), true, "渲染层的观战标记不再禁言");
+  assert.equal(roomChatEnabled({ ...watchingRoom, status: "settled" }), false, "终局后只读");
+  assert.equal(roomChatEnabled({ ...watchingRoom, status: "archived" }), false);
+  ONLINE.data.writable = false;
+  assert.equal(roomChatEnabled(watchingRoom), false, "只读部署不能发言");
+});
+
+test("room spectator render actually enables the composer", async (t) => {
+  const { ONLINE, renderRoom } = await setup(t);
+  const spectatorRoom = {
+    id: room, kind: "gomoku", status: "playing", version: 1, seq: 1,
+    viewerRole: "spectator", seat: null, chairEpoch: null, host: "id_host",
+    seats: [
+      { seat: 0, occupied: true, ready: true, person: { display: "A", kind: "human", identity_id: "id_a" } },
+      { seat: 1, occupied: true, ready: true, person: { display: "B", kind: "human", identity_id: "id_b" } },
+    ],
+    occupants: [], participants: [], chat: [], chatSeq: 0, chatTruncated: false,
+    agentDriving: false, turn: null, outcome: null, notice: null, view: null,
+  };
+  ONLINE.data = {
+    configured: true, connected: true, writable: true,
+    profiles: { human: null, agent: null }, lobby: null,
+    room: null, spectatorRoom, agentRoom: null, installationSeatedRooms: [],
+  };
+  const slot = globalThis.document.createElement("div");
+  renderRoom(slot, spectatorRoom);
+  const shell = ONLINE.roomShell;
+  const find = (node, cls) => (node.className === cls ? node
+    : node.children?.map((child) => find(child, cls)).find(Boolean));
+  assert.equal(shell.chat.isEnabled(), true, "观战房聊天面板应处于可输入状态");
+  assert.equal(find(shell.chat.root, "chat-win-text").disabled, false, "观战 composer 不应被禁用");
+});
+
 test("room seat avatars pass an allowed URL to the shared renderer and fall back for disallowed URLs", async (t) => {
   const { ONLINE, roomSeatAvatar } = await setup(t);
   ONLINE.data = { base_url: "https://lobby.example" };
@@ -432,7 +494,7 @@ test("polling refreshes local control and pause without a board version change",
   const slot = globalThis.document.createElement("div");
   const initial = {
     id: room, kind: "uno", status: "playing", version: 3, seq: 5, seat: 0,
-    viewerRole: "player", participants: [], chat: [],
+    viewerRole: "player", participants: [], chat: [], agentDriving: false,
     turn: { seat: 1, turnId: 1, phase: "active" },
     seats: [
       { seat: 0, occupied: true, person: { kind: "human", display: "Me" } },
@@ -443,13 +505,13 @@ test("polling refreshes local control and pause without a board version change",
   ONLINE.moveRoom = room;
   renderRoom(slot, initial);
   const shell = ONLINE.roomShell;
-  const delegateLabel = () => shell.actionRow.children.filter((node) => node.id === "online-delegate").at(-1).textContent;
+const delegateLabel = () => shell.actionRow.children.filter((node) => node.id === "online-delegate").at(-1).textContent;
   assert.equal(delegateLabel(), "让AI 队友代出");
 
   renderRoom(slot, { ...initial, seq: 6, turn: { ...initial.turn, phase: "grace" } });
   assert.equal(shell.room, initial, "non-visible changes do not repaint the room");
 
-  const next = { ...initial, seq: 7, agentDriving: true, turn: { ...initial.turn, phase: "paused" } };
+const next = { ...initial, seq: 7, agentDriving: true, turn: { ...initial.turn, phase: "paused" } };
   const delegated = { ...next, turn: initial.turn };
   renderRoom(slot, delegated);
   assert.equal(ONLINE.roomShell, shell);
@@ -462,7 +524,6 @@ test("polling refreshes local control and pause without a board version change",
 
 test("房间壳跨轮询复用：聊天面板与输入框不被重绘，新消息只追加", async (t) => {
   const { ONLINE, renderRoom } = await setup(t);
-  ONLINE.historyTried.add(room); // 跳过首帧自动回填（否则会去拉聊天历史）
   const roomView = { id: room, kind: "gomoku", status: "waiting", version: 3, seq: 5,
     seats: [], occupants: [], participants: [], chat: [], chatSeq: 0, chatTruncated: false, seat: null,
     viewerRole: "spectator", host: "id_host", agentDriving: false, chairEpoch: null, turn: null, outcome: null, notice: null };
@@ -476,14 +537,91 @@ test("房间壳跨轮询复用：聊天面板与输入框不被重绘，新消�
   const panel = shell.chat;
   const chatRoot = panel.root;
 
-  // 下一帧：多了一条聊天。壳与面板都不该换新的（输入框/滚动/焦点才有地方留住）。
-  const next = { ...roomView, chatSeq: 1, chat: [{ key: "1", seq: 1, kind: "human", display: "A", text: "hi" }] };
+  // 实时行由 WS 链接喂进同一个面板；下一帧壳与面板都不该换新的。
+  panel.replaceAll([]);
+  panel.sync([{ id: "msg:1", ts: 1, role: "player", sender: "A", text: "hi", mine: false }]);
+  const next = { ...roomView, version: 4, seq: 6 };
   renderRoom(slot, next);
   assert.equal(ONLINE.roomShell, shell, "同一间房复用同一个壳");
   assert.equal(shell.chat, panel, "聊天面板不被重建");
   assert.equal(shell.chat.root, chatRoot);
   assert.equal(panel.state().list.length, 1, "新消息进到同一个面板里");
   assert.equal(panel.state().list[0].text, "hi");
+  // 再追加一条：仍复用同一个 root（不整块重绘）。
+  panel.sync([{ id: "msg:2", ts: 2, role: "player", sender: "B", text: "yo", mine: false }]);
+  assert.equal(panel.root, chatRoot);
+  assert.deepEqual(panel.state().list.map((m) => m.text), ["hi", "yo"]);
+});
+
+test("GAME ROOM merges local history with a bounded live tail without appending stale replays", async (t) => {
+  const { ONLINE, renderRoom, fetch, timers, stopRoomChatLink } = await setup(t, { roomChat: true });
+  const sockets = [];
+  const savedSocket = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
+  Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: class {
+    constructor(url) { this.url = new URL(url); sockets.push(this); }
+    frame(frame) { this.onmessage?.({ data: JSON.stringify(frame) }); }
+    close() { this.onclose?.(); }
+  } });
+  t.after(() => {
+    stopRoomChatLink();
+    if (savedSocket) Object.defineProperty(globalThis, "WebSocket", savedSocket);
+    else delete globalThis.WebSocket;
+  });
+  const row = (n, text = `${n}`) => ({
+    msg_id: `m-1764000000000-${String(n).padStart(8, "0")}-abcd`, text, ts: 1764000000000,
+  });
+  const page = (lines, offset) => reply({ lines, scope: "room", window: 50, cursor: { epoch: "test", offset } });
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const roomView = { id: room, kind: "gomoku", status: "waiting", seats: [], occupants: [], participants: [],
+    viewerRole: "spectator", turn: null, outcome: null, notice: null };
+  ONLINE.data = { connected: true, room: roomView, profiles: {}, lobby: null };
+  const slot = document.createElement("div");
+  fetch.mock.mockImplementationOnce(async () => page([], 0));
+  renderRoom(slot, roomView);
+  await flush();
+  const messages = () => ONLINE.roomShell.chat.state().list.map((msg) => msg.text);
+  assert.deepEqual(messages(), []);
+  sockets[0].frame({ type: "hello", lines: [row(7), row(1)], gap: false });
+  assert.deepEqual(messages(), ["1", "7"], "empty archive has no floor; live rows sort by ID");
+
+  fetch.mock.mockImplementationOnce(async () => page([row(3, "local 3"), row(4, "local 4"),
+    { id: "legacy", text: "local legacy", ts: 1763999999999 }], 5));
+  sockets[0].close();
+  const retry = [...timers.values()].at(-1);
+  retry();
+  await flush();
+  assert.equal(sockets[1].url.searchParams.get("offset"), "5");
+  const afterHistory = messages();
+  sockets[1].frame({ type: "hello", lines: [row(2), row(4, "relay 4"), row(6)], gap: false });
+  sockets[1].frame({ type: "chat", line: row(1) });
+  sockets[1].frame({ type: "chat", line: row(5) });
+  assert.deepEqual(messages(), ["local 3", "local 4", "local legacy", "5", "6", "7"]);
+  assert.deepEqual(afterHistory, ["local 3", "local 4", "local legacy", "7"],
+    "new history prunes stale buffered rows, preserves archive order, and retains the unarchived race row");
+
+  const panel = ONLINE.roomShell.chat;
+  const find = (node, className) => node.className === className ? node
+    : node.children?.map((child) => find(child, className)).find(Boolean);
+  ONLINE.data.writable = true;
+  panel.setEnabled(true);
+  await flush();
+  let finishSend;
+  let sentRid = "";
+  fetch.mock.mockImplementationOnce((url, opts) => new Promise((resolve) => {
+    try { sentRid = JSON.parse(opts.body).rid || ""; } catch { sentRid = ""; }
+    finishSend = resolve;
+  }));
+  find(panel.root, "chat-win-text").value = "draft 8";
+  find(panel.root, "chat-win-input").fire("submit", { preventDefault() {} });
+  assert.equal(messages().at(-1), "draft 8");
+  sockets[1].frame({ type: "chat", line: row(8, "echo 8") });
+  const fetchesBeforeAck = fetch.mock.calls.length;
+  // 真实后端的聊天 ACK 只带 `{applied, msg_id, chat_seq}`，不带 rid；它仍然是
+  // 一次完整结果，不能再触发一次 GET /online。
+  finishSend(reply({ applied: true, msg_id: row(8).msg_id }));
+  await flush();
+  assert.deepEqual(messages().slice(-2), ["7", "echo 8"], "late ACK removes optimistic row without overriding the echo");
+  assert.equal(fetch.mock.calls.length, fetchesBeforeAck, "ACK（无 rid）已带完整结果，不再额外 GET /online");
 });
 
 test("a restart that rewinds the room version is accepted when the durable seq moves forward", async (t) => {
@@ -629,7 +767,7 @@ test("座位卡显示谁在执子：代下时画 AI 且不标「你」，AI 在�
   // 卡面写着 AI 的昵称：同一张卡上补一枚棋种措辞的代下片（共享渲染核心的 extraChipsOf）。
   assert.ok(textOf(driving).includes("代下"), "代下的那一席挂代下片");
   assert.ok(classOf(driving).includes("pill accent"), "代下片与本地对局同一套样式");
-  assert.equal(textOf(driving).split("代下").length - 1, 1, "只有代下的那一席挂，对手席不挂");
+  assert.equal(classOf(driving).split("pill accent").length - 1, 1, "只有代下的那一席挂，对手席不挂");
 
   // 3) 本机 AI 自己占着椅子：画 AI，人称折成 -1，同样不标「你」。
   const seated = render(view({
@@ -732,7 +870,7 @@ test("人称折成 -1 只认权威椅主：AI 只是在房名单里不等于持�
   assert.equal(delegated.agentDriving, true, "夹具确实是本机代下");
   assert.ok(textOf(seatsOf()).includes("AI 队友"), "代下那一席改画 AI 的昵称");
   assert.equal(classOf(seatsOf()).includes("pill you"), false, "代下那一席不是「你」");
-  assert.equal(textOf(seatsOf()).split("代下").length - 1, 1, "代下片仍挂在这一席，不被别处的 AI 椅子压掉");
+  assert.equal(classOf(seatsOf()).split("pill accent").length - 1, 1, "代下片仍挂在这一席，不被别处的 AI 椅子压掉");
 
   // 6) 等待房换席给人类之后：权威名单只剩人类，本席照常是「你」，AI 不算在席。
   render({ ...waiting,

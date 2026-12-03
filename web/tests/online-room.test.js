@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 import {
+  chatLineMessage,
   chatMessages,
   mergeMoveRows,
   movePageOf,
@@ -69,6 +70,33 @@ test("roomMatch：座位带上座位号与权威 person，观战人称折成 -1"
   assert.equal(watching.spectator, true);
 });
 
+test("roomMatch：在线 AI 座位带自己的公开称呼", () => {
+  const match = roomMatch(playingRoom());
+  assert.equal(match.seats[0].kind, "human");
+  assert.equal(match.seats[1].kind, "ai", "远端/本机 AI 都按座位在线昵称显示");
+  assert.equal(match.seats[1].name, "搭档");
+});
+
+test("settledText：胜者按实际出手的 AI 称呼（对手席认权威 driver）", () => {
+  const room = playingRoom({ status: "settled", outcome: { winners: [1] } });
+  room.seats[1] = {
+    ...room.seats[1],
+    person: person({ identity_id: "id_b", display: "skyzhishui" }),
+    driver: person({ identity_id: "id_d", display: "诺里", kind: "agent" }),
+  };
+  assert.equal(settledText(room), "本局结束：诺里 胜");
+
+  // 本方席沿用座位卡口径：椅主本人，不被自己的代下提示改写。
+  const own = playingRoom({ status: "settled", outcome: { winners: [0] } });
+  own.seats[0].driver = person({ identity_id: "id_d", display: "诺里", kind: "agent" });
+  assert.equal(settledText(own), "本局结束：阿空 胜");
+
+  // 本地执子开关打开时，本方席也按实际出手的 AI 称呼（人椅主 + AI 代下）。
+  const delegated = playingRoom({ status: "settled", outcome: { winners: [0] }, agentDriving: true });
+  delegated.seats[0].driver = person({ identity_id: "id_d", display: "诺里", kind: "agent" });
+  assert.equal(settledText(delegated), "本局结束：诺里 胜");
+});
+
 test("roomMatch：座位顺序从本人座位起环绕，换座只是镜像", () => {
   const mine = playingRoom({ seat: 1 });
   assert.deepEqual(roomMatch(mine).order, [1, 0]);
@@ -85,7 +113,6 @@ test("roomMatch：终局文案进 matchLike", () => {
   assert.equal(settledText(playingRoom({ status: "settled", outcome: { reason: "forfeit" } })), "本局结束：对手认输");
   assert.equal(settledText(playingRoom({ status: "settled" })), "本局结束");
   assert.equal(settledText(playingRoom()), "", "未终局不编造结果");
-
 });
 
 test("roomMatch：走子日志原样透传（行模型由 movesToLog 归一）", () => {
@@ -351,6 +378,30 @@ test("chatMessages：房间聊天行 → 面板消息（纯附件行也是消息
 
 /* ---------------- 走子日志分页 ---------------- */
 
+test("chatLineMessage：纯媒体目标给「图片/语音」摘要，窗口外才回落本地摘录或未知", () => {
+  const media = (kind) => ({ kind, mediaId: "a".repeat(64) });
+  const line = (target, quote = {}) => ({
+    key: "msg:m-2", msgId: "m-2", role: "player", sender: "阿空", uid: "id_a",
+    text: "回复", ts: 1764000000000, quote: { msg_id: "m-1", ...quote },
+  });
+  const indexOf = (target) => ({ get: (id) => (id === "m-1" ? target : null) });
+
+  assert.equal(chatLineMessage(line(null), indexOf({
+    key: "msg:m-1", msgId: "m-1", text: "", sender: "图", media: media("image"),
+  })).quote.text, "图片");
+  assert.equal(chatLineMessage(line(null), indexOf({
+    key: "msg:m-1", msgId: "m-1", text: "", sender: "语音", media: media("voice"),
+  })).quote.text, "语音");
+  assert.equal(chatLineMessage(line(null), indexOf({
+    key: "msg:m-1", msgId: "m-1", text: "正文优先", sender: "文", media: media("image"),
+  })).quote.text, "正文优先");
+  const outside = chatLineMessage(line(null, { text: "窗口外的本地摘录" }), indexOf(null));
+  assert.equal(outside.quote.text, "窗口外的本地摘录");
+  assert.equal(outside.quote.missing, undefined);
+  const unknown = chatLineMessage(line(null), indexOf(null));
+  assert.equal(unknown.quote.missing, true);
+});
+
 test("movePageOf：只认真正的走子页，外层包一层也能剥开", () => {
   assert.equal(movePageOf(null), null);
   assert.equal(movePageOf([]), null, "裸数组不是页面");
@@ -483,6 +534,9 @@ test("在线房间：日志面板接 room.move.history，旧服务端优雅降�
   assert.match(hub, /markUnsupported\("moves"\)/, "旧服务端 → 收起入口并给说明");
   assert.match(hub, /\[404, 405, 501\]\.includes\(status\)/);
   assert.match(hub, /capability\("moves"\)/);
+  // 观战与玩家同一条读权：不再按 watch 提前返回。
+  assert.doesNotMatch(hub, /if \(ctx\.watch\) return;/);
+  assert.match(hub, /观战与玩家同一条读权/);
   // 分页在面板底部，与本地面板同一行高节奏。
   assert.match(read("app.css"), /\.online-room \.log-more \{[^}]*min-height/);
 });
@@ -490,11 +544,21 @@ test("在线房间：日志面板接 room.move.history，旧服务端优雅降�
 test("在线房间：仅在本房被拒或无接口时隐藏日志分页入口", () => {
   assert.match(hub, /denied: ONLINE\.moveDenied === shell\.room\.id/);
   assert.match(hub, /more\.classList\.toggle\("hidden", !supported \|\| denied\)/);
+  // 观战席与玩家使用同一条自动补拉路径（服务端允许 admitted spectator 读取）。
   // 403/409 只影响本房：不走会话级 markUnsupported。
   const deniedBranch = hub.slice(hub.indexOf('} else if (status === 403 || status === 409) {'),
     hub.indexOf('    } else {', hub.indexOf('} else if (status === 403 || status === 409) {')));
   assert.doesNotMatch(deniedBranch, /markUnsupported/, "403/409 不得封全局能力");
   assert.match(deniedBranch, /ONLINE\.moveDenied = room\.id/);
+});
+
+test("AI 在席的房：本方入口是「加入游戏」，加入 / 接管 / 代下三种动作分离", () => {
+  assert.match(hub, /function pairedAgentRoom\(roomId\)/);
+  assert.match(hub, /const paired = pairedAgentRoom\(card\.id\)/);
+  assert.match(hub, /roomSubscribe: "room\.subscribe"/);
+  assert.match(hub, /async function joinPairedRoom\(roomId\)/);
+  // 椅主仍是本机 AI 时先接管，不能直接显示「让 AI 代下」。
+  assert.match(hub, /room\.seat !== null && !ownsAiSeat\(room\)/);
 });
 
 test("在线房间：舞台/侧栏由共享渲染核心与聊天面板拼出，不另写一套外壳", () => {

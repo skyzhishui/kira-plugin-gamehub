@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+import time
 from collections import OrderedDict
 from typing import NamedTuple
 from weakref import ref
@@ -13,8 +14,12 @@ from .lobby_media import LobbyMediaError, attachment
 from .session import LOBBY_SID, ONLINE_ROOM_GROUP, ONLINE_ROOM_SID, PAGE_USER_ID, ensure_online_room_session
 
 if __package__.count("."):
+    from ..chat_history import AGENT_USER_PREFIX, GH_ONLINE_PREFIX, PLAYER_USER_PREFIX, SPECTATOR_USER_PREFIX
+    from ..live_chat import room_store_key
     from ..online import LobbyMediaWrite, OnlineError, _LOBBY_MSG_ID, _RID, _SECRET_TEXT, _UID, _matches, _media_ref
 else:  # Standalone plugin tests.
+    from chat_history import AGENT_USER_PREFIX, GH_ONLINE_PREFIX, PLAYER_USER_PREFIX, SPECTATOR_USER_PREFIX
+    from live_chat import room_store_key
     from online import LobbyMediaWrite, OnlineError, _LOBBY_MSG_ID, _RID, _SECRET_TEXT, _UID, _matches, _media_ref
 
 _MAX_TEXT = 500
@@ -80,6 +85,24 @@ def _text(value) -> str:
     return value
 
 
+def _local_display(link) -> str:
+    """This install's online nickname for its own human.
+
+    A line accepted by the authority is archived and published under the name
+    peers already see ("saku"), never the host page's fixed "Admin" alias.
+    Falls back only when the online profile is unavailable.
+    """
+    get = getattr(link, "self_display", None)
+    if callable(get):
+        try:
+            display = get("human")
+        except Exception:  # a partial link still has to archive the accepted line
+            display = ""
+        if isinstance(display, str) and display.strip():
+            return display.strip()
+    return "Admin"
+
+
 def _lobby_payload(elements, link, text: str) -> dict:
     from core.chat.message_elements import At, Reply
 
@@ -90,13 +113,50 @@ def _lobby_payload(elements, link, text: str) -> dict:
     mentions = dict.fromkeys(uid for uid in targets if _matches(_UID, uid))
     if mentions:
         payload["mentions"] = [{"identity_id": uid} for uid in list(mentions)[:8]]
-    # Forward explicit references only; automatic quoting can bounce replies between agents.
+    # Forward explicit references only; the authority accepts just the msg_id.
     for element in elements:
-        if (isinstance(element, Reply) and _matches(_LOBBY_MSG_ID, element.message_id)
-                and (seq := link.lobby_reference(element.message_id)) is not None):
-            payload["quote"] = {"seq": seq, "msg_id": element.message_id}
+        if isinstance(element, Reply) and _matches(_LOBBY_MSG_ID, element.message_id):
+            payload["quote"] = {"msg_id": element.message_id}
             break
     return payload
+
+
+def _quote_id(payload: dict) -> str | None:
+    quote = payload.get("quote") if isinstance(payload, dict) else None
+    if (isinstance(quote, dict) and quote.keys() == {"msg_id"}
+            and _matches(_LOBBY_MSG_ID, quote.get("msg_id"))):
+        return quote["msg_id"]
+    return None
+
+
+def _quote_excerpt(link, scope: str, msg_id: str) -> str | None:
+    """Resolve a quote only inside the current live window / own-line index."""
+    if scope == "lobby" and (own := link.own_lobby_excerpt(msg_id)) is not None:
+        return own[0][:160] or None
+    store = link.live_store()
+    event = store.find("lobby" if scope == "lobby" else room_store_key(scope), msg_id)
+    if not isinstance(event, dict):
+        return None
+    text = event.get("text")
+    return text[:160] if isinstance(text, str) and text else None
+
+
+def _roster_displays(link) -> dict[str, str | None]:
+    """Authority displays for local mentions; never trust the page payload."""
+    getter = getattr(link, "state", None)
+    try:
+        state = getter() if callable(getter) else None
+    except Exception:  # noqa: BLE001 - a missing snapshot degrades to no nickname
+        return {}
+    lobby = state.get("lobby") if isinstance(state, dict) else None
+    displays: dict[str, str | None] = {}
+    for row in (lobby or {}).get("roster") or ():
+        if not isinstance(row, dict):
+            continue
+        uid, display = row.get("identity_id"), row.get("display")
+        if isinstance(uid, str):
+            displays[uid] = display if isinstance(display, str) else None
+    return displays
 
 
 class OnlineChat:
@@ -106,11 +166,19 @@ class OnlineChat:
         self._terminal: OrderedDict[tuple, str] = OrderedDict()
         self._lobby_sent: OrderedDict[tuple, object] = OrderedDict()
         self._lobby_pending: set[tuple] = set()
+        # ACK-derived authority ids for the adapter-owned lobby sticker send.
+        # The host row is created before the adapter ACK, so its delivery hook
+        # looks the id up here instead of sending the sticker a second time.
+        self._direct_lobby: OrderedDict[int, tuple[int, object, str]] = OrderedDict()
         self._lobby_media_writes: OrderedDict[tuple, tuple[ref, LobbyMediaWrite, dict, tuple[str, bytes]]] = OrderedDict()
         self._room_sent: OrderedDict[tuple, object] = OrderedDict()
         self._room_pending: set[tuple] = set()
         self._room_writes: OrderedDict[tuple, tuple[object, LobbyMediaWrite, str, tuple[str, bytes] | None]] = OrderedDict()
         self._terminal_lock = asyncio.Lock()
+        self._mirror_seen: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._mirror_pending: set[tuple[str, str]] = set()
+        self._mirror_tasks: set[asyncio.Task] = set()
+        self._ack_lobby_seen: OrderedDict[tuple[str, str], None] = OrderedDict()
 
     def room_scope(self, room: str, source: str, generation: str | None = None) -> RoomScope | None:
         link = getattr(self._plugin, "online_link", None)
@@ -171,20 +239,18 @@ class OnlineChat:
             logger.warning("GameHub spectator message could not enter host history")
 
     async def accepted(self, link, command, room, payload, result, *, generation=None):
-        """Mirror authenticated room writes; the lobby has a separate live contract."""
+        """ACK-triggered local room write: trigger the host or archive silently."""
         if (command != "room.chat" or link is not self._plugin.online_link
-                or not getattr(self._plugin.settings, "page_chat_enabled", True)
+                or not self._enabled() or not isinstance(result, dict)
                 or result.get("applied") is not True or not isinstance(payload, dict)):
             return
-        # Accept the authority's optional attachment reference without
-        # inventing a local download path. Like the lobby, only text wakes the
-        # host; a media-only line stays in the room's own page history.
         if payload.get("media") is not None and _media_ref(payload["media"]) is None:
             return
         text = _text(payload.get("text"))
         identity = link.local_chat_identity()
-        seq = result.get("chat_seq")
-        if not text or not link.safe_chat_text(text) or not isinstance(identity, str) or type(seq) is not int or seq < 1:
+        msg_id, seq = result.get("msg_id"), result.get("chat_seq")
+        if (not text or not link.safe_chat_text(text) or not isinstance(identity, str)
+                or not _matches(_LOBBY_MSG_ID, msg_id) or type(seq) is not int or seq < 1):
             return
         if not isinstance(room, str) or not _ROOM_ID.fullmatch(room) or generation is None:
             return
@@ -192,19 +258,215 @@ class OnlineChat:
         if (scope is None or scope.link is not link or scope.source != "human" or scope.room != room
                 or not self.is_live(scope)):
             return
-        key = (id(link), identity, room, scope.generation, seq)
+        key = (id(link), identity, room, scope.generation, msg_id)
         if key in self._seen:
             return
         # Reserve before awaiting; a failed publication may retry from the same origin.
         self._seen[key] = None
         published = False
         try:
-            published = await self._publish(text, scope, mentioned=self.room_playing(scope))
+            if self.room_playing(scope):
+                published = await self._publish(
+                    text, scope, mentioned=True, message_id=GH_ONLINE_PREFIX + msg_id,
+                    references=self._references(link, payload, scope.room),
+                )
+            else:
+                await self._archive_line(
+                    link, scope=room, msg_id=msg_id, text=text, uid=PAGE_USER_ID,
+                    display=_local_display(link), role="player", quote=_quote_id(payload),
+                )
+                published = True
         finally:
             if not published:
                 self._seen.pop(key, None)
         if len(self._seen) > _MAX_SEEN:
             self._seen.popitem(last=False)
+
+    async def acknowledged_lobby(self, link, payload: dict, result: dict) -> None:
+        """ACK-triggered local lobby write: the host pipeline owns persistence."""
+        if (link is not self._plugin.online_link or not self._enabled()
+                or not isinstance(payload, dict) or not isinstance(result, dict)
+                or result.get("applied") is not True):
+            return
+        text = _text(payload.get("text"))
+        msg_id, seq = result.get("msg_id"), result.get("seq")
+        if not text or not link.safe_chat_text(text) or not _matches(_LOBBY_MSG_ID, msg_id):
+            return
+        key = ("lobby", msg_id)
+        if key in self._ack_lobby_seen:
+            return
+        self._ack_lobby_seen[key] = None
+        if len(self._ack_lobby_seen) > _MAX_SEEN:
+            self._ack_lobby_seen.popitem(last=False)
+        link.remember_own_lobby(msg_id, text, _local_display(link))
+        # Same mention semantics as live remote lines: an explicit @ for this
+        # agent or a quote of one of this connection's own lines.
+        scope = link.lobby_agent_scope()
+        displays = _roster_displays(link)
+        mentions = [{**item, "display": displays.get(item["identity_id"])}
+                    for item in (payload.get("mentions") or [])[:8]
+                    if isinstance(item, dict) and _matches(_UID, item.get("identity_id"))]
+        quote_id = _quote_id(payload)
+        at = scope is not None and any(item["identity_id"] == scope[0] for item in mentions)
+        mentioned = at or (quote_id is not None and link.is_own_lobby(quote_id))
+        from .group_chat import _build_event
+
+        event = _build_event(
+            self._plugin, PAGE_USER_ID, _local_display(link), text, role="player", group_id="lobby",
+            message_id=GH_ONLINE_PREFIX + msg_id, self_id=link.lobby_agent_uid() or "gamehub-ai",
+            mentioned=mentioned,
+            references=self._references(link, {**payload, "mentions": mentions}, "lobby"),
+        )
+        # The ACK's origin lets the reply batch resolve this line to the live
+        # agent ingress; using the human ingress would make the route stale as
+        # soon as that browser subscription changes.
+        if scope is not None and type(seq) is int and 0 < seq < (1 << 63):
+            event.extra[_LOBBY_KEY] = LobbyOrigin(("agent", scope[1]), scope, seq, msg_id)
+        try:
+            await self._plugin.ctx.event_bus.publish(event)
+        except Exception:
+            self._ack_lobby_seen.pop(key, None)
+            raise
+
+    def _references(self, link, payload: dict, scope: str) -> list:
+        from core.chat.message_elements import At, Reply
+
+        refs = []
+        mentions = payload.get("mentions") if isinstance(payload, dict) else None
+        if isinstance(mentions, list):
+            for item in mentions[:8]:
+                if not isinstance(item, dict) or not _matches(_UID, item.get("identity_id")):
+                    continue
+                display = item.get("display")
+                refs.append(At(item["identity_id"],
+                               display if isinstance(display, str) and len(display) <= 128 else None))
+        quote_id = _quote_id(payload)
+        if quote_id is not None:
+            refs.append(Reply(quote_id, message_content=_quote_excerpt(link, scope, quote_id)))
+        return refs
+
+    def chat_mirror(self, scope: str, event: dict) -> None:
+        """Silent all-role mirror for room and agent-absent lobby frames."""
+        task = asyncio.create_task(self._mirror_event(scope, event))
+        self._mirror_tasks.add(task)
+        task.add_done_callback(self._mirror_tasks.discard)
+
+    async def _mirror_event(self, scope: str, event: dict) -> None:
+        link = self._plugin.online_link
+        if link is None or not self._enabled() or not isinstance(scope, str) or not isinstance(event, dict):
+            return
+        msg_id, sender = event.get("msg_id"), event.get("sender")
+        if not _matches(_LOBBY_MSG_ID, msg_id) or not isinstance(sender, dict):
+            return
+        uid, kind = sender.get("identity_id"), sender.get("kind")
+        if not _matches(_UID, uid) or kind not in ("human", "agent"):
+            return
+        spectator = scope != "lobby" and event.get("role") == "spectator"
+        if kind == "human" and uid == link.local_chat_identity() and not spectator:
+            return  # local player is persisted by its ACK
+        if kind == "agent" and uid == link.lobby_agent_uid():
+            return  # local AI outbound is persisted by the host send chain
+        if scope == "lobby":
+            sid, group = LOBBY_SID, "lobby"
+        elif _ROOM_ID.fullmatch(scope):
+            sid, group = ONLINE_ROOM_SID, ONLINE_ROOM_GROUP
+        else:
+            return
+        key = (scope, msg_id)
+        if key in self._mirror_seen or key in self._mirror_pending:
+            return
+        self._mirror_pending.add(key)
+        try:
+            media = event.get("media")
+            queue = getattr(self._plugin, "queue_online_media", None)
+            queued = queue(media) if isinstance(media, dict) and callable(queue) else None
+            if queued is not None and hasattr(queued, "__await__"):
+                try:
+                    await asyncio.shield(queued)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass  # cache failure degrades to text/placeholder
+            text = _text(event.get("text")) or ""
+            chain = self._chain(link, text, media, event.get("quote"), scope)
+            if not chain:
+                return
+            prefix = SPECTATOR_USER_PREFIX if spectator else PLAYER_USER_PREFIX if kind == "human" else AGENT_USER_PREFIX
+            await self._archive_now(link, sid=sid, group=group, message_id=GH_ONLINE_PREFIX + msg_id,
+                                    chain=chain, uid=prefix + uid,
+                                    display=sender.get("display") if isinstance(sender.get("display"), str) else "",
+                                    timestamp=event.get("ts"), role="spectator" if spectator else kind,
+                                    match_id=scope if scope != "lobby" else "")
+            self._mirror_seen[key] = None
+            if len(self._mirror_seen) > _MAX_SEEN:
+                self._mirror_seen.popitem(last=False)
+        finally:
+            self._mirror_pending.discard(key)
+
+    async def _archive_line(self, link, *, scope: str, msg_id: str, text: str, uid: str,
+                            display: str, role: str, quote: str | None = None) -> None:
+        sid, group = (LOBBY_SID, "lobby") if scope == "lobby" else (ONLINE_ROOM_SID, ONLINE_ROOM_GROUP)
+        chain = self._chain(link, text, None, quote, scope)
+        if not chain:
+            return
+        await self._archive_now(link, sid=sid, group=group, message_id=GH_ONLINE_PREFIX + msg_id,
+                                chain=chain, uid=uid, display=display, timestamp=int(time.time()),
+                                role=role, match_id=scope if scope != "lobby" else "")
+
+    def _chain(self, link, text: str, media, quote, scope: str) -> list:
+        from core.chat.message_elements import Json, Reply, Text
+
+        chain = []
+        if text:
+            chain.append(Text(text))
+        if isinstance(ref := _media_ref(media), dict):
+            # The host archives native files by content digest, not by authority ID.
+            # Keep the wire reference first for the online history projection.
+            chain.append(Json(ref))
+            element = self._media_element(ref)
+            if element is not None:
+                chain.append(element)
+        quote_id = _quote_id({"quote": quote}) if isinstance(quote, dict) else (
+            quote if isinstance(quote, str) else None)
+        if quote_id is not None and _matches(_LOBBY_MSG_ID, quote_id):
+            chain.append(Reply(quote_id, message_content=_quote_excerpt(link, scope, quote_id)))
+        return chain
+
+    def _media_element(self, media):
+        store = getattr(self._plugin, "online_media", None)
+        if store is None or not isinstance(media, dict):
+            return None
+        kind, media_id = media.get("kind"), media.get("media_id")
+        path = store.locate(kind, media_id)
+        if path is None:
+            return None
+        from core.chat.message_elements import Image, Record
+
+        mime = store.content_type(kind, media_id)
+        return Record(str(path), mime=mime) if kind == "voice" else Image(str(path), mime=mime)
+
+    async def _archive_now(self, link, *, sid: str, group: str, message_id: str, chain: list,
+                           uid: str, display: str, timestamp, role: str, match_id: str) -> None:
+        from core.chat.message_utils import KiraIMMessage, MessageChain
+        from core.chat.session import Group, User
+
+        service = getattr(self._plugin.ctx, "message_history", None)
+        if service is None:
+            return
+        ts = int(timestamp) if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool) else int(time.time())
+        message = KiraIMMessage(
+            message_id=message_id,
+            self_id=(link.lobby_agent_uid() if callable(getattr(link, "lobby_agent_uid", None)) else None) or "gamehub-ai",
+            chain=MessageChain(chain), timestamp=ts,
+            sender=User(uid, display or None), group=Group(group),
+            is_mentioned=False,
+            extra={"gamehub_role": role, "match_id": match_id},
+        )
+        try:
+            await service.record_incoming(message, sid, "gamehub")
+        except Exception:
+            from core.plugin import logger
+            logger.warning("GameHub online chat mirror could not be archived")
 
     def _enabled(self) -> bool:
         return getattr(self._plugin.settings, "page_chat_enabled", True)
@@ -222,12 +484,11 @@ class OnlineChat:
             return
         if any(not isinstance(m, dict) or not _matches(_UID, m.get("identity_id")) for m in mentions):
             return
-        quote = payload.get("quote")
-        if not (isinstance(quote, dict) and type(quote.get("seq")) is int and 0 < quote["seq"] < payload["seq"]
-                and _matches(_LOBBY_MSG_ID, quote.get("msg_id"))):
-            quote = None
+        quote_id = _quote_id(payload)
         at = any(m["identity_id"] == agent_uid for m in mentions)
-        quote_only = not at and quote is not None and link.lobby_reference(quote["msg_id"], own=True) == quote["seq"]
+        # A quote only counts as "addressed to this AI" when it targets one of
+        # this connection's own lines, resolved from the bounded own-line index.
+        quote_only = not at and quote_id is not None and link.is_own_lobby(quote_id)
         mentioned = at or quote_only
         # 大厅按普通群聊处理：本机玩家、远端玩家和远端 AI 的每条消息都进管线，
         # `mentioned` 只表示「被本机 AI @ 或引用它的消息」。回不回交给宿主会话
@@ -240,15 +501,23 @@ class OnlineChat:
             return value if isinstance(value, str) and len(value) <= limit and link.safe_chat_text(value) else None
 
         refs = [At(m["identity_id"], hint(m.get("display"), 128)) for m in mentions]
-        if quote is not None:
-            refs.append(Reply(quote["msg_id"], message_content=hint(quote.get("excerpt"), 160)))
+        if quote_id is not None:
+            refs.append(Reply(quote_id, message_content=hint(_quote_excerpt(link, "lobby", quote_id), 160)))
 
         origin = LobbyOrigin((kind, generation), scope, payload["seq"], payload["msg_id"])
-        event = _build_event(self._plugin, PAGE_USER_ID if kind == "human" else sender["identity_id"],
-                             "Admin" if kind == "human" else hint(sender["display"], 128) or "Player",
+        remote_uid = (AGENT_USER_PREFIX if sender["kind"] == "agent" else PLAYER_USER_PREFIX) + sender["identity_id"]
+        event = _build_event(self._plugin, remote_uid,
+                             hint(sender["display"], 128) or "Player",
                              text, role="agent" if sender["kind"] == "agent" else "player",
-                             group_id="lobby", message_id=origin.msg_id,
+                             group_id="lobby", message_id=GH_ONLINE_PREFIX + origin.msg_id,
                              self_id=agent_uid, mentioned=mentioned, references=refs)
+        # A text line and an attachment can arrive together. The silent mirror
+        # path already builds media elements from the same event; the addressed
+        # path must keep that attachment so archive/history projection does not
+        # lose it after a reload.
+        media = payload.get("media")
+        if isinstance(media, dict):
+            event.message.chain.extend(self._chain(link, "", media, None, "lobby"))
         event.extra[_LOBBY_KEY] = origin
         await self._plugin.ctx.event_bus.publish(event)
 
@@ -315,7 +584,8 @@ class OnlineChat:
                 raise OnlineError("rid_conflict", 409)
         return {"applied": True, "local_only": True}
 
-    async def _publish(self, text: str, scope: RoomScope, *, mentioned: bool | None = None) -> bool:
+    async def _publish(self, text: str, scope: RoomScope, *, mentioned: bool | None = None,
+                       message_id: str | None = None, references: list | None = None) -> bool:
         from core.plugin import logger
         from .group_chat import _build_event
 
@@ -323,8 +593,9 @@ class OnlineChat:
             await ensure_online_room_session(self._plugin)
             if not self.is_live(scope):
                 return False
-            event = _build_event(self._plugin, PAGE_USER_ID, "Admin", text, role="player", mentioned=mentioned,
-                                 group_id=ONLINE_ROOM_GROUP, match_id=scope.room)
+            event = _build_event(self._plugin, PAGE_USER_ID, _local_display(scope.link), text, role="player",
+                                 mentioned=mentioned, group_id=ONLINE_ROOM_GROUP, match_id=scope.room,
+                                 message_id=message_id, references=references)
             event.extra[_SCOPE_KEY] = scope
             await self._plugin.ctx.event_bus.publish(event)
             return True
@@ -334,7 +605,7 @@ class OnlineChat:
             logger.warning("GameHub online chat could not enter the host pipeline")
             return False
 
-    async def delivered_direct(self, action) -> None:
+    async def delivered_direct(self, action) -> str | None:
         """Forward a sticker send observed by the lobby adapter, with or without a reply batch."""
         from core.chat.message_elements import Sticker, Text
         from core.plugin import logger
@@ -342,34 +613,48 @@ class OnlineChat:
         try:
             link = getattr(self._plugin, "online_link", None)
             if link is None or not self._enabled():
-                return
+                return None
             elements = getattr(action, "message_list", ()) or ()
             if not any(isinstance(element, Sticker) for element in elements):
-                return
+                return None
             raw_text = "".join(e.text for e in elements if isinstance(e, Text))
             text = _text(raw_text)
             # 纯空白正文 + 合法附件按纯媒体发送；非空但不可安全转发的正文
             # （凭据样式/超长）仍然整条丢弃，不能只把附件发出去。
             if (raw_text.strip() and not text) or (text and not link.safe_chat_text(text)):
-                return
+                return None
             scope = link.lobby_agent_scope()
             ingress = link.lobby_live_ingress()
             if scope is None or not ingress:
-                return
+                return None
             media = await asyncio.to_thread(attachment, elements)
             if not text and media is None:
-                return
-            await link.reply_in_lobby(
+                return None
+            result = await link.reply_in_lobby(
                 scope, ingress, _lobby_payload(elements, link, text), media=media,
                 write=LobbyMediaWrite() if media is not None else None,
                 current=lambda: self._plugin.online_link is link and self._enabled(),
             )
+            if (isinstance(result, dict) and result.get("applied") is True
+                    and _matches(_LOBBY_MSG_ID, result.get("msg_id"))):
+                platform_id = GH_ONLINE_PREFIX + str(result["msg_id"])
+                key = id(action)
+                try:
+                    action_ref = ref(action)
+                except TypeError:  # non-weakrefable action: keep a strong bounded key
+                    action_ref = lambda: action  # noqa: E731
+                self._direct_lobby[key] = (id(link), action_ref, platform_id)
+                self._direct_lobby.move_to_end(key)
+                if len(self._direct_lobby) > _MAX_SEEN:
+                    self._direct_lobby.popitem(last=False)
+                return platform_id
         except (LobbyMediaError, OnlineError):
             logger.warning("GameHub online agent sticker was not sent")
         except Exception:  # A failed mirror must not fail the host adapter send.
             logger.warning("GameHub online agent sticker was not sent (unexpected error)")
+        return None
 
-    async def delivered(self, batch, action) -> None:
+    async def delivered(self, batch, action) -> str | None:
         sid = str(getattr(batch, "sid", "") or "")
         if sid not in (ONLINE_ROOM_SID, LOBBY_SID) or not self._enabled():
             return
@@ -377,14 +662,21 @@ class OnlineChat:
         from core.plugin import logger
 
         elements = getattr(action, "message_list", ()) or ()
+        link = getattr(self._plugin, "online_link", None)
+        if link is None:
+            return
         if sid == LOBBY_SID and any(isinstance(element, Sticker) for element in elements):
-            return  # The adapter sink owns all lobby sticker sends.
+            # The adapter sink already sent the sticker and cached its ACK id.
+            # Return that same authority id for the host's single outgoing row;
+            # never send the sticker again from this hook.
+            entry = self._direct_lobby.pop(id(action), None)
+            return (entry[2] if entry is not None and entry[0] == id(link) and entry[1]() is action
+                    else None)
         raw_text = "".join(e.text for e in elements if isinstance(e, Text))
         text = _text(raw_text)
         # `_stop_online` clears the link as soon as the host stops; a reply that
         # was already in flight must not dereference it here.
-        link = getattr(self._plugin, "online_link", None)
-        if link is None or (text and not link.safe_chat_text(text)):
+        if text and not link.safe_chat_text(text):
             return
         try:
             if sid == ONLINE_ROOM_SID:
@@ -427,14 +719,15 @@ class OnlineChat:
                         _, write, original_text, original_signature = prior
                         if signature != original_signature or text != original_text:
                             return
-                    applied = await link.reply_as_agent(scope.room, scope.generation, text,
-                                                        media=media, write=write, current=current)
-                    if applied:
+                    result = await link.reply_as_agent(scope.room, scope.generation, text,
+                                                       media=media, write=write, current=current)
+                    if isinstance(result, dict) and result.get("applied") is True:
                         self._room_writes.pop(key, None)
                         self._room_sent[key] = ref(action) if media is not None else action
                         self._room_sent.move_to_end(key)
                         if len(self._room_sent) > _MAX_SEEN:
                             self._room_sent.popitem(last=False)
+                        return GH_ONLINE_PREFIX + str(result["msg_id"])
                 finally:
                     self._room_pending.discard(key)
             else:
@@ -462,7 +755,7 @@ class OnlineChat:
                     if media is None:
                         if prior is not None:
                             return
-                        applied = await link.reply_in_lobby(scope, ingress, payload)
+                        result = await link.reply_in_lobby(scope, ingress, payload)
                     else:
                         signature = (media.kind, hashlib.sha256(media.data).digest())
                         if prior is None:
@@ -477,17 +770,19 @@ class OnlineChat:
                             if signature != original_signature or payload["text"] != original_payload["text"]:
                                 return
                             payload = original_payload
-                        applied = await link.reply_in_lobby(
+                        result = await link.reply_in_lobby(
                             scope, ingress, payload, media=media, write=write,
                             current=lambda: self._plugin.online_link is link and self._enabled(),
                         )
-                    if applied:
+                    if isinstance(result, dict) and result.get("applied") is True:
                         self._lobby_media_writes.pop(key, None)
                         self._lobby_sent[key] = ref(action) if media is not None else action
                         self._lobby_sent.move_to_end(key)
                         if len(self._lobby_sent) > _MAX_SEEN:
                             self._lobby_sent.popitem(last=False)
+                        return GH_ONLINE_PREFIX + str(result["msg_id"])
                 finally:
                     self._lobby_pending.discard(key)
         except (LobbyMediaError, OnlineError):
             logger.warning("GameHub online agent chat was not sent")
+        return None
