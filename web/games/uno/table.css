@@ -1089,6 +1089,33 @@ html.dark .uno-actions-row .btn.uno-challenge-btn {
 .uno-table[data-fit="xs"] { --uno-overlap: var(--uno-ol-xs); }
 .uno-table[data-fit="xxs"] { --uno-overlap: calc(var(--uno-card-w) - 7px); }
 
+/* 25+ 张（以及窄屏 22+ 张）固定步进仍可能比托盘宽：托盘自己横向滚动，
+ * 两端被压住的牌也能滑到可点位置。宽度按内容排布，不溢出时 auto 边距照旧居中。
+ * 只在小屏启用：桌面牌宽足够，保留「选中抬到托盘上沿」的原设计。 */
+@media (max-width: 880px) {
+  .uno-table[data-fit="xs"] .uno-hand,
+  .uno-table[data-fit="xxs"] .uno-hand {
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: thin;
+    overscroll-behavior-x: contain;
+  }
+  .uno-table[data-fit="xs"] .uno-hand-row,
+  .uno-table[data-fit="xxs"] .uno-hand-row {
+    width: max-content;
+    min-width: 0;
+    margin-inline: auto;
+  }
+  /* 滚动容器会裁掉「抬到托盘上沿」的选中牌：长手牌里改为抬到托盘内沿，
+   * 仍高于同排、保留粉色描边，又不被 overflow 截断。 */
+  .uno-table[data-fit="xs"] .uno-hand-row .uno-card.selected,
+  .uno-table[data-fit="xs"] .uno-hand-row .uno-card.selected:hover,
+  .uno-table[data-fit="xxs"] .uno-hand-row .uno-card.selected,
+  .uno-table[data-fit="xxs"] .uno-hand-row .uno-card.selected:hover {
+    transform: translateY(calc(-1 * max(0px, var(--uno-hand-pad-top, 22px) - 4px)));
+  }
+}
+
 /* 长手牌（19 张以上）取消扇形倾斜：叠压已经很密，再倾斜会互相遮住角标 */
 .uno-table[data-fit="xs"] .uno-hand-row .uno-card,
 .uno-table[data-fit="xxs"] .uno-hand-row .uno-card {
@@ -1182,7 +1209,9 @@ html.dark .uno-actions-row .btn.uno-challenge-btn {
 .uno-recent-card { width: 30px; height: 43px; }
 .uno-recent-card .uno-glyph { font-size: 13px; }
 .uno-recent-card .uno-num { font-size: 13px; }
-.uno-recent-card .uno-symbol { display: none; }
+/* 弃牌记录不显示角标，符号位图是唯一牌型线索：保留位图；
+ * 位图加载失败时（没有 has-symbol）继续用 CSS 字形兜底。 */
+.uno-recent-card .uno-symbol { display: block; }
 .uno-recent-card .uno-wheel { display: none; }
 
 @media (max-width: 480px) {

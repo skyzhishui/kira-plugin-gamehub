@@ -370,6 +370,28 @@ test("uno/table.css：作用域 + 四色 + 断点 + reduced-motion", () => {
   assert.doesNotMatch(css, /card-back\.jpg/, "KiraAI 牌背用 CSS 渐变，不复用 nori 位图");
 });
 
+test("uno/table.css：长手牌可横向滚动，弃牌记录保留功能牌符号", () => {
+  const css = read("games/uno/table.css");
+  // F12：25+ 张（以及 320px 的 22+ 张）超出托盘时不再只靠固定叠压，托盘可横向滚动
+  assert.match(
+    css,
+    /\.uno-table\[data-fit="xs"\] \.uno-hand,\s*\.uno-table\[data-fit="xxs"\] \.uno-hand \{[^}]*overflow-x: auto;/,
+    "xs/xxs 长手牌必须可横向滚动"
+  );
+  assert.match(css, /\.uno-table\[data-fit="xxs"\] \.uno-hand-row \{[^}]*width: max-content;/);
+  // F13：弃牌记录不显示角标，符号位图（或失败时的 CSS 字形）必须保留
+  assert.match(css, /\.uno-recent-card \.uno-symbol \{ display: block; \}/);
+  assert.doesNotMatch(css, /\.uno-recent-card \.uno-symbol \{ display: none; \}/);
+});
+
+test("uno/table.js：同牌面多张按钮存数组，选中/解锁遍历全部节点", () => {
+  const src = read("games/uno/table.js");
+  assert.match(src, /cardButtons\.set\(id, \[node\]\)/, "同 ID 不得覆盖前一张按钮");
+  assert.doesNotMatch(src, /cardButtons\.set\(id, node\)/, "不得再存单个节点");
+  assert.match(src, /cardButtons\.forEach\(\(nodes, id\) =>/, "选中同步遍历数组");
+  assert.match(src, /nodes\.forEach\(\(node\) => \{ node\.disabled = true; \}\);/, "动效锁全部同面牌");
+});
+
 test("assets/README.md：记录复用件与已交付正式素材，不含密钥与角色素材", () => {
   const md = read("games/uno/assets/README.md");
   assert.match(md, /table-wood\.jpg/);

@@ -686,6 +686,9 @@ export class ChessBoard {
       return;
     }
     if (!this._interactive()) return;
+    // 带修饰键的组合键留给浏览器（复制/查找/页面后退等）；
+    // 无修饰键的 e2e4 文本输入不受影响。
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     const slot = this.typed.length;
     const coordinateKey = slot < 4 && (slot % 2 === 0 ? /^[a-h]$/i : /^[1-8]$/).test(key);
     const promotionKey = /^[a-h][1-8][a-h][1-8]$/.test(this.typed) && /^[qrbn]$/i.test(key);
@@ -724,9 +727,13 @@ export class ChessBoard {
       }
       if (this.cursor) this._activate(this.cursor.y * 8 + this.cursor.x);
       else {
+        // 没有可见键盘光标时，先按方向键同样的位置放好光标并重绘；
+        // 本次按键不落子，避免用鼠标选中棋子后 Enter 悄悄走掉不可撤销的一步。
         const last = lastMoveSquares(this.view);
         const p = last ? pointOf(last.to) : null;
-        this._activate(p ? p.y * 8 + p.x : 27);
+        this.cursor = p || { x: 3, y: 3 };
+        this._syncAria();
+        if (!this._raf) this._render(performance.now());
       }
       return;
     }

@@ -41,6 +41,7 @@ import {
   youOf,
 } from "../games/chess/logic.js";
 import chess from "../games/chess/index.js";
+import { ChessBoard } from "../games/chess/board.js";
 import {
   DIR_MODULES,
   cardCoverCandidates,
@@ -306,4 +307,82 @@ test("match.js 不再写死棋色/种类：等级读 supports_levels，座位读
   assert.doesNotMatch(src, /LEVEL_KINDS\.has\(String\(match\.kind/, "不得再按 kind 硬编码");
   assert.match(src, /seatLabelOf\(match\.labels/, "座位执色读本局 labels");
   assert.doesNotMatch(src, /match\.me === 0 \? "黑方" : "白方"/, "不得写死 seat0=黑方");
+});
+
+/* ---------------- 键盘：修饰键与无光标回车 ---------------- */
+
+function fakeBoard(over = {}) {
+  return {
+    _promo: null,
+    typed: "",
+    cursor: null,
+    selected: null,
+    view: openView({ last: { from: 52, to: 36, uci: "e2e4", san: "e4" } }),
+    _raf: 0,
+    activated: null,
+    aria: 0,
+    renders: 0,
+    _interactive() { return true; },
+    _activate(index) { this.activated = index; },
+    _setTyped(value) { this.typed = value; },
+    _syncData() {},
+    _syncAria() { this.aria += 1; },
+    _render() { this.renders += 1; },
+    _clearSelection() { this.selected = null; this.typed = ""; },
+    ...over,
+  };
+}
+
+function keyEvent(key, mods = {}) {
+  return {
+    key,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    ...mods,
+    defaultPrevented: false,
+    preventDefault() { this.defaultPrevented = true; },
+  };
+}
+
+function press(board, event) {
+  ChessBoard.prototype._onKey.call(board, event);
+  return event;
+}
+
+test("键盘：Ctrl/Cmd/Alt 组合键不拦截浏览器快捷键，也不写入棋步", () => {
+  for (const mods of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }]) {
+    const board = fakeBoard();
+    for (const key of ["c", "f", "a", "ArrowLeft"]) {
+      const e = press(board, keyEvent(key, mods));
+      assert.equal(e.defaultPrevented, false, `${Object.keys(mods)[0]}+${key} 不应 preventDefault`);
+      assert.equal(board.typed, "", "组合键不进入 e2e4 缓冲区");
+      assert.equal(board.activated, null, "组合键不落子");
+    }
+  }
+  // 无修饰键的文本输入仍然生效
+  const plain = fakeBoard();
+  const e = press(plain, keyEvent("e"));
+  assert.equal(e.defaultPrevented, true);
+  assert.equal(plain.typed, "e");
+});
+
+test("键盘：无可见光标时 Enter 只放置光标，不提交隐藏落点", () => {
+  const board = fakeBoard();
+  const e = press(board, keyEvent("Enter"));
+  assert.equal(e.defaultPrevented, true);
+  assert.deepEqual(board.cursor, { x: 4, y: 4 }, "光标落在最后一手落点 e4");
+  assert.equal(board.activated, null, "本次按键不调用 _activate");
+  assert.equal(board.aria, 1, "同步读屏光标位置");
+  assert.equal(board.renders, 1, "重绘虚线光标");
+
+  const noLast = fakeBoard({ view: openView() });
+  press(noLast, keyEvent(" "));
+  assert.deepEqual(noLast.cursor, { x: 3, y: 3 }, "没有最后一手时用方向键同样的默认格");
+  assert.equal(noLast.activated, null);
+
+  // 已有光标时保持原有激活行为
+  const withCursor = fakeBoard({ cursor: { x: 1, y: 2 } });
+  press(withCursor, keyEvent("Enter"));
+  assert.equal(withCursor.activated, 17);
 });
