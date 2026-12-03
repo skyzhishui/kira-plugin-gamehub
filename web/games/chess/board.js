@@ -686,8 +686,8 @@ export class ChessBoard {
       return;
     }
     if (!this._interactive()) return;
-    // 带修饰键的组合键留给浏览器（复制/查找/页面后退等）；
-    // 无修饰键的 e2e4 文本输入不受影响。
+    // Leave modifier-key combos to the browser (copy/find/back, etc.);
+    // plain e2e4 text input still works.
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const slot = this.typed.length;
     const coordinateKey = slot < 4 && (slot % 2 === 0 ? /^[a-h]$/i : /^[1-8]$/).test(key);
@@ -727,8 +727,9 @@ export class ChessBoard {
       }
       if (this.cursor) this._activate(this.cursor.y * 8 + this.cursor.x);
       else {
-        // 没有可见键盘光标时，先按方向键同样的位置放好光标并重绘；
-        // 本次按键不落子，避免用鼠标选中棋子后 Enter 悄悄走掉不可撤销的一步。
+        // With no visible keyboard cursor, place it where the arrow keys would
+        // and redraw; this keypress must not submit a move, so a mouse-selected
+        // piece can never be committed through an invisible last-move square.
         const last = lastMoveSquares(this.view);
         const p = last ? pointOf(last.to) : null;
         this.cursor = p || { x: 3, y: 3 };

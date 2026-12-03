@@ -309,7 +309,7 @@ test("match.js 不再写死棋色/种类：等级读 supports_levels，座位读
   assert.doesNotMatch(src, /match\.me === 0 \? "黑方" : "白方"/, "不得写死 seat0=黑方");
 });
 
-/* ---------------- 键盘：修饰键与无光标回车 ---------------- */
+/* ---------------- Keyboard: modifier keys and no-cursor Enter ---------------- */
 
 function fakeBoard(over = {}) {
   return {
@@ -360,7 +360,7 @@ test("键盘：Ctrl/Cmd/Alt 组合键不拦截浏览器快捷键，也不写入�
       assert.equal(board.activated, null, "组合键不落子");
     }
   }
-  // 无修饰键的文本输入仍然生效
+  // Plain text input still works without modifiers.
   const plain = fakeBoard();
   const e = press(plain, keyEvent("e"));
   assert.equal(e.defaultPrevented, true);
@@ -381,7 +381,7 @@ test("键盘：无可见光标时 Enter 只放置光标，不提交隐藏落点"
   assert.deepEqual(noLast.cursor, { x: 3, y: 3 }, "没有最后一手时用方向键同样的默认格");
   assert.equal(noLast.activated, null);
 
-  // 已有光标时保持原有激活行为
+  // An existing cursor keeps the original activation behavior.
   const withCursor = fakeBoard({ cursor: { x: 1, y: 2 } });
   press(withCursor, keyEvent("Enter"));
   assert.equal(withCursor.activated, 17);

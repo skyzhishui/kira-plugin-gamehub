@@ -1084,34 +1084,50 @@ html.dark .uno-actions-row .btn.uno-challenge-btn {
 
 /* 手牌张数档位：牌越少越舒展、越多越紧（375/320 也不横向溢出）。
  * xl ≤8 / lg ≤12 / sm ≤18 / xs ≤24 / xxs 25+（极端长局只露 7px/张）。 */
-.uno-table[data-fit="lg"] { --uno-overlap: var(--uno-ol-lg); }
-.uno-table[data-fit="sm"] { --uno-overlap: var(--uno-ol-sm); }
-.uno-table[data-fit="xs"] { --uno-overlap: var(--uno-ol-xs); }
-.uno-table[data-fit="xxs"] { --uno-overlap: calc(var(--uno-card-w) - 7px); }
+.uno-table[data-fit="lg"] .uno-hand { --uno-overlap: min(var(--uno-ol-lg), calc(var(--uno-card-w) - 7px)); }
+.uno-table[data-fit="sm"] .uno-hand { --uno-overlap: min(var(--uno-ol-sm), calc(var(--uno-card-w) - 7px)); }
+.uno-table[data-fit="xs"] .uno-hand { --uno-overlap: min(var(--uno-ol-xs), calc(var(--uno-card-w) - 7px)); }
+/* xxs is defined on the hand so short-height container queries that shrink
+ * --uno-card-w cannot leave the overlap wider than the card itself. */
+.uno-table[data-fit="xxs"] .uno-hand { --uno-overlap: calc(var(--uno-card-w) - 7px); }
 
-/* 25+ 张（以及窄屏 22+ 张）固定步进仍可能比托盘宽：托盘自己横向滚动，
- * 两端被压住的牌也能滑到可点位置。宽度按内容排布，不溢出时 auto 边距照旧居中。
- * 只在小屏启用：桌面牌宽足够，保留「选中抬到托盘上沿」的原设计。 */
+/* A long hand can still be wider than the tray even at a fixed step:
+ * the tray scrolls horizontally so both ends stay reachable. Content-width
+ * rows plus auto margins keep shorter hands centered. */
+.uno-table[data-fit="xxs"] .uno-hand {
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  overscroll-behavior-x: contain;
+}
+.uno-table[data-fit="xxs"] .uno-hand-row {
+  width: max-content;
+  justify-content: flex-start;
+  margin-inline: auto;
+}
+/* The scroll container would clip a card lifted above the tray: long hands
+ * lift to the tray's inner edge instead, keeping the pink highlight visible. */
+.uno-table[data-fit="xxs"] .uno-hand-row .uno-card.selected,
+.uno-table[data-fit="xxs"] .uno-hand-row .uno-card.selected:hover {
+  transform: translateY(calc(-1 * max(0px, var(--uno-hand-pad-top, 22px) - 4px)));
+}
+
+/* On narrow screens 22-24 cards can overflow too; desktop xs hands fit and
+ * keep the original lift-above-tray design. */
 @media (max-width: 880px) {
-  .uno-table[data-fit="xs"] .uno-hand,
-  .uno-table[data-fit="xxs"] .uno-hand {
+  .uno-table[data-fit="xs"] .uno-hand {
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: thin;
     overscroll-behavior-x: contain;
   }
-  .uno-table[data-fit="xs"] .uno-hand-row,
-  .uno-table[data-fit="xxs"] .uno-hand-row {
+  .uno-table[data-fit="xs"] .uno-hand-row {
     width: max-content;
-    min-width: 0;
+    justify-content: flex-start;
     margin-inline: auto;
   }
-  /* 滚动容器会裁掉「抬到托盘上沿」的选中牌：长手牌里改为抬到托盘内沿，
-   * 仍高于同排、保留粉色描边，又不被 overflow 截断。 */
   .uno-table[data-fit="xs"] .uno-hand-row .uno-card.selected,
-  .uno-table[data-fit="xs"] .uno-hand-row .uno-card.selected:hover,
-  .uno-table[data-fit="xxs"] .uno-hand-row .uno-card.selected,
-  .uno-table[data-fit="xxs"] .uno-hand-row .uno-card.selected:hover {
+  .uno-table[data-fit="xs"] .uno-hand-row .uno-card.selected:hover {
     transform: translateY(calc(-1 * max(0px, var(--uno-hand-pad-top, 22px) - 4px)));
   }
 }
@@ -1209,8 +1225,8 @@ html.dark .uno-actions-row .btn.uno-challenge-btn {
 .uno-recent-card { width: 30px; height: 43px; }
 .uno-recent-card .uno-glyph { font-size: 13px; }
 .uno-recent-card .uno-num { font-size: 13px; }
-/* 弃牌记录不显示角标，符号位图是唯一牌型线索：保留位图；
- * 位图加载失败时（没有 has-symbol）继续用 CSS 字形兜底。 */
+/* Discard chips hide their corners, so the symbol image is the only suit
+ * cue: keep it, and fall back to the CSS glyph when the image fails. */
 .uno-recent-card .uno-symbol { display: block; }
 .uno-recent-card .uno-wheel { display: none; }
 

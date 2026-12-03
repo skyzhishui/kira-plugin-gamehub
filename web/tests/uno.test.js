@@ -42,6 +42,7 @@ import {
   winnerSeat,
   youOf,
 } from "../games/uno/logic.js";
+import { mountTable } from "../games/uno/table.js";
 
 const read = (rel) => fs.readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
 
@@ -372,24 +373,251 @@ test("uno/table.css：作用域 + 四色 + 断点 + reduced-motion", () => {
 
 test("uno/table.css：长手牌可横向滚动，弃牌记录保留功能牌符号", () => {
   const css = read("games/uno/table.css");
-  // F12：25+ 张（以及 320px 的 22+ 张）超出托盘时不再只靠固定叠压，托盘可横向滚动
+  // F12: 25+ cards (and 22+ on narrow screens) scroll instead of relying on a fixed step.
+  assert.match(css, /\.uno-table\[data-fit="xxs"\] \.uno-hand \{[^}]*overflow-x: auto;/, "xxs long hands must scroll");
+  assert.match(css, /\.uno-table\[data-fit="xs"\] \.uno-hand \{[^}]*overflow-x: auto;/, "narrow xs long hands must scroll");
+  assert.match(css, /\.uno-table\[data-fit="xxs"\] \.uno-hand-row \{[^}]*width: max-content;/);
   assert.match(
     css,
-    /\.uno-table\[data-fit="xs"\] \.uno-hand,\s*\.uno-table\[data-fit="xxs"\] \.uno-hand \{[^}]*overflow-x: auto;/,
-    "xs/xxs 长手牌必须可横向滚动"
+    /\.uno-table\[data-fit="xxs"\] \.uno-hand \{ --uno-overlap: calc\(var\(--uno-card-w\) - 7px\); \}/,
+    "xxs overlap must resolve against the hand card width"
   );
-  assert.match(css, /\.uno-table\[data-fit="xxs"\] \.uno-hand-row \{[^}]*width: max-content;/);
-  // F13：弃牌记录不显示角标，符号位图（或失败时的 CSS 字形）必须保留
+  // F13: discard chips hide corners, so the symbol image (or its CSS fallback) must stay.
   assert.match(css, /\.uno-recent-card \.uno-symbol \{ display: block; \}/);
   assert.doesNotMatch(css, /\.uno-recent-card \.uno-symbol \{ display: none; \}/);
 });
 
-test("uno/table.js：同牌面多张按钮存数组，选中/解锁遍历全部节点", () => {
-  const src = read("games/uno/table.js");
-  assert.match(src, /cardButtons\.set\(id, \[node\]\)/, "同 ID 不得覆盖前一张按钮");
-  assert.doesNotMatch(src, /cardButtons\.set\(id, node\)/, "不得再存单个节点");
-  assert.match(src, /cardButtons\.forEach\(\(nodes, id\) =>/, "选中同步遍历数组");
-  assert.match(src, /nodes\.forEach\(\(node\) => \{ node\.disabled = true; \}\);/, "动效锁全部同面牌");
+/* ---------------- Duplicate-face buttons (fake DOM) ---------------- */
+
+class UnoClassList {
+  constructor() {
+    this.set = new Set();
+  }
+  set value(v) {
+    this.set = new Set(String(v == null ? "" : v).split(/\s+/).filter(Boolean));
+  }
+  get value() {
+    return [...this.set].join(" ");
+  }
+  add(...names) {
+    names.forEach((n) => n && this.set.add(String(n)));
+  }
+  remove(...names) {
+    names.forEach((n) => this.set.delete(String(n)));
+  }
+  toggle(name, force) {
+    const on = force === undefined ? !this.set.has(name) : !!force;
+    if (on) this.set.add(name);
+    else this.set.delete(name);
+    return on;
+  }
+  contains(name) {
+    return this.set.has(name);
+  }
+}
+
+class UnoEl {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.children = [];
+    this.parentElement = null;
+    this.dataset = {};
+    this.style = {};
+    this.attributes = {};
+    this.listeners = new Map();
+    this.classList = new UnoClassList();
+    this.textContentRaw = "";
+    this.disabled = false;
+    this.title = "";
+    this.type = "";
+  }
+  set className(v) {
+    this.classList.value = v;
+  }
+  get className() {
+    return this.classList.value;
+  }
+  set textContent(v) {
+    this.textContentRaw = String(v == null ? "" : v);
+    this.children = [];
+  }
+  get textContent() {
+    return this.textContentRaw + this.children.map((c) => c.textContent).join("");
+  }
+  appendChild(node) {
+    if (!node) return node;
+    node.parentElement = this;
+    this.children.push(node);
+    return node;
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(fn);
+  }
+  dispatch(type, event = {}) {
+    for (const fn of this.listeners.get(type) || []) fn({ target: this, ...event });
+  }
+  click() {
+    if (!this.disabled) this.dispatch("click");
+  }
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
+  }
+  getAttribute(name) {
+    return this.attributes[name] != null ? this.attributes[name] : null;
+  }
+  remove() {
+    if (this.parentElement) {
+      this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+    }
+    this.parentElement = null;
+  }
+  getBoundingClientRect() {
+    return { left: 0, top: 0, width: 40, height: 60 };
+  }
+  querySelectorAll(selector) {
+    const m = /^((?:\.[\w-]+)+)(?:\[data-([\w-]+)="([^"]*)"\])?$/.exec(selector);
+    if (!m) return [];
+    const classes = m[1].slice(1).split(".");
+    const attr = m[2];
+    const value = m[3];
+    const out = [];
+    const visit = (node) => {
+      for (const child of node.children) {
+        if (classes.every((c) => child.classList.contains(c)) && (!attr || child.dataset[attr] === value)) out.push(child);
+        visit(child);
+      }
+    };
+    visit(this);
+    return out;
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+}
+
+let unoAnimations = [];
+
+function installUnoDom() {
+  const prev = {
+    document: globalThis.document,
+    getComputedStyle: globalThis.getComputedStyle,
+  };
+  unoAnimations = [];
+  UnoEl.prototype.animate = function animate() {
+    let resolve;
+    const finished = new Promise((r) => { resolve = r; });
+    const anim = { finished, finish: () => resolve() };
+    unoAnimations.push(anim);
+    return anim;
+  };
+  globalThis.document = {
+    createElement(tag) {
+      return new UnoEl(tag);
+    },
+    createTextNode(text) {
+      const node = new UnoEl("#text");
+      node.textContent = String(text);
+      return node;
+    },
+  };
+  globalThis.getComputedStyle = () => ({ transform: "none", getPropertyValue: () => "" });
+  return {
+    restore() {
+      globalThis.document = prev.document;
+      globalThis.getComputedStyle = prev.getComputedStyle;
+      UnoEl.prototype.animate = undefined;
+      unoAnimations = [];
+    },
+  };
+}
+
+function unoNodes(root) {
+  const out = [];
+  const visit = (node) => {
+    out.push(node);
+    node.children.forEach(visit);
+  };
+  visit(root);
+  return out;
+}
+
+function unoByClass(root, cls) {
+  return unoNodes(root).filter((n) => n.classList.contains(cls));
+}
+
+function unoView(over = {}) {
+  return {
+    you: 0,
+    current: 0,
+    myTurn: true,
+    phase: "play",
+    players: 2,
+    hand: ["R5", "R5", "Y7", "G2"],
+    counts: [4, 7],
+    legal: ["play R5", "draw", "end"],
+    top: { card: "Y6", color: "Y" },
+    discardTop: [{ card: "Y6", color: "Y" }],
+    direction: 1,
+    ...over,
+  };
+}
+
+function unoMatch(view, version) {
+  return {
+    id: "uno-test",
+    kind: "uno",
+    me: 0,
+    seats: [{ kind: "human", name: "阿空" }, { kind: "ai", name: "汐祈" }],
+    view,
+    version,
+  };
+}
+
+test("uno/table.js：两张 R5 同时选中，动效结束后同时恢复可点", async () => {
+  const dom = installUnoDom();
+  try {
+    const host = new UnoEl("div");
+    const moves = [];
+    const ctl = mountTable(host, { onPlace: (p) => moves.push(p) });
+    const opts = { canAct: true, busy: false, over: false, delegated: false, hostName: "汐祈" };
+    ctl.update(unoMatch(unoView(), 1), opts);
+    const root = unoByClass(host, "uno-table")[0];
+    const r5s = () => unoNodes(root).filter((n) => n.tagName === "BUTTON" && n.dataset.card === "R5");
+
+    assert.equal(r5s().length, 2);
+    assert.deepEqual(r5s().map((n) => n.getAttribute("aria-pressed")), ["false", "false"]);
+
+    r5s()[0].click();
+    assert.deepEqual(r5s().map((n) => n.getAttribute("aria-pressed")), ["true", "true"]);
+    assert.ok(r5s().every((n) => n.classList.contains("selected")));
+    assert.equal(root.dataset.selected, "R5");
+
+    // An opponent play changes the top card and triggers the settle animation.
+    ctl.update(
+      unoMatch(
+        unoView({
+          top: { card: "R7", color: "R" },
+          discardTop: [{ card: "Y6", color: "Y" }, { card: "R7", color: "R" }],
+          counts: [4, 6],
+        }),
+        2
+      ),
+      opts
+    );
+    assert.equal(root.dataset.settling, "1");
+    assert.deepEqual(r5s().map((n) => n.disabled), [true, true], "animation locks both copies");
+
+    unoAnimations[0].finish();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(root.dataset.settling, "");
+    assert.deepEqual(r5s().map((n) => n.disabled), [false, false], "both copies unlock");
+    assert.deepEqual(r5s().map((n) => n.getAttribute("aria-pressed")), ["true", "true"]);
+    assert.equal(moves.length, 0);
+  } finally {
+    dom.restore();
+  }
 });
 
 test("assets/README.md：记录复用件与已交付正式素材，不含密钥与角色素材", () => {

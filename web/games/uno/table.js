@@ -610,8 +610,9 @@ export function mountTable(host, { onPlace } = {}) {
       node.disabled = !allowed;
       node.classList.toggle("playable", allowed);
       setStyleVars(node, fanVars(index, sorted.length, { rot: 5, lift: 6 }));
-      // 同一牌面（如两张 R5）会有多个按钮：按牌面 ID 保存数组，
-      // 选中同步和动效结束解锁时都要遍历全部节点，后建节点不能覆盖前一张。
+      // A face can appear more than once (for example two R5s): keep every
+      // button under its card ID so selection sync and animation unlock touch
+      // all copies instead of letting the last node overwrite the first.
       const nodes = cardButtons.get(id);
       if (nodes) nodes.push(node);
       else cardButtons.set(id, [node]);

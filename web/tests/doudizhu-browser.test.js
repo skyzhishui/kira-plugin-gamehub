@@ -1,17 +1,22 @@
-/* tests/doudizhu-browser.test.js — 斗地主牌桌出牌动效定向测试（node:test，零依赖）。
+/* tests/doudizhu-browser.test.js — focused doudizhu table play-animation tests
+ * (node:test, zero dependencies).
  *
- * PR3 审查补充的回归覆盖（原浏览器测试已删除，这里只保留与动效/生命周期相关的部分）：
- * 1) trickSigOf：座位 + 牌 + 局号，空桌面为空串；
- * 2) 出牌签名门控：首帧/同一手重复推送不重播，新的一手才播；
- * 3) settling 锁：动效期间手牌与操作按钮不可点，动画结束解锁；
- * 4) destroy：动效进行中销毁不留残余，重复销毁幂等。
+ * Regression coverage added during PR3 review (the old browser test was
+ * deleted; only the animation/lifecycle parts are restored here):
+ * 1) trickSigOf: seat + cards + hand number, empty table yields "";
+ * 2) signature gating: first frame and repeated pushes do not replay, a new
+ *    trick does;
+ * 3) settling lock: hand and action buttons are disabled during the animation
+ *    and unlocked when it finishes;
+ * 4) destroy: destroying mid-animation leaves no residue, repeated destroy is
+ *    idempotent.
  *
  * Run: cd web && node --test
  */
 import test from "node:test";
 import assert from "node:assert/strict";
 
-/* ---------------- 最小 DOM 桩 ---------------- */
+/* ---------------- Minimal DOM stub ---------------- */
 
 class FakeClassList {
   constructor() {
@@ -134,7 +139,7 @@ function byClass(root, cls) {
   return findAll(root, (n) => n.classList.contains(cls));
 }
 
-/* 可手动结束的 WAAPI 替身：让测试停在「动效进行中」这一刻。 */
+/* Manually-resolved WAAPI stand-in: lets tests freeze mid-animation. */
 let animations = [];
 function installDom() {
   const prev = {
@@ -232,7 +237,7 @@ async function mount(over = {}, opts = OPTS) {
   return { dom, host, ctl, root, moves, trickSigOf };
 }
 
-/* ---------------- 出牌签名 ---------------- */
+/* ---------------- Play signature ---------------- */
 
 test("trickSigOf：局号|座位|牌|牌型；空桌面为空串", () => {
   return (async () => {
@@ -249,10 +254,10 @@ test("trickSigOf：局号|座位|牌|牌型；空桌面为空串", () => {
   })();
 });
 
-/* ---------------- 动效门控 / settling 锁 ---------------- */
+/* ---------------- Animation gating / settling lock ---------------- */
 
 test("出牌动效：首帧不补播；同一手重复推送不重播；新的一手播放并锁住手牌", async () => {
-  // 首帧就带桌面牌（重连后的第一次渲染）：只记签名，不补播
+  // First frame already has a table trick (first render after reconnect): record the signature, do not replay.
   const first = await mount({ trick: TRICK_A, turn: 1, myTurn: false });
   try {
     assert.equal(first.root.dataset.settling, undefined);
@@ -267,7 +272,7 @@ test("出牌动效：首帧不补播；同一手重复推送不重播；新的�
     assert.equal(root.dataset.settling, undefined, "首帧还没有桌面牌");
     assert.equal(animations.length, 0);
 
-    // 对手出牌轮到本人：新的一手，播放动效并锁住手牌与按钮
+    // Opponent plays, now my turn: a new trick plays the animation and locks the hand/buttons.
     ctl.update(matchOf(view({ trick: TRICK_A, turn: 0, myTurn: true }), 2), OPTS);
     assert.equal(animations.length, 1, "新的一手播一次");
     assert.equal(root.dataset.settling, "1");
@@ -280,18 +285,18 @@ test("出牌动效：首帧不补播；同一手重复推送不重播；新的�
     assert.equal(root.dataset.selected, "", "动效期间点击不进入选中态");
     assert.deepEqual(moves, []);
 
-    // 动画结束：解锁，手牌恢复可点，settling 清空
+    // Animation ends: unlock, hand becomes clickable again, settling clears.
     animations[0].finish();
     await Promise.resolve();
     await Promise.resolve();
     assert.equal(root.dataset.settling, "", "动画结束清除 settling");
     assert.ok(findAll(root, (n) => n.tagName === "BUTTON" && n.dataset.card).every((n) => !n.disabled));
 
-    // 同一手重复推送（版本号变了、桌面牌没变）：不重播
+    // Same trick pushed again (version changed, table trick did not): do not replay.
     ctl.update(matchOf(view({ trick: TRICK_A, turn: 0, myTurn: true, multiplier: 4 }), 3), OPTS);
     assert.equal(animations.length, 1, "同一手不重复播");
 
-    // 真正的新一手：再播一次
+    // A genuinely new trick: play again.
     ctl.update(matchOf(view({ trick: TRICK_B, turn: 1, myTurn: false }), 4), OPTS);
     assert.equal(animations.length, 2, "新的一手再播");
   } finally {
@@ -299,7 +304,7 @@ test("出牌动效：首帧不补播；同一手重复推送不重播；新的�
   }
 });
 
-/* ---------------- 销毁 ---------------- */
+/* ---------------- Destroy ---------------- */
 
 test("销毁：动效进行中也能清理，动画随后结束不报错；重复销毁幂等", async () => {
   const { dom, host, ctl, root } = await mount();
@@ -311,9 +316,9 @@ test("销毁：动效进行中也能清理，动画随后结束不报错；重�
     ctl.destroy();
     assert.equal(host.classList.contains("dz-shell"), false);
     assert.equal(host.children.length, 0, "牌桌节点全部移除");
-    ctl.destroy(); // 幂等
+    ctl.destroy(); // idempotent
 
-    // 动画完成回调晚到：不应访问已销毁的牌桌或抛错
+    // Late animation callback: must not touch the destroyed table or throw.
     animations[0].finish();
     await Promise.resolve();
     await Promise.resolve();
