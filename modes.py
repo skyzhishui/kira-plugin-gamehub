@@ -363,6 +363,10 @@ def _preset_options(
             return f"预设 {preset_id} 与实际座位数不符"
         return ""
 
+    raw_drivers = source.get("seat_drivers")
+    if "seat_drivers" in source and not isinstance(raw_drivers, list):
+        return reject("seat_drivers 必须是列表")
+
     requested = _option_text(source.get("preset"))
     if requested:
         spec = table.get(requested)
@@ -373,7 +377,6 @@ def _preset_options(
             return reject(problem)
         return _preset_result(spec, requested, source)
 
-    raw_drivers = source.get("seat_drivers")
     if isinstance(raw_drivers, list):
         drivers = [_option_text(d) for d in raw_drivers]
         if any(d in _EXTERNAL_DRIVERS for d in drivers):

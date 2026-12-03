@@ -238,6 +238,56 @@ def test_aeroplane_snapshot_roll_fields_match_the_phase():
             engine.Match.from_dict(raw)
 
 
+@pytest.mark.parametrize("winner,home,message", [
+    (0, 0, r"state\.winner 的飞机未全部到家"),
+    (0, 3, r"state\.winner 的飞机未全部到家"),
+    (True, 0, r"state\.winner 非法"),
+    ("0", 0, r"state\.winner 非法"),
+    (2, 0, r"state\.winner 非法"),
+    (None, 0, r"state\.phase 与 state\.winner 不一致"),
+])
+def test_aeroplane_rejects_invalid_terminal_winner(winner, home, message):
+    board = import_module(f"{PREFIX}engine.games.aeroplane.board")
+    raw = new_match("aeroplane").to_dict()
+    if home:
+        centre = board.AEROPLANE_CENTRE
+        raw["state"]["planes"][0] = [centre] * home + [centre - 1] * (4 - home)
+    raw["state"].update(phase="over", winner=winner)
+    with pytest.raises(ValueError, match=message):
+        engine.Match.from_dict(raw)
+
+
+def test_aeroplane_terminal_snapshot_round_trips():
+    board = import_module(f"{PREFIX}engine.games.aeroplane.board")
+    centre = board.AEROPLANE_CENTRE
+    raw = new_match("aeroplane").to_dict()
+    raw["state"]["planes"][1] = [centre, centre, centre, centre - 1]
+    raw["state"].update(phase="choose", toMove=1, roll=1, rollBy=1)
+    match = moved(engine.Match.from_dict(raw), 1, "move 4")
+    snapshot = json.loads(canonical(match.to_dict()))
+    restored = engine.Match.from_dict(snapshot)
+    assert restored.to_dict() == snapshot
+    expect_status(restored, [], {"winners": [1], "text": "4 架全部到家 · 对手到家 0 架"})
+
+
+@pytest.mark.parametrize("drivers", ["external_ai", {"0": "human"}, True, None])
+def test_aeroplane_strict_preset_rejects_non_list_drivers(drivers):
+    modes = import_module(f"{PREFIX}modes")
+    with pytest.raises(ValueError, match="seat_drivers 必须是列表"):
+        modes.normalize_mode_options({"players": 2, "seat_drivers": drivers}, kind="aeroplane")
+
+
+@pytest.mark.parametrize("options,preset,drivers", [
+    ({"players": 2}, "duel_turn", ["human", "turn"]),
+    ({"players": 2, "seat_drivers": ["human", "agent"]}, "duel_agent", ["human", "agent"]),
+])
+def test_aeroplane_preset_defaults_only_when_drivers_are_absent(options, preset, drivers):
+    modes = import_module(f"{PREFIX}modes")
+    result = modes.normalize_mode_options(options, kind="aeroplane")
+    assert result["preset"] == preset
+    assert result["seat_drivers"] == drivers
+
+
 def test_doudizhu_projected_apply_validates_without_transition_or_log():
     mod = engine.games.get("doudizhu")
     match_module = import_module(f"{PREFIX}engine.match")
