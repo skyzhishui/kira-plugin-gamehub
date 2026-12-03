@@ -477,6 +477,17 @@ test("ACK 晚于历史刷新：历史已有权威行时只删乐观节点，不�
   assert.equal(view.store.byId("m-9").key, "msg:m-9");
 });
 
+test("ACK 晚于他人实时行：本人节点按权威顺序移动，不留在末尾", () => {
+  const h = harness();
+  h.build([]);
+  const view = h.ensureLobbyChatView();
+  const pending = view.store.send({ rid: "r-order", text: "先发", sender: "我", uid: "u1" });
+  h.applyLobbyChatDelta(view, { added: [pending] });
+  h.applyLobbyChatDelta(view, view.store.appendLive(line(2, noon(0), { uid: "u2", display: "别人" })));
+  h.applyLobbyChatDelta(view, view.store.ack("r-order", "m-1"));
+  assert.deepEqual(chatRows(view).map((node) => node.dataset.msgId), ["m-1", "m-2"]);
+});
+
 test("实时迟到行按权威顺序插入，DOM 顺序始终等于 store.lines()", () => {
   const h = harness();
   h.build([line(3, noon(0)), line(4, noon(0))]);

@@ -111,6 +111,17 @@ test("ACK 先到、live 后到：乐观行原地转正，实时回声复用同�
   assert.equal(store.pendingCount(), 0);
 });
 
+test("ACK 晚于他人实时行：按权威 msg_id 重排，不把本人行留在末尾", () => {
+  const store = createChatStore();
+  store.setHistory([]);
+  const pending = store.send({ rid: "r-order", text: "先发" });
+  store.appendLive(line(2, { text: "后发的别人", sender: "玩家2", uid: "u2" }));
+  const delta = store.ack("r-order", mid(1));
+  assert.deepEqual(delta.updated.map((row) => row.msgId), [mid(1)]);
+  assert.deepEqual(store.lines().map((row) => row.msgId), [mid(1), mid(2)]);
+  assert.equal(store.lines()[0].key, pending.key);
+});
+
 test("发送失败只撤掉乐观行；不同正文不会被当成同一条", () => {
   const store = createChatStore();
   const first = store.send({ rid: "r3", text: "第一句" });

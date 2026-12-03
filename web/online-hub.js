@@ -82,7 +82,7 @@ import {
   chatSocketUrl,
   createChatLink,
   createChatStore,
-} from "./chat-live.js?v=k4";
+} from "./chat-live.js?v=k5";
 
 const $ = (id) => document.getElementById(id);
 
@@ -1266,7 +1266,11 @@ function updateLobbyChatLine(view, line) {
     return;
   }
   const row = lobbyLine(line, { people: lobbyPeople(), interactive: true, isNew: false, store: view.store });
-  old.replaceWith(row);
+  // ACK 转正后行可能换了权威顺序：按 store 重新插入，不能原地替换。
+  const before = chatLineBeforeNode(view, line);
+  if (before) view.scroller.insertBefore(row, before);
+  else view.scroller.appendChild(row);
+  old.remove();
   view.nodes.set(line.key, row);
 }
 

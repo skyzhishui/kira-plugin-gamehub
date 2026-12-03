@@ -278,6 +278,16 @@ export function createChatStore({ scope = "lobby", mineId = "", keepMax = LIVE_T
     line.pending = false;
     byRid.delete(id);
     pending = pending.filter((item) => item !== line);
+    // ACK 可能晚于别人的实时行：本人行已不再 pending，必须按权威 msg_id
+    // 重新落位，不能留在 ACK 前的尾部；后续 pending 仍保持在末尾。
+    tail = tail.filter((item) => item !== line);
+    let insertAt = tail.length;
+    while (insertAt > 0) {
+      const prev = tail[insertAt - 1];
+      if (!prev.pending && compareMsgId(prev.msgId, line.msgId) <= 0) break;
+      insertAt -= 1;
+    }
+    tail.splice(insertAt, 0, line);
     indexLine(line);
     return { removed: [], updated: [line] };
   }
