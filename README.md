@@ -133,7 +133,7 @@ python -m pytest tests -q     # engine + host integration tests
 cd web && node --test         # front-end unit tests (POSIX & Windows)
 ```
 
-Current results: `pytest` 921 passed / 15 skipped; `node --test` 290 passed.
+Current results: `pytest` 922 passed / 15 skipped; `node --test` 299 passed.
 
 `tests/conftest.py` creates the plugin's untracked `data/` scratch directory
 before host imports.
