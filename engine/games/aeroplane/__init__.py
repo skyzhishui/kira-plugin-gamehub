@@ -212,6 +212,8 @@ def validate_aeroplane_state(state: Any) -> str:
         return "state.winner 非法"
     if (phase == "over") != (winner is not None):
         return "state.phase 与 state.winner 不一致"
+    if winner is not None and home_count(planes[winner]) != 4:
+        return "state.winner 的飞机未全部到家"
     return ""
 
 
