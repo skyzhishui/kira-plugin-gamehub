@@ -38,6 +38,7 @@ try:  # production: plugin package (``plugins.<plugin>.host.web``)
     from .. import modes
     from ..engine import games
     from ..engine.match import SOURCE_CHAT, SOURCE_WEBUI, seat_by_token, status_of
+    from ..room import resolve_seat_preset
     from ..identity import MAX_NICKNAME_LEN
     from ..talk import _bot_nickname
     from ..targets import platform_of_session_id
@@ -45,11 +46,12 @@ except ImportError:  # standalone tests import plugin-root modules as top-level
     import modes
     from engine import games
     from engine.match import SOURCE_CHAT, SOURCE_WEBUI, seat_by_token, status_of
+    from room import resolve_seat_preset
     from identity import MAX_NICKNAME_LEN
     from talk import _bot_nickname
     from targets import platform_of_session_id
 
-from .bridge import ws_hub
+from .bridge import project_chat_line, ws_hub
 from .notices import send_notice
 from .avatar import avatar_url, clear_avatar, host_avatar_url, save_avatar
 
@@ -313,6 +315,26 @@ class GamehubApi:
     def _display_name(self) -> str:
         return self._read_identity()["name"]
 
+    async def online_chat_history(self, scope: str, room: str | None = None, limit: str | None = None) -> dict[str, Any]:
+        """Public archived-message history for the fixed lobby/room sessions."""
+        try:
+            from ..chat_history import HistoryRequestInvalid, HistoryUnavailable, history_payload
+        except ImportError:  # standalone tests import plugin-root modules
+            from chat_history import HistoryRequestInvalid, HistoryUnavailable, history_payload
+        try:
+            return envelope(await history_payload(self._plugin, scope=scope or "", room=room, limit_raw=limit))
+        except HistoryRequestInvalid as exc:
+            raise ApiError(400, str(exc), "invalid_request") from None
+        except HistoryUnavailable as exc:
+            raise ApiError(503, str(exc), "history_unavailable") from None
+
+    async def online_local_display(self, kind: str) -> str:
+        if kind == "human":
+            name = self._display_name()
+        else:
+            name = await self._refresh_host_agent_name()
+        return name.strip()[:80].rstrip()
+
     def _identity_payload(self) -> dict[str, Any]:
         identity = self._read_identity()
         return {
@@ -463,7 +485,7 @@ class GamehubApi:
 
     async def _refresh_host_agent_name(self) -> str:
         """Re-read the host name so a persona switch lands without a restart."""
-        runtime = getattr(self._plugin, "_runtime", None)
+        runtime = getattr(self._plugin, "runtime", None)
         refresh = getattr(runtime, "refresh_host_name", None)
         if not callable(refresh):
             return self._host_agent_name()
@@ -687,13 +709,19 @@ class GamehubApi:
             except Exception:  # noqa: BLE001 - teardown must not raise
                 logger.debug("gamehub: lazy chat store dispose failed", exc_info=True)
 
-    async def chat_history(self, limit: int = 100, match_id: str | None = None) -> dict[str, Any]:
-        """Recent chat-window lines (oldest first) + the enabled flag."""
+    async def chat_history(
+        self, limit: int = 100, match_id: str | None = None, *, spectator_uid: str | None = None,
+    ) -> dict[str, Any]:
+        """Recent chat-window lines (oldest first), the enabled flag, and server time."""
         store = await self.chat_store()
         return envelope(
             {
                 "enabled": self._chat_enabled(),
-                "messages": await store.chat_recent(limit, match_id=match_id),
+                "messages": [
+                    project_chat_line(line, spectator_uid=spectator_uid)
+                    for line in await store.chat_recent(limit, match_id=match_id)
+                ],
+                "server_now_ms": int(time.time() * 1000),
             }
         )
 
@@ -770,6 +798,26 @@ class GamehubApi:
             {**entry, "agent_name": agent_name, "practice_name": practice_name}
             for entry in games.catalog(host_name, agent_name)
         ]
+        for entry in catalog:
+            module = games.get(entry["kind"])
+            presets = modes.seat_presets_of(module)
+            if not presets:
+                continue
+            default = modes.default_seat_preset(presets, module.players.default)
+            entry["seat_presets"] = [
+                {
+                    **spec,
+                    "id": preset,
+                    "default": preset == default,
+                    "label": str(spec.get("label") or preset)
+                    .replace("诺里", "{host}")
+                    .replace("{agent}", "agent")
+                    .replace("agent", agent_name)
+                    .replace("{host}", host_name or games.NEUTRAL_HOST_NAME),
+                }
+                for preset, spec in presets.items()
+            ]
+            entry["seat_join"] = {"supported": False}
         return envelope(
             {
                 "host_agent_name": host_name,
@@ -792,10 +840,13 @@ class GamehubApi:
 
     async def _match_summary(self, room: Any) -> dict[str, Any]:
         match = room.match
+        game_name = str(match.kind)
         try:
-            game_name = games.get(match.kind).name["zh"]
-        except Exception:  # noqa: BLE001 - retired kinds stay listable
-            game_name = str(match.kind)
+            module = games.get(match.kind)
+            game_name = module.name["zh"]
+            labels = module.seat_labels(match.state)
+        except Exception:  # noqa: BLE001 - retired kinds and corrupt snapshots stay listable
+            labels = []
         status = room.status_info()
         names = [s.name for s in match.seats]
         if status.outcome is not None:
@@ -815,6 +866,7 @@ class GamehubApi:
             "id": match.id,
             "kind": match.kind,
             "game_name": game_name,
+            "labels": labels,
             "players": [
                 {"seat": i, "kind": s.kind, "actor": s.actor, "name": s.name}
                 for i, s in enumerate(match.seats)
@@ -843,17 +895,50 @@ class GamehubApi:
         rooms = self._require_rooms()
         body = body if isinstance(body, dict) else {}
         kind = str(body.get("kind") or "").strip()
-        if games.maybe_get(kind) is None:
+        module = games.maybe_get(kind)
+        if module is None:
             raise _fail(f"没有这个游戏：{kind}", 400, code="bad_kind")
 
         nested = body.get("mode_options")
-        mode_options, opponent = self._normalize_create_options(body, nested, kind)
+        presets = modes.seat_presets_of(module)
+        seat_args: dict[str, Any] = {}
+        if presets:
+            if "mode_options" in body and not isinstance(nested, dict):
+                raise _fail("mode_options 必须是对象", 400, code="bad_request")
+            players = body.get("players")
+            if "players" in body and type(players) is not int:
+                raise _fail("players 必须是整数", 400, code="bad_request")
+            preset_input = dict(nested or {})
+            if not preset_input:
+                legacy_mode = str(body.get("mode") or "").strip().lower()
+                legacy_opponent = str(body.get("opponent") or "").strip().lower()
+                if not legacy_mode and legacy_opponent == "bot":
+                    legacy_mode = modes.MODE_BOT
+                preset_input["mode"] = legacy_mode
+                if "seat_drivers" in body:
+                    preset_input.update({
+                        key: body[key]
+                        for key in ("seat_drivers", "preset", "nori_seat", "nori_role")
+                        if key in body
+                    })
+            try:
+                players, mode_options = resolve_seat_preset(module, presets, players, preset_input)
+            except ValueError as exc:
+                raise _fail(str(exc), 400, code="bad_request") from exc
+            opponent = ""
+            seat_args["players"] = players
+        else:
+            mode_options, opponent = self._normalize_create_options(
+                body, nested, kind, supports_levels=bool(getattr(module, "supports_levels", False))
+            )
 
         raw_options = body.get("options", {})
         if raw_options is None:
             raw_options = {}
         if not isinstance(raw_options, dict):
             raise _fail("options 必须是对象", 400, code="bad_request")
+        if kind == "aeroplane" and raw_options.get("takeoff", "6") not in ("6", "56"):
+            raise _fail('takeoff 只能是 "6" 或 "56"', 400, code="bad_request")
 
         name = str(body.get("name") or "").strip() or self._display_name()
 
@@ -863,8 +948,15 @@ class GamehubApi:
             return self._existing_match_response(existing)
 
         opponent_display_name = ""
-        if mode_options.get("difficulty") == modes.DIFF_ADVANCED or kind == "doudizhu":
+        if (
+            mode_options.get("difficulty") == modes.DIFF_ADVANCED
+            or modes.DRIVER_AGENT in mode_options.get("seat_drivers", ())
+            or kind == "doudizhu"
+        ):
             opponent_display_name = self._agent_name()
+
+        if presets and modes.DRIVER_TURN in mode_options["seat_drivers"]:
+            await self._refresh_host_agent_name()
 
         try:
             room, seat, token = await rooms.create(
@@ -877,6 +969,7 @@ class GamehubApi:
                 mode_options=mode_options,
                 opponent_name=opponent_display_name or None,
                 options=raw_options,
+                **seat_args,
             )
         except Exception as exc:  # noqa: BLE001 - RoomError mapping
             if str(getattr(exc, "code", "") or "") == "actor_busy":
@@ -898,7 +991,7 @@ class GamehubApi:
         )
 
     def _normalize_create_options(
-        self, body: dict[str, Any], nested: Any, kind: str
+        self, body: dict[str, Any], nested: Any, kind: str, *, supports_levels: bool
     ) -> tuple[dict[str, Any], str]:
         """Apply nori's ``mode_options`` normalization/validation for creation."""
         # User-facing copy must name the host AI (the `nori` mode opponent) and
@@ -976,7 +1069,8 @@ class GamehubApi:
                 )
             except ValueError as exc:
                 raise _fail(str(exc), 400, code="bad_request") from exc
-        elif kind in ("gomoku", "reversi") and isinstance(nested, dict):
+        elif supports_levels and isinstance(nested, dict):
+            # Kira creation lets mode normalization fall back to intermediate.
             mode_options["level"] = nested.get("level", "intermediate")
         return mode_options, opponent
 

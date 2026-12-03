@@ -75,6 +75,25 @@ except ImportError:  # standalone tests outside the host: a plain stdlib logger
 
     logger = logging.getLogger(__name__)
 
+def move_count_of(match: Any) -> int:
+    """Move count for online and offline matches.
+
+    Offline matches keep a real ``log``. Online rooms intentionally carry no
+    log mirror (the authority only sends a structured view), so fall back to
+    the authoritative count already present in the reconstructed board state.
+    """
+    log = getattr(match, "log", None) or ()
+    if log:
+        return len(log)
+    state = getattr(match, "state", None)
+    if isinstance(state, dict):
+        key = "plies" if getattr(match, "kind", "") == "chess" else "moves"
+        count = state.get(key)
+        if type(count) is int and count >= 0:
+            return count
+    return 0
+
+
 # Same target, multiple matches: list at most this many (rest = count only).
 # Defensive only — both entry paths (chat ``game_new`` and the WebUI lobby)
 # enforce one active match per actor.
@@ -160,7 +179,16 @@ def build_game_state_context(
     grant = _active_grant(plugin, sid, scope)
     grant_match_id = str(getattr(grant, "match_id", "") or "")
     matched: list[Any] = []
-    for room in _active_rooms(plugin):
+    online_grant_room = getattr(grant, "room", None)
+    online = getattr(plugin, "_online_agent", None)
+    online_room = getattr(online, "rooms", {}).get(scope) if scope else None
+    if getattr(online_grant_room, "session_id", None) == sid:
+        rooms = [online_grant_room]
+    elif getattr(online_room, "session_id", None) == sid and online_room.is_current():
+        rooms = [online_room]
+    else:
+        rooms = _active_rooms(plugin)
+    for room in rooms:
         try:
             if not _room_active(room):
                 continue
@@ -171,10 +199,7 @@ def build_game_state_context(
                 continue
             # Role-aware: opponent matches need an AI seat; teammate matches
             # (bot-only S3/S4) stand with the human and are injected too.
-            options = modes.options_of(match)
-            if options.get("role") != ROLE_TEAMMATE and not any(
-                getattr(s, "kind", "") == "ai" for s in match.seats
-            ):
+            if not _is_teammate(match) and _ai_seat_index(match) is None:
                 continue
             if _sync_notice_target(plugin, room) != sid:
                 continue
@@ -243,8 +268,13 @@ def _alloc_blocks(plugin: Any, shown: list[Any], grant: Any = None) -> list[str]
     for index, room in enumerate(shown):
         match = getattr(room, "match", None)
         grant_here = _grant_for_match(grant, grant_match_id, match)
+        if (
+            games.hides_private_hand(str(getattr(match, "kind", "")))
+            and _hidden_grant_seat(match, grant_here) is None
+        ):
+            grant_here = None
         if index == 0:
-            viewer = _viewer_seat_of(match, _grant_seat(grant, grant_match_id, room))
+            viewer = _viewer_seat_of(match, _grant_seat(grant_here, grant_match_id, room))
             requirement = (
                 _turn_requirements(plugin, match, grant_here) if grant_here else ""
             )
@@ -418,6 +448,10 @@ def example_move(match: Any, seat: int | None) -> str:
             str((state or {}).get("phase") or "") if isinstance(state, dict) else ""
         )
         return "pass" if phase == "play" else "bid 1"
+    if kind == "uno":
+        # Static format illustration only: never a gomoku coordinate, and
+        # never a real card from any seat's hand.
+        return "play R5"
     return "H8"
 
 
@@ -484,7 +518,7 @@ def _turn_requirements(plugin: Any, match: Any, grant: Any) -> str:
         "- 反馈：非法或格式错误的提交不会生效，你会收到一条简短系统通知；"
         "请按本块最新局面修正后重新提交，不要重复同样的非法动作。"
     )
-    if str(getattr(match, "kind", "")) == "doudizhu":
+    if games.hides_private_hand(str(getattr(match, "kind", ""))):
         lines.append("- 边界：不要在公开发言里透露自己的未出手牌或私有策略。")
     rejection = getattr(grant, "last_rejection", None)
     if isinstance(rejection, (tuple, list)) and len(rejection) >= 2:
@@ -504,17 +538,17 @@ def _viewer_seat_of(match: Any, grant_seat: int | None = None) -> int | None:
     """Whose view the block shows.
 
     A live grant wins (the AI seat, or the delegated human seat). Without a
-    grant, teammate matches stand with the human; opponent matches show the
-    AI's own seat. Doudizhu follows the same rule: the block is ephemeral
-    (persist=False) and its only reader is this session's host AI, so private
-    cards may appear here but never in persisted history.
+    grant, hidden-hand games (doudizhu / uno) stay public: no seat view, so
+    the private hand never rides the passive chat block. Other games follow
+    the stance — teammate matches stand with the human, opponent matches show
+    the AI's own seat.
     """
     if isinstance(grant_seat, int):
         return grant_seat
-    seats = list(getattr(match, "seats", None) or [])
-    if modes.role_of(match) == ROLE_TEAMMATE:
-        human = _human_seat(match)
-        return next((i for i, s in enumerate(seats) if s is human), None)
+    if games.hides_private_hand(str(getattr(match, "kind", ""))):
+        return None
+    if _is_teammate(match):
+        return _human_seat_index(match)
     return _ai_seat_index(match)
 
 
@@ -533,18 +567,18 @@ def _full_payload_block(
     teammate here.
     """
     match = room.match
-    teammate = modes.role_of(match) == ROLE_TEAMMATE
+    teammate = _is_teammate(match)
     if viewer_seat is None:
         viewer_seat = _viewer_seat_of(match)
     seats = list(getattr(match, "seats", None) or [])
     names = [str(getattr(s, "name", "") or "") for s in seats]
     match_id = _safe(getattr(match, "id", "") or "")
     version = getattr(match, "version", 0)
-    move_count = len(getattr(match, "log", None) or [])
+    move_count = move_count_of(match)
 
     lines = _header_lines(plugin, match, grant=grant)
 
-    snapshot_text = _chat_snapshot(match, viewer_seat)
+    snapshot_text = _context_snapshot(match, viewer_seat, grant)
     if snapshot_text:
         lines.append(
             f"- 完整局面（match {match_id} · version {version} · "
@@ -569,7 +603,7 @@ def _full_payload_block(
     if six:
         lines.append(six)
 
-    lines.extend(_assistance_sections(plugin, match, viewer_seat))
+    lines.extend(_assistance_sections(plugin, match, viewer_seat, module))
 
     ai_seat = _ai_seat_index(match)
     plan_line = "" if teammate else _plan_line(match, ai_seat, move_count)
@@ -595,13 +629,14 @@ def _recent_turns_line(match: Any, names: list[str]) -> str:
     return f"最近 {len(shown)} 手：" + "、".join(shown)
 
 
-def _assistance_sections(plugin: Any, match: Any, viewer_seat: int | None) -> list[str]:
+def _assistance_sections(
+    plugin: Any, match: Any, viewer_seat: int | None, module: Any
+) -> list[str]:
     """Optional threat summary / recommendations, gated as the notices were.
 
-    Gomoku/reversi follow the per-match assistance level
+    Modules that support levels follow the per-match assistance level
     (``analysis_enabled`` — always on for the delegated human seat);
-    other kinds keep the legacy settings gate, though currently no other
-    module implements ``threat_summary``.
+    other kinds keep the legacy settings gate.
     """
     threat = bool(
         getattr(
@@ -610,15 +645,11 @@ def _assistance_sections(plugin: Any, match: Any, viewer_seat: int | None) -> li
             True,
         )
     )
-    if getattr(match, "kind", "") in ("gomoku", "reversi"):
+    if getattr(module, "supports_levels", False):
         threat = analysis_enabled(match, viewer_seat)
     sections: list[str] = []
     if threat:
-        try:
-            module = games.get(match.kind)
-        except Exception:
-            module = None
-        hook = getattr(module, "threat_summary", None) if module else None
+        hook = getattr(module, "threat_summary", None)
         if callable(hook):
             try:
                 value = hook(match.state, viewer_seat)
@@ -629,7 +660,11 @@ def _assistance_sections(plugin: Any, match: Any, viewer_seat: int | None) -> li
                 sections.append(
                     "局面分析（仅信息参考，不覆盖规则与计划）：\n" + analysis
                 )
-    recommendation = recommendation_text(match, viewer_seat)
+    try:
+        recommendation = recommendation_text(match, viewer_seat)
+    except Exception:
+        logger.debug("gamehub recommendation failed, omitting recommendations", exc_info=True)
+        recommendation = None
     if recommendation:
         sections.append(recommendation)
     return sections
@@ -637,7 +672,7 @@ def _assistance_sections(plugin: Any, match: Any, viewer_seat: int | None) -> li
 
 def _minimal_block(room: Any) -> str:
     match = room.match
-    move_count = len(getattr(match, "log", None) or [])
+    move_count = move_count_of(match)
     version = getattr(match, "version", 0)
     return "\n".join(
         [
@@ -654,6 +689,8 @@ def _sync_notice_target(plugin: Any, room: Any) -> str:
     Only trusts ``plugin.notice_target_session_sync(room) -> str | None``:
     ``None`` / empty / non-string / raising counts as no target.
     """
+    if getattr(room, "session_id", None):
+        return room.session_id
     helper = getattr(plugin, "notice_target_session_sync", None)
     if not callable(helper):
         return ""
@@ -688,18 +725,42 @@ def _room_active(room: Any) -> bool:
     return status_of(match).outcome is None
 
 
-def _human_seat(match: Any) -> Any:
+def _configured_seat(match: Any, key: str) -> int | None:
+    # Read the explicit seat before normalisation, which can apply a local
+    # game preset unrelated to the online table's actual seating.
+    options = getattr(match, "mode_options", None)
+    seat = options.get(key) if isinstance(options, dict) else None
+    seats = getattr(match, "seats", None) or ()
+    return seat if type(seat) is int and 0 <= seat < len(seats) else None
+
+
+def _is_teammate(match: Any) -> bool:
+    # An explicitly bound chair determines the stance before local preset lookup.
+    if _configured_seat(match, "human_seat") is not None:
+        return True
+    if _configured_seat(match, "nori_seat") is not None:
+        return False
+    return modes.role_of(match) == ROLE_TEAMMATE
+
+
+def _human_seat_index(match: Any) -> int | None:
+    configured = _configured_seat(match, "human_seat")
+    if configured is not None:
+        return configured
     seats = getattr(match, "seats", None) or []
-    for seat in seats:
+    for index, seat in enumerate(seats):
         if getattr(seat, "kind", "") == "human":
-            return seat
-    for seat in seats:
+            return index
+    for index, seat in enumerate(seats):
         if getattr(seat, "actor", ""):
-            return seat
+            return index
     return None
 
 
 def _ai_seat_index(match: Any) -> int | None:
+    configured = _configured_seat(match, "nori_seat")
+    if configured is not None:
+        return configured
     for index, seat in enumerate(getattr(match, "seats", None) or []):
         if getattr(seat, "kind", "") == "ai":
             return index
@@ -738,11 +799,14 @@ def _header_lines(plugin: Any, match: Any, *, grant: Any = None) -> list[str]:
     must not disagree about who is playing.
     """
     seats = list(getattr(match, "seats", None) or [])
-    role = modes.role_of(match)
-    teammate = role == ROLE_TEAMMATE
-    ai_seat = _ai_seat_index(match)
-    human = _human_seat(match)
-    human_seat = next((i for i, s in enumerate(seats) if s is human), None)
+    teammate = _is_teammate(match)
+    configured_ai = _configured_seat(match, "nori_seat")
+    ai_seat = configured_ai if configured_ai is not None else _ai_seat_index(match)
+    configured_human = _configured_seat(match, "human_seat")
+    human_seat = _human_seat_index(match)
+    if not teammate and len(seats) == 2 and configured_ai is not None:
+        human_seat = 1 - configured_ai  # Opponent can also be an agent.
+    human = seats[human_seat] if human_seat is not None else None
     labels = _seat_labels(match)
     grant_seat = getattr(grant, "seat", None) if grant is not None else None
     grant_kind = str(getattr(grant, "kind", "") or "") if grant is not None else ""
@@ -756,12 +820,15 @@ def _header_lines(plugin: Any, match: Any, *, grant: Any = None) -> list[str]:
     except Exception:
         game_name = str(getattr(match, "kind", "") or "游戏")
     status = status_of(match)
-    move_count = len(getattr(match, "log", None) or [])
+    move_count = move_count_of(match)
     version = getattr(match, "version", 0)
     match_id = _safe(getattr(match, "id", "") or "")
 
     if teammate:
-        rival_seat = modes.opponent_seat_index(match)
+        rival_seat = (
+            1 - configured_human if len(seats) == 2 and configured_human is not None
+            else modes.opponent_seat_index(match)
+        )
         rival = seats[rival_seat] if rival_seat is not None and rival_seat < len(seats) else None
         opponent = _safe(getattr(rival, "name", "") or "对手")
         ally = _safe(getattr(human, "name", "") or "你")
@@ -812,6 +879,19 @@ def _header_lines(plugin: Any, match: Any, *, grant: Any = None) -> list[str]:
         colors = "- 席位：" + "、".join(
             f"{_safe(s.name)}（{_safe(_label(labels, i))}）" for i, s in enumerate(seats)
         )
+    elif match.kind == "uno":
+        # UNO 是 2-4 席牌桌：立场行只写本席身份，席位行列出全桌，
+        # 不把 3/4 人桌误写成单一「对手」。
+        who = _bot_name(plugin)
+        me = grant_seat if isinstance(grant_seat, int) else ai_seat
+        if teammate and configured_human is not None and not delegated:
+            stance = f"- 立场：{who}是座位{configured_human}「{ally}」的队友"
+        else:
+            stance = f"- 立场：{who}操作座位{me if me is not None else '?'}"
+        colors = "- 席位：" + "、".join(
+            f"座位{i} {_safe(s.name)}（{_safe(_label(labels, i))}）"
+            for i, s in enumerate(seats)
+        )
 
     return [
         f"- 对局 ID：{match_id}",
@@ -821,7 +901,7 @@ def _header_lines(plugin: Any, match: Any, *, grant: Any = None) -> list[str]:
         (
             f"- 轮次：已行 {move_count} 手（version={version}，"
             f"来源：本轮内存 match/log），"
-            f"{_turn_text(seats, status, teammate=teammate, grant=grant)}"
+            f"{_turn_text(seats, status, teammate=teammate, grant=grant, local_ai=configured_ai)}"
         ),
     ]
 
@@ -842,13 +922,13 @@ def _describe_room(
     match) aligns the stance wording with the acting identity.
     """
     match = room.match
-    teammate = modes.role_of(match) == ROLE_TEAMMATE
+    teammate = _is_teammate(match)
     seats = list(getattr(match, "seats", None) or [])
     if viewer_seat is None:
         viewer_seat = _viewer_seat_of(match)
     match_id = _safe(getattr(match, "id", "") or "")
     version = getattr(match, "version", 0)
-    move_count = len(getattr(match, "log", None) or [])
+    move_count = move_count_of(match)
 
     lines = _header_lines(plugin, match, grant=grant)
 
@@ -859,7 +939,7 @@ def _describe_room(
             + "、".join(recent)
         )
 
-    snapshot_text = _chat_snapshot(match, viewer_seat) if snapshot else ""
+    snapshot_text = _context_snapshot(match, viewer_seat, grant) if snapshot else ""
     if snapshot_text:
         lines.append(
             f"- 完整局面（match {match_id} · version {version} · "
@@ -878,13 +958,51 @@ def _describe_room(
     return "\n".join(lines)
 
 
+def _context_snapshot(match: Any, viewer_seat: int | None, grant: Any) -> str:
+    if not games.hides_private_hand(str(getattr(match, "kind", ""))):
+        return _chat_snapshot(match, viewer_seat)
+    # The passively injected block is public for every hidden-hand game
+    # (doudizhu / uno). An active, current grant from the session-scoped
+    # director lookup is the only exception.
+    if _hidden_grant_seat(match, grant) is None:
+        return _chat_snapshot(match, None)
+    names = [_safe(str(s.name or "")) for s in match.seats]
+    try:
+        return games.get(match.kind).describe(match.state, grant.seat, names)
+    except Exception:
+        return _chat_snapshot(match, None)
+
+
+def _hidden_grant_seat(match: Any, grant: Any) -> int | None:
+    """The granted seat when the grant is live for this match and position.
+
+    Shared by every hidden-hand game: a private hand reaches the injected
+    block only inside a real, current action turn for that seat.
+    """
+    seat = getattr(grant, "seat", None)
+    if (getattr(grant, "state", None) == "active"
+            and getattr(grant, "notice_sent", False)
+            and time.monotonic() < getattr(grant, "deadline", 0)
+            and getattr(grant, "match_id", None) == match.id
+            and getattr(grant, "move_count", None) == len(match.log)
+            and type(seat) is int and seat in status_of(match).waiting_on):
+        return seat
+    return None
+
+
+# Backwards-compatible alias for the previous UNO-only name.
+_uno_grant_seat = _hidden_grant_seat
+
+
 def _chat_snapshot(match: Any, viewer_seat: int | None) -> str:
     """Call the game module's optional ``chat_context``; "" on absent/failure.
 
     Failures only lose this match's snapshot, never the summary, other matches
     or the chat turn. Seat display names go with the call (teammate advanced
     turns show "陪练", never impersonate nori); a teammate match's viewer is the
-    human seat.
+    human seat. Hidden-hand games only pass a private seat here when the caller
+    resolved a live, non-shared grant (see ``_alloc_blocks``); everything else
+    gets ``None``.
     """
     try:
         module = games.get(match.kind)
@@ -926,7 +1044,8 @@ def _player_name(seat: Any, fallback: str = "棋手") -> str:
 
 
 def _turn_text(
-    seats: list[Any], status: Any, *, teammate: bool = False, grant: Any = None
+    seats: list[Any], status: Any, *, teammate: bool = False, grant: Any = None,
+    local_ai: int | None = None,
 ) -> str:
     waiting = list(getattr(status, "waiting_on", None) or [])
     if not waiting:
@@ -944,7 +1063,9 @@ def _turn_text(
                     if grant_kind == _GRANT_DELEGATED
                     else f"{name}（你）"
                 )
-            elif getattr(seats[seat], "kind", "") == "ai" and not teammate:
+            elif not teammate and (
+                seat == local_ai if local_ai is not None else getattr(seats[seat], "kind", "") == "ai"
+            ):
                 name = f"{name}（你）"
             names.append(name)
     return "轮到 " + "、".join(names) if names else "等待中"

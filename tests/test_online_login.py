@@ -1,0 +1,344 @@
+import asyncio
+import importlib
+import json
+import stat
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+import online
+from online import OnlineError, OnlineLink, _Install
+
+
+ORIGIN = "https://authority.example"
+FIXED = "F" * 43
+INSTALL_ID = "install:" + "I" * 22
+INSTANCE = "ghn_" + "N" * 43
+UIDS = {kind: "id_" + kind[0] * 22 for kind in ("human", "agent")}
+PROFILES = {kind: {"identity_id": uid, "kind": kind, "display": kind} for kind, uid in UIDS.items()}
+BEARERS = {kind: "ghb_" + kind[0] * 43 for kind in UIDS}
+
+
+@pytest.fixture
+def authority(monkeypatch):
+    mock = SimpleNamespace(pin=AsyncMock(), instances=[], calls=[], instance_token=INSTANCE)
+
+    class Transport:
+        def __init__(self, origin, resolver):
+            assert origin == ORIGIN
+            self.close = AsyncMock()
+            mock.instances.append(self)
+
+        async def json(self, path, token, *, body, **kwargs):
+            mock.calls.append((path, token))
+            if path == "/v1/auth/enroll":
+                assert token == FIXED and body == {}
+                return {"installation_id": INSTALL_ID, "instance_token": INSTANCE,
+                        "profiles": PROFILES, "tokens": BEARERS}
+            if path == "/v1/auth/enroll/refresh":
+                assert token == mock.instance_token
+                kind = body["kind"]
+                return {"installation_id": INSTALL_ID, "profile": PROFILES[kind], "token": BEARERS[kind]}
+            assert path == "/v1/auth/ws-ticket" and token in BEARERS.values()
+            return {}
+
+    async def run(link, role):
+        # Exercise real refresh and replace only the socket reader.
+        await link._request(role, "/v1/auth/ws-ticket", body={})
+        role.socket = SimpleNamespace(closed=False)
+        role.ready.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(online, "_Transport", Transport)
+    monkeypatch.setattr(OnlineLink, "_run", run)
+    return mock
+
+
+@pytest.mark.parametrize("auto_login", [None, False, True])
+async def test_restart_requires_an_explicit_stored_opt_in(tmp_path, authority, auto_login):
+    link = OnlineLink(tmp_path, authority)
+    try:
+        await link.login(ORIGIN, FIXED, auto_login=auto_login)
+        await link.wait_connected()
+        assert link.state()["connected"] is True
+        await link.disconnect()
+        await link.start()
+        assert link.state()["active"] is False
+    finally:
+        await link.close()
+
+    install = tmp_path / "online-install.json"
+    prefs = tmp_path / "online-preferences.json"
+    assert stat.S_IMODE(install.stat().st_mode) == 0o600
+    assert FIXED not in install.read_text()
+    if auto_login is None:
+        assert not prefs.exists()
+    else:
+        assert stat.S_IMODE(prefs.stat().st_mode) == 0o600
+        assert json.loads(prefs.read_text()) == {"auto_login": auto_login}
+    authority.calls.clear()
+    authority.pin.reset_mock()
+    restarted = OnlineLink(tmp_path, authority)
+    try:
+        await restarted.start()
+        await restarted.wait_connected()
+        state = restarted.state()
+        assert state["configured"] is True and state["base_url"] == ORIGIN
+        assert state["auto_login"] is state["active"] is state["connected"] is (auto_login is True)
+        if auto_login is True:
+            assert ("/v1/auth/enroll/refresh", INSTANCE) in authority.calls
+            assert ("/v1/auth/enroll", FIXED) not in authority.calls
+        else:
+            authority.pin.assert_not_awaited()
+            assert not authority.calls
+    finally:
+        await restarted.close()
+
+
+@pytest.mark.parametrize("stored", [None, 1, "true", False, "corrupt"])
+async def test_invalid_or_false_preference_does_not_start_readers(tmp_path, authority, stored):
+    _Install(ORIGIN, INSTALL_ID, UIDS, INSTANCE).persist(tmp_path / "online-install.json")
+    prefs = tmp_path / "online-preferences.json"
+    prefs.write_text("{" if stored == "corrupt" else json.dumps({"auto_login": stored}))
+    prefs.chmod(0o600)
+    link = OnlineLink(tmp_path, authority)
+    try:
+        await link.start()
+        state = link.state()
+        assert state["configured"] is True and state["auto_login"] is state["active"] is False
+        authority.pin.assert_not_awaited()
+    finally:
+        await link.close()
+
+
+@pytest.mark.parametrize(("failed_file", "previous", "failed_rollback"), [
+    ("install", None, False), ("install", True, False),
+    ("preferences", None, False), ("preferences", True, False), ("preferences", True, True),
+])
+async def test_login_storage_failure_keeps_existing_preference_and_allows_recovery(
+    tmp_path, authority, monkeypatch, failed_file, previous, failed_rollback,
+):
+    link = OnlineLink(tmp_path, authority)
+    install = tmp_path / "online-install.json"
+    prefs = tmp_path / "online-preferences.json"
+    replace = online.os.replace
+    unlink = Path.unlink
+
+    def fail_replace(src, dst):
+        if dst == tmp_path / f"online-{failed_file}.json":
+            raise OSError("replace failed")
+        replace(src, dst)
+
+    def fail_unlink(path, **kwargs):
+        if failed_rollback and path == install:
+            raise OSError("rollback failed")
+        unlink(path, **kwargs)
+
+    try:
+        if previous is not None:
+            await link.set_auto_login(previous)
+        before = prefs.read_bytes() if prefs.exists() else None
+        with monkeypatch.context() as patch:
+            patch.setattr(online.os, "replace", fail_replace)
+            patch.setattr(Path, "unlink", fail_unlink)
+            with pytest.raises(OnlineError, match="^credential_storage$") as error:
+                await link.login(ORIGIN, FIXED, auto_login=not previous)
+
+        assert error.value.status == 503
+        authority.instances[0].close.assert_awaited_once()
+        assert authority.calls == [("/v1/auth/enroll", FIXED)]
+        state = link.state()
+        assert state["auto_login"] is (previous is True)
+        assert (prefs.read_bytes() if prefs.exists() else None) == before
+        assert state["active"] is state["connected"] is False
+        assert state["configured"] is install.exists() is failed_rollback
+        assert not list(tmp_path.glob(".online-*"))
+
+        authority.calls.clear()
+        if failed_rollback:
+            with pytest.raises(OnlineError, match="^already_configured$"):
+                await link.login(ORIGIN, FIXED)
+            await link.connect()
+            await link.wait_connected()
+            assert ("/v1/auth/enroll/refresh", INSTANCE) in authority.calls
+            assert ("/v1/auth/enroll", FIXED) not in authority.calls
+        else:
+            await link.login(ORIGIN, FIXED, auto_login=not previous)
+            await link.wait_connected()
+            assert json.loads(prefs.read_text()) == {"auto_login": not previous}
+        assert link.state()["connected"] is True
+    finally:
+        await link.close()
+
+
+async def test_preference_does_not_toggle_session_and_logout_preserves_it(tmp_path, authority):
+    link = OnlineLink(tmp_path, authority)
+    try:
+        await link.set_auto_login(True)
+        with pytest.raises(OnlineError, match="^not_configured$"):
+            await link.connect()
+        authority.pin.assert_not_awaited()
+        await link.login(ORIGIN, FIXED)
+        await link.wait_connected()
+        await link.set_auto_login(False)
+        assert link.state()["connected"] is True
+        await link.disconnect()
+        await link.set_auto_login(True)
+        state = link.state()
+        assert state["configured"] is state["auto_login"] is True
+        assert state["active"] is state["connected"] is False
+        assert state["profiles"] == {"human": None, "agent": None}
+        assert state["lobby"] is state["room"] is None
+
+        updated = "ghn_" + "U" * 43
+        _Install(ORIGIN, INSTALL_ID, UIDS, updated).persist(tmp_path / "online-install.json")
+        authority.instance_token = updated
+        authority.calls.clear()
+        await asyncio.gather(link.connect(), link.connect())
+        for kind in UIDS:
+            await link.wait_connected(kind=kind)
+        assert authority.calls.count(("/v1/auth/enroll/refresh", updated)) == 2
+        assert ("/v1/auth/enroll", FIXED) not in authority.calls
+        assert {kind: profile["identity_id"] for kind, profile in link.state()["profiles"].items()} == UIDS
+
+        await link.logout()
+        state = link.state()
+        assert state["configured"] is state["active"] is state["connected"] is False
+        assert state["auto_login"] is True and state["base_url"] is None
+        assert not (tmp_path / "online-install.json").exists()
+    finally:
+        await link.close()
+
+    authority.pin.reset_mock()
+    restarted = OnlineLink(tmp_path, authority)
+    try:
+        await restarted.start()
+        assert restarted.state()["auto_login"] is True
+        assert restarted.state()["configured"] is restarted.state()["active"] is False
+        authority.pin.assert_not_awaited()
+    finally:
+        await restarted.close()
+
+
+async def test_disconnect_invalidates_roles_and_notifies_before_transport_cleanup(tmp_path, authority):
+    link = OnlineLink(tmp_path, authority)
+    events = []
+    room = {"room_id": "a" * 16}
+    try:
+        await link.login(ORIGIN, FIXED)
+        roles = link._roles.copy()
+        pending = asyncio.get_running_loop().create_future()
+        for kind, role in roles.items():
+            await link.wait_connected(kind=kind)
+            role.room_id = room["room_id"]
+            link._set_room(role, room)
+            link.subscribe_room(kind, lambda value, kind=kind: events.append((kind, value, link.state()["active"])))
+        roles["agent"].pending["rid"] = (pending, None, None)
+        roles["agent"].lobby_generation = "generation"
+
+        async def close_transport():
+            assert events == [("human", None, False), ("agent", None, False)]
+            assert pending.result() == ("disconnected", {})
+            assert link.lobby_agent_scope() is None
+            assert all(role.socket is None and not role.ready.is_set() for role in roles.values())
+
+        authority.instances[0].close.side_effect = close_transport
+        assert link.role_view("human") == {**room, "agent_driving": False}
+        await link.disconnect()
+        await link.disconnect()
+        assert events == [("human", None, False), ("agent", None, False)]
+        authority.instances[0].close.assert_awaited_once()
+    finally:
+        await link.close()
+
+
+async def test_unreadable_install_never_activates_and_can_be_forgotten(tmp_path, authority):
+    install = tmp_path / "online-install.json"
+    install.write_text("{}")
+    install.chmod(0o600)
+    link = OnlineLink(tmp_path, authority)
+    try:
+        await link.set_auto_login(True)
+        await link.start()
+        assert link.state()["configured"] and not link.state()["active"]
+        assert link.state()["base_url"] is None
+        with pytest.raises(OnlineError, match="^credential_storage$"):
+            await link.connect()
+        with pytest.raises(OnlineError, match="^already_configured$"):
+            await link.login(ORIGIN, FIXED)
+        authority.pin.assert_not_awaited()
+        await link.logout()
+        assert not install.exists() and not link.state()["configured"]
+    finally:
+        await link.close()
+
+
+async def test_fastapi_facade_validates_session_operations(tmp_path, authority, monkeypatch):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi import FastAPI, Request
+    from httpx import ASGITransport, AsyncClient
+
+    package = ModuleType("gamehub_login_facade_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[1])]
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setitem(sys.modules, f"{package.__name__}.online", online)
+    module = importlib.import_module(f"{package.__name__}.host.online_web")
+
+    link = OnlineLink(tmp_path, authority)
+    local_display = AsyncMock(return_value="")
+    facade = module.OnlineWeb(SimpleNamespace(online_link=link, api=SimpleNamespace(online_local_display=local_display)))
+    app = FastAPI()
+    app.state.disable_auth = True
+
+    @app.get("/online")
+    async def status(request: Request):
+        return facade.status(request)
+
+    @app.post("/online/{operation}")
+    async def write(request: Request, operation: str):
+        return await facade.write(request, operation)
+
+    login = {"url": ORIGIN, "token": FIXED, "auto_login": True}
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="https://kira.example") as client:
+            async def post(op, body, status=200, code=None, **kwargs):
+                response = await client.post(f"/online/{op}", json=body, **kwargs)
+                assert response.status_code == status and response.headers["Cache-Control"] == "no-store"
+                payload = response.json()
+                if code is not None:
+                    assert payload["code"] == code
+                return payload["data"]
+
+            operations = {"login": login, "preferences": {"auto_login": False},
+                          "connect": {}, "disconnect": {}, "logout": {}}
+            for op, body in operations.items():
+                await post(op, body, 403, "online_read_only")
+            app.state.disable_auth = False
+            for op, body in operations.items():
+                await post(op, body, 403, "online_read_only", headers={"origin": "https://other.example"})
+            for invalid in ("true", 1, None):
+                await post("login", {**login, "auto_login": invalid}, 400, "invalid_request")
+                await post("preferences", {"auto_login": invalid}, 400, "invalid_request")
+            for op in ("connect", "disconnect", "logout"):
+                await post(op, {"unexpected": True}, 400, "invalid_request")
+            await post("connect", {}, 409, "not_configured")
+            local_display.assert_not_awaited()
+            authority.pin.assert_not_awaited()
+
+            state = await post("login", login)
+            assert state["active"] is state["auto_login"] is True
+            assert (await post("preferences", {"auto_login": False}))["connected"] is True
+            assert (await post("disconnect", {}))["active"] is False
+            app.state.disable_auth = True
+            hidden = (await client.get("/online")).json()["data"]
+            assert hidden["configured"] is hidden["active"] is hidden["auto_login"] is hidden["writable"] is False
+            assert hidden["base_url"] is None
+            app.state.disable_auth = False
+            assert (await post("connect", {}))["connected"] is True
+            assert (await post("logout", {}))["configured"] is False
+    finally:
+        await link.close()

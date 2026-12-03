@@ -23,7 +23,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from engine.match import Match
+from engine.match import GROUP_VIEW_LIMIT, Match, agent_view_text
 from host.settings import Settings
 from room import RoomManager
 
@@ -250,6 +250,24 @@ async def test_legal_agent_say_publishes_group_history_and_ws(env, monkeypatch):
     assert env.frames == [(room.match.id, {"type": "chat_message", **env.store.lines[0]})]
     # The original Match.chat bubble is preserved, not replaced.
     assert room.match.chat[-1].text == "这手走这里"
+
+
+async def test_room_line_keeps_its_prompt_slot_when_old_group_mirror_is_crowded():
+    room = await _agent_room()
+    await _legal_say_event(room)
+    line = room.match.chat[-1]
+    mirror = {"role": "game_agent", "sender": "Mirror", "text": line.text,
+              "seat": line.seat, "at": line.at}
+    group = [mirror]
+    group += [{"role": "player", "sender": "Group", "text": f"public line {i}"}
+              for i in range(GROUP_VIEW_LIMIT)]
+    group.append(mirror)
+    prompt = agent_view_text(room.match, line.seat, group_messages=group, threat_analysis=False)
+    recent = prompt.split("Recent messages:\n", 1)[1].split("\n\n", 1)[0].splitlines()
+    assert len(recent) == GROUP_VIEW_LIMIT
+    assert recent[0] == f"- {room.match.seats[line.seat].name} (you): {line.text}"
+    assert recent.count(recent[0]) == 1
+    assert recent[1:] == [f"- Group: public line {i}" for i in range(1, GROUP_VIEW_LIMIT)]
 
 
 async def test_say_enters_buffer_before_director_notice(env, monkeypatch):

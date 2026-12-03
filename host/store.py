@@ -36,6 +36,8 @@ try:  # production: plugin package (``plugins.<plugin>.host.store``)
 except ImportError:  # standalone tests import ``host.store`` as top-level
     from engine.match import Match, MatchStatus, status_of
 
+from .media import normalize_media_entries
+
 DB_FILENAME = "gamehub.sqlite3"
 
 # The chat window keeps a bounded read model; older lines are pruned on write.
@@ -149,6 +151,9 @@ class GamehubChatLine(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     match_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     uid: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    speech_source: Mapped[str] = mapped_column(
+        Text, nullable=False, default="", server_default="",
+    )
     role: Mapped[str] = mapped_column(
         String(16), nullable=False, comment="player | agent | spectator"
     )
@@ -156,6 +161,13 @@ class GamehubChatLine(Base):
         String(64), nullable=False, default="", comment="Display name"
     )
     text: Mapped[str] = mapped_column(Text, nullable=False, comment="Message text")
+    media_json: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="[]",
+        server_default="[]",
+        comment="Chat media entries JSON (kind/ref/mime/caption, see host.media)",
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, comment="Created (UTC)"
     )
@@ -163,6 +175,26 @@ class GamehubChatLine(Base):
     __table_args__ = (
         Index("idx_gamehub_chat_created", "created_at"),
     )
+
+
+def _chat_line_dict(line: GamehubChatLine) -> dict[str, Any]:
+    public = {
+        "id": str(line.id),
+        "ts": datetime_to_epoch(line.created_at),
+        "role": line.role,
+        "match_id": line.match_id,
+        "uid": line.uid,
+        "sender": line.sender,
+        "text": line.text,
+        **({"speech_source": line.speech_source} if line.speech_source else {}),
+    }
+    raw_media = getattr(line, "media_json", "")
+    if raw_media:
+        parsed = _loads(raw_media, field="media_json", match_id=line.match_id)
+        media = normalize_media_entries(parsed) if parsed is not _CORRUPT else []
+        if media:
+            public["media"] = media
+    return public
 
 
 def _ensure_columns(sync_conn: Any) -> None:
@@ -177,9 +209,16 @@ def _ensure_columns(sync_conn: Any) -> None:
         if column.name not in existing:
             sync_conn.execute(text(column.ddl))
     chat_columns = {c["name"] for c in inspector.get_columns(GamehubChatLine.__tablename__)}
-    for name in ("match_id", "uid"):
+    for name, ddl in (
+        ("match_id", "TEXT NOT NULL DEFAULT ''"),
+        ("uid", "TEXT NOT NULL DEFAULT ''"),
+        ("speech_source", "TEXT NOT NULL DEFAULT ''"),
+        ("media_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ):
         if name not in chat_columns:
-            sync_conn.execute(text(f"ALTER TABLE gamehub_chat_lines ADD COLUMN {name} TEXT NOT NULL DEFAULT ''"))
+            sync_conn.execute(
+                text(f"ALTER TABLE gamehub_chat_lines ADD COLUMN {name} {ddl}")
+            )
 
 
 class _ColumnMigration:
@@ -300,32 +339,6 @@ def match_to_row(match: Match, status: MatchStatus | str) -> dict[str, Any]:
     }
 
 
-def _resigned_from_log(log: list[Any]) -> int | None:
-    """Back-fill the resigned seat from the move log (old rows lack the column)."""
-    for entry in reversed(log):
-        if not isinstance(entry, dict):
-            continue
-        if str(entry.get("move") or "") != "resign":
-            continue
-        try:
-            seat = int(entry.get("seat"))
-        except (TypeError, ValueError):
-            return None
-        return seat
-    return None
-
-
-def _resigned_of(row: Any, log: list[Any]) -> int | None:
-    """Resigned seat: explicit column first, legacy snapshots from the log."""
-    value = _get(row, "resigned_seat")
-    if value is not None:
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-    return _resigned_from_log(log)
-
-
 def row_to_match(row: Any) -> Match | None:
     """Row (ORM instance or dict) -> Match; bad JSON / deserialization -> None."""
     match_id = str(_get(row, "match_id") or "")
@@ -349,9 +362,8 @@ def row_to_match(row: Any) -> Match | None:
         "version": _get(row, "version"),
         "seats": seats,
         "state": state,
-        # Explicit column first; old rows fall back to the log's resign entry so
-        # a resigned match is not revived as active after a restart.
-        "resigned": _resigned_of(row, log),
+        # Let the engine resolve the raw column and the legacy log together.
+        "resigned": _get(row, "resigned_seat"),
         "mode_options": mode_options if isinstance(mode_options, dict) else {},
         "log": log,
         "chat": chat,
@@ -521,14 +533,23 @@ class MatchStore:
 
     async def chat_append(
         self, role: str, sender: str, text: str, *, ts_ms: int | None = None,
-        match_id: str = "", uid: str = "",
+        match_id: str = "", uid: str = "", speech_source: str = "",
+        media: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Append one chat line; returns the public line dict."""
+        """Append one chat line; returns the public line dict.
+
+        ``media`` carries already-archived entries (``host.media`` shape); the
+        player path passes nothing today, but the read model and the page
+        renderer are shared with the agent path so a future upload needs no
+        schema change.
+        """
+        media_entries = normalize_media_entries(media)
         line = GamehubChatLine(
-            match_id=match_id, uid=uid,
+            match_id=match_id, uid=uid, speech_source=speech_source,
             role=str(role or "player")[:16],
             sender=str(sender or "")[:64],
             text=str(text or ""),
+            media_json=_dumps(media_entries),
             created_at=(
                 epoch_to_datetime(ts_ms)
                 if ts_ms
@@ -539,7 +560,6 @@ class MatchStore:
             session.add(line)
             await session.commit()
             row_id = int(line.id)
-            created = line.created_at
         # Hygiene: the chat window is a read model, not an archive — keep the
         # most recent lines only (cheap PK-range delete, runs per append).
         try:
@@ -553,15 +573,7 @@ class MatchStore:
                 _ = result.rowcount
         except Exception:  # noqa: BLE001 - pruning must never break a send
             logger.debug("gamehub: chat prune failed", exc_info=True)
-        return {
-            "id": str(row_id),
-            "ts": datetime_to_epoch(created),
-            "role": line.role,
-            "match_id": line.match_id,
-            "uid": line.uid,
-            "sender": line.sender,
-            "text": line.text,
-        }
+        return _chat_line_dict(line)
 
     async def chat_recent(self, limit: int = 100, *, match_id: str | None = None) -> list[dict[str, Any]]:
         """Most recent chat lines, oldest first (page render order)."""
@@ -576,15 +588,4 @@ class MatchStore:
         async with self.session() as session:
             rows = list((await session.execute(stmt)).scalars().all())
         rows.reverse()
-        return [
-            {
-                "id": str(row.id),
-                "ts": datetime_to_epoch(row.created_at),
-                "role": row.role,
-                "uid": row.uid,
-                "match_id": row.match_id,
-                "sender": row.sender,
-                "text": row.text,
-            }
-            for row in rows
-        ]
+        return [_chat_line_dict(row) for row in rows]

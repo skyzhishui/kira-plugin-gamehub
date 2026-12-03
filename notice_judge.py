@@ -15,8 +15,8 @@ Behaviour (the single source of truth for constants):
   trigger (opponent matches, turn-based games only);
 - **No network**: System1 was removed; ``judge`` tier is purely local. No
   score/probability/gray-zone logic remains.
-- **Event snapshot**: judge only on ``event["match"]`` / ``event["before_state"]``,
-  never on the possibly-advanced ``room.match``.
+- **Event snapshot**: judge on ``event["match"]`` and, when provided,
+  ``event["before_state"]``, never on the possibly-advanced ``room.match``.
 """
 
 from __future__ import annotations
@@ -145,7 +145,9 @@ class NoticeJudge:
     def on_event(self, room: Any, event: dict[str, Any]) -> None:
         if self._stopping or getattr(self._plugin, "stopping", False):
             return
-        match = event.get("match") or getattr(room, "match", None)
+        match = event.get("match")
+        if match is None:
+            return
         mid = str(
             event.get("match_id") or getattr(match, "id", "") or id(room)
         )
@@ -182,7 +184,7 @@ class NoticeJudge:
 
     async def _process(self, room: Any, event: dict[str, Any]) -> None:
         started = time.monotonic()
-        match = event.get("match") or getattr(room, "match", None)
+        match = event.get("match")
         if match is None:
             return
         seat = int(event.get("seat", -1))
@@ -192,9 +194,10 @@ class NoticeJudge:
             "version": int(getattr(match, "version", 0) or 0),
             "move_count": len(getattr(match, "log", ()) or ()),
             "seat": seat,
-            "move": str(event.get("move") or ""),
+            "move": (match.log[-1].move if match.log else "") if match.kind == "uno"
+                    else str(event.get("move") or ""),
         }
-        judgment = await self._evaluate(room, event)
+        judgment = await self._evaluate(event)
         if self._stopping or getattr(self._plugin, "stopping", False):
             return
         status = "skip"
@@ -230,8 +233,8 @@ class NoticeJudge:
             }
         )
 
-    async def _evaluate(self, room: Any, event: dict[str, Any]) -> Judgment:
-        match = event.get("match") or getattr(room, "match", None)
+    async def _evaluate(self, event: dict[str, Any]) -> Judgment:
+        match = event.get("match")
         if match is None:
             return Judgment(False, reason="no_match")
         # Empty string means "unset" and must behave like the shipped default

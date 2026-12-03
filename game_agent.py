@@ -56,20 +56,21 @@ try:  # production: plugin package (``plugins.<plugin>.game_agent``)
     from . import modes
     from .agent_history import AgentHistory, normalize_tool_calls
     from .engine import games
-    from .engine.match import agent_view_text, bot_move
+    from .engine.match import agent_view_text
     from .host import llm as host_llm
     from .plan import normalize_plan_text, plan_remaining
     from .room import (
         is_stale_move_error,
         sample_bot_delay_s,
+        search_bot_move,
     )
 except ImportError:  # standalone tests import modules as top-level
     import modes
     from agent_history import AgentHistory, normalize_tool_calls
     from engine import games
-    from engine.match import agent_view_text, bot_move
+    from engine.match import agent_view_text
     from plan import normalize_plan_text, plan_remaining
-    from room import is_stale_move_error, sample_bot_delay_s
+    from room import is_stale_move_error, sample_bot_delay_s, search_bot_move
 
     try:
         from host import llm as host_llm
@@ -346,11 +347,14 @@ def _seat_identity(plugin: Any, match: Any, seat: int) -> tuple[str, str]:
     - 配置缺席时用座位落库显示名，再退中性「玩家」。
     """
     try:
-        role = modes.role_of(match)
+        options = modes.options_of(match)
     except Exception:
-        role = modes.ROLE_OPPONENT
+        options = {}
+    role = options.get("role", modes.ROLE_OPPONENT)
+    table_drivers = options.get("seat_drivers")
     if role == modes.ROLE_OPPONENT and not (
-        getattr(match, "kind", "") == "doudizhu" and modes.seat_driver_of(match, seat) == "agent"
+        isinstance(table_drivers, list)
+        and modes.seat_driver_of(match, seat) == modes.DRIVER_AGENT
     ):
         bot_name, persona = _bot_identity(plugin)
         return bot_name or _seat_name(match, seat) or "玩家", persona
@@ -520,7 +524,7 @@ class GameAgent:
                             "game_agent 模型 %s 决策异常（继续 failover）: %s",
                             model,
                             room.match.id,
-                            exc_info=True,
+                            exc_info=snap.match.kind != "uno",
                         )
                         last_reason = "error"
                         continue
@@ -709,8 +713,10 @@ class GameAgent:
                 break
 
         if state.applied:
-            # 成功：transcript 已完整配对；写入跨手历史后立即结束。
-            self._record_history(snap.match.id, seat, transcript, history_rounds)
+            # UNO retries/assistant text can contain a private card. Carry the
+            # latest seat snapshot and public log, not this transcript.
+            if snap.match.kind != "uno":
+                self._record_history(snap.match.id, seat, transcript, history_rounds)
         elif state.illegal:
             state.reason = "illegal"
         elif state.executed == 0:
@@ -1062,7 +1068,9 @@ class GameAgent:
             return
         # The engine's canonical move entry (keeps level-based difficulty
         # perturbation); no-bot and empty move share the no_bot fallback.
-        move = bot_move(latest["match"], seat)
+        move = await search_bot_move(latest["match"], seat)
+        if getattr(self._plugin, "stopping", False):
+            return
         if not move:
             await self._log(
                 snap,
@@ -1080,6 +1088,8 @@ class GameAgent:
         await self._wait_bot_pace(started)
         if getattr(self._plugin, "stopping", False):
             return
+        # Search and pacing run outside the lock. The room checks the original
+        # move count, active turn and seat again before committing.
         match, _error = await room.apply_ai_move(
             seat, move, expected_move_count=int(latest["move_count"])
         )
@@ -1181,7 +1191,7 @@ class GameAgent:
             active=bool(data["active"]),
             move_count=int(data["move_count"]),
             plan_seq=seq,
-            board_hash=_board_hash(match.state),
+            board_hash="" if match.kind == "uno" else _board_hash(match.state),
             seat=seat,
         )
 
@@ -1221,13 +1231,14 @@ class GameAgent:
             # An empty model id means "host default LLM"; label it for the log.
             "model": str(model or "default"),
             "plan_seq": snap.plan_seq,
-            "move": str(move or ""),
+            "move": "" if snap.match.kind == "uno" and source not in ("agent", "bot") else str(move or ""),
             "source": str(source or ""),
             "fallback": str(fallback or ""),
             "retries": int(retries),
             "elapsed_ms": int((time.monotonic() - started) * 1000),
-            "board_hash": snap.board_hash,
         }
+        if snap.match.kind != "uno":
+            entry["board_hash"] = snap.board_hash
         line = json.dumps(entry, ensure_ascii=False) + "\n"
         path = self._log_path()
         try:

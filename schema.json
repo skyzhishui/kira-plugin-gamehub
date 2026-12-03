@@ -481,6 +481,38 @@
       }
     }
   },
+  "section_tool_access": {
+    "type": "section",
+    "name": "Game Tool Access",
+    "collapsed": true,
+    "locales": {"zh": {"name": "游戏工具权限"}},
+    "fields": {
+      "tool_allowed_uids": {
+        "type": "list",
+        "name": "Allowed Sender UIDs",
+        "default": [],
+        "hint": "Enter exact sender user IDs as strings, not group IDs. Standing game tools allow a matching sender UID OR session ID; in-match action tools still require room authorization.",
+        "locales": {
+          "zh": {
+            "name": "发送者 UID 白名单",
+            "hint": "填写完整的发送者用户 ID（字符串），不要填群 ID。发送者 UID 或会话 ID 任一匹配即可使用常驻游戏工具；对局行动工具仍按房间授权。"
+          }
+        }
+      },
+      "tool_allowed_session_ids": {
+        "type": "list",
+        "name": "Allowed Session IDs",
+        "default": ["gamehub:gm:room", "gamehub:gm:lobby", "gamehub:gm:onlineroom-shared"],
+        "hint": "Enter full session IDs as strings; wildcards are not supported. By default only the built-in GameHub sessions match. If both allowlists are empty, all standing game tools are denied.",
+        "locales": {
+          "zh": {
+            "name": "会话 SID 白名单",
+            "hint": "填写完整会话 ID（字符串），不支持通配符。默认仅匹配 GameHub 内置会话。两个白名单都为空时，禁用所有常驻游戏工具。"
+          }
+        }
+      }
+    }
+  },
   "section_session": {
     "type": "section",
     "name": "Session & Sharing",
