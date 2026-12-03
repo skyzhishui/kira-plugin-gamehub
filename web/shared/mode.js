@@ -447,6 +447,13 @@ function normalizeKind(v) {
   return String(v == null ? "" : v).trim().toLowerCase();
 }
 
+/** Prefer the match capability flag; older snapshots fall back to known kinds. */
+export function supportsLevels(match) {
+  if (!match || typeof match !== "object") return false;
+  if (typeof match.supports_levels === "boolean") return match.supports_levels;
+  return LEGACY_TURN_KINDS.has(normalizeKind(match.kind));
+}
+
 /** UI 内部只区分 nori（宿主主 agent 是对手）/ practice（宿主主 agent 是队友）；后端 "bot" 模式
  * 即陪练局（modes.MODE_BOT），一并归一为 "practice"。 */
 export function normalizeMode(v) {
@@ -617,16 +624,27 @@ export function canDelegate(match) {
 
 const SEAT_FALLBACK_NAMES = ["黑方", "白方"];
 
+/** Prefer match-provided seat labels over the traditional black-first order. */
+export function seatLabelOf(labels, index) {
+  const list = Array.isArray(labels) ? labels : [];
+  const label = list[index] == null ? "" : String(list[index]).trim();
+  return label || SEAT_FALLBACK_NAMES[index] || `座位 ${(index || 0) + 1}`;
+}
+
+export function seatColorName(label) {
+  return label === "黑" || label === "白" ? `${label}方` : label;
+}
+
 /** 座位展示名：服务端下发的真实名字优先，绝不再按模式强行改写；名字缺席时，
  * 陪练局进阶对手座位兜底「对手」、规则陪练座位兜底「陪练」，其余按棋色兜底。
  * 人设本人局（含 legacy ai 座位局）同样保持服务端名字。防冒充由头像归属保证：
  * 陪练局人设头像只进队友区，绝不挂对手位。 */
-export function seatDisplay(seat, index, practice) {
+export function seatDisplay(seat, index, practice, labels) {
   const name = seat && seat.name != null ? String(seat.name).trim() : "";
   if (name) return name;
   if (practice && seat && seat.kind === "bot") return "陪练";
   if (practice && seat && seat.kind === "ai") return "对手";
-  return SEAT_FALLBACK_NAMES[index] || `座位 ${(index || 0) + 1}`;
+  return seatColorName(seatLabelOf(labels, index));
 }
 
 /** 座位上的身份小片：人设本人局 ai 座位=人设名；陪练局进阶对手座位=「对手」、
