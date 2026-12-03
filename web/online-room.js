@@ -332,6 +332,7 @@ export function roomChatRows(room, { history = [] } = {}) {
  * `baseUrl()` / `title()` 由页面提供（权威服务器地址 + 当前消息正文）。
  */
 export function createRoomChatMedia({ baseUrl = () => "", title = () => "" } = {}) {
+  const voiceOwner = { disposed: false };
   return {
     normalize: roomMediaEntries,
     mount(entries, { key = "" } = {}) {
@@ -345,7 +346,9 @@ export function createRoomChatMedia({ baseUrl = () => "", title = () => "" } = {
           if (node) wrap.appendChild(node);
           return;
         }
-        const cached = mountCachedMedia({ kind: entry.kind, mediaId: entry.mediaId }, { title: String(title() || "") });
+        const cached = mountCachedMedia({ kind: entry.kind, mediaId: entry.mediaId }, {
+          title: String(title() || ""), voiceOwner,
+        });
         const node = cached || mountLobbyMedia(
           { kind: entry.kind, media_id: entry.mediaId },
           { baseUrl: String(baseUrl() || ""), title: String(title() || ""), key: `${key}\u0000l${index}` }
@@ -355,6 +358,10 @@ export function createRoomChatMedia({ baseUrl = () => "", title = () => "" } = {
       return wrap.childNodes.length ? wrap : null;
     },
     dispose() {
+      voiceOwner.disposed = true;
+      for (const voice of cachedVoices) {
+        if (voice.owner === voiceOwner) voice.release();
+      }
       disposeChatMedia();
       disposeLobbyMedia();
     },
@@ -369,9 +376,13 @@ const onlineMediaCache = new Map(); // url → objectUrl（Map 顺序即 LRU）
 const onlineMediaInflight = new Map();
 const ONLINE_MEDIA_MAX = 40;
 let onlineMediaGeneration = 0;
+const cachedVoices = new Set();
+let activeCachedVoice = null;
+let cachedVoiceObserver = null;
 
 export function revokeCachedOnlineMedia() {
   onlineMediaGeneration += 1;
+  for (const voice of cachedVoices) voice.release();
   for (const url of onlineMediaCache.values()) {
     try { URL.revokeObjectURL(url); } catch { /* ignore */ }
   }
@@ -434,28 +445,115 @@ function cachedMediaObjectUrl(media) {
   return task;
 }
 
+function cachedVoiceVisible(chip) {
+  return chip.isConnected !== false && !chip.closest?.("#online-hall.hidden, #panel-online.hidden");
+}
+
+function retainCachedVoice(voice) {
+  cachedVoices.add(voice);
+  // Lobby rows can be removed or hidden without a room media dispose call.
+  if (!cachedVoiceObserver && typeof MutationObserver === "function") {
+    cachedVoiceObserver = new MutationObserver(() => {
+      for (const voice of cachedVoices) {
+        if (!cachedVoiceVisible(voice.chip)) voice.release();
+      }
+    });
+    cachedVoiceObserver.observe(voice.chip.ownerDocument, {
+      childList: true, subtree: true, attributeFilter: ["class"],
+    });
+  }
+}
+
+function mountCachedVoice(media, title, owner) {
+  const chip = document.createElement("button");
+  chip.type = "button";
+  chip.className = "voice-chip lobby-voice-chip";
+  chip.textContent = "▶ 语音";
+  chip.title = String(title || "").trim() || "播放语音";
+  const generation = onlineMediaGeneration;
+  let player = null;
+  let attempt = 0;
+
+  const voice = { chip, owner, pause, release };
+  const isCurrent = () => generation === onlineMediaGeneration
+    && !owner?.disposed && cachedVoiceVisible(chip);
+
+  function pause() {
+    if (!player) {
+      release();
+      return;
+    }
+    ++attempt;
+    if (activeCachedVoice === voice) activeCachedVoice = null;
+    player.pause();
+    chip.textContent = player.ended ? "▶ 语音" : "▶ 继续";
+  }
+
+  function release() {
+    ++attempt;
+    if (activeCachedVoice === voice) activeCachedVoice = null;
+    if (player) {
+      player.removeEventListener("ended", onEnded);
+      player.removeEventListener("error", onError);
+      player.pause();
+      player.removeAttribute("src");
+      player.load();
+      player = null;
+    }
+    chip.textContent = "▶ 语音";
+    cachedVoices.delete(voice);
+    if (!cachedVoices.size && cachedVoiceObserver) {
+      cachedVoiceObserver.disconnect();
+      cachedVoiceObserver = null;
+    }
+  }
+
+  function onEnded() {
+    if (!player?.ended) return;
+    ++attempt;
+    if (activeCachedVoice === voice) activeCachedVoice = null;
+    chip.textContent = "▶ 语音";
+  }
+
+  function onError() {
+    release();
+    if (isCurrent()) chip.textContent = "语音播放失败，点此重试";
+  }
+
+  chip.addEventListener("click", async () => {
+    if (!isCurrent()) return;
+    if (activeCachedVoice === voice) {
+      pause();
+      return;
+    }
+    if (activeCachedVoice) activeCachedVoice.pause();
+    activeCachedVoice = voice;
+    retainCachedVoice(voice);
+    const request = ++attempt;
+    chip.textContent = "❚❚ 暂停";
+    try {
+      if (!player) {
+        const src = await cachedMediaObjectUrl(media);
+        if (request !== attempt || !isCurrent()) return;
+        player = new Audio(src);
+        player.addEventListener("ended", onEnded);
+        player.addEventListener("error", onError);
+      }
+      await player.play();
+    } catch {
+      if (request === attempt && isCurrent()) onError();
+    }
+  });
+  return chip;
+}
+
 /** 本地缓存附件节点：图片先占位再换真实图；语音点击后才加载/播放。 */
-export function mountCachedMedia(media, { title = "" } = {}) {
+export function mountCachedMedia(media, { title = "", voiceOwner = null } = {}) {
   if (!cachedMediaEndpoint(media)) return null;
   const box = document.createElement("span");
   box.className = "lobby-media-image";
   if (media.kind === "voice") {
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = "voice-chip lobby-voice-chip";
-    chip.textContent = "▶ 语音";
-    chip.title = String(title || "").trim() || "播放语音";
-    chip.addEventListener("click", () => {
-      chip.disabled = true;
-      cachedMediaObjectUrl(media)
-        .then((src) => {
-          chip.disabled = false;
-          const player = new Audio(src);
-          player.play().catch(() => { chip.textContent = "语音播放失败"; });
-        })
-        .catch(() => { chip.disabled = false; chip.textContent = "语音播放失败"; });
-    });
-    box.appendChild(chip);
+    box.appendChild(mountCachedVoice(media, title, voiceOwner));
     return box;
   }
   cachedMediaObjectUrl(media)
