@@ -50,7 +50,7 @@ import {
   turnSeatOf,
   seatDisplay,
   AGENT_AVATAR_URL,
-} from "./shared/mode.js";
+} from "./shared/mode.js?v=k19";
 import { cardCoverCandidates } from "./games/registry.js";
 import { onRadioKey, applyRadioState } from "./shared/radiogroup.js";
 import "./shared/atmo.js";
@@ -261,15 +261,15 @@ function opponentName(match) {
   if (lineup) {
     // 三人桌：同桌名单（名字已由服务端下发）
     const others = seats.filter((s, i) => s && i !== match.me);
-    const names = others.map((s) => seatDisplay(s, seats.indexOf(s), practice));
+    const names = others.map((s) => seatDisplay(s, seats.indexOf(s), practice, match.labels));
     return names.length ? names.join("、") : "同桌玩家";
   }
   if (typeof match.me === "number" && seats[1 - match.me]) {
-    return seatDisplay(seats[1 - match.me], 1 - match.me, practice);
+    return seatDisplay(seats[1 - match.me], 1 - match.me, practice, match.labels);
   }
   const other = seats.find((s) => s && (s.kind === "ai" || s.kind === "bot"));
-  if (other) return seatDisplay(other, seats.indexOf(other), practice);
-  return seats[0] ? seatDisplay(seats[0], 0, practice) : "对手";
+  if (other) return seatDisplay(other, seats.indexOf(other), practice, match.labels);
+  return seats[0] ? seatDisplay(seats[0], 0, practice, match.labels) : "对手";
 }
 
 /* ---------------- 进行中的棋局（M8 统一操作台） ---------------- */
@@ -448,7 +448,7 @@ function turnText(match) {
     // 陪练局/教练阵容的座位不是宿主主 agent 本人（advanced 的 ai 座位也一样）
     const noriSeat = noriSeatOf(match);
     if (noriSeat != null && wo === noriSeat) return `${getHostAgentName()}${verb}`;
-    return `${seatDisplay(seat, wo, practice)} ${verb}`;
+    return `${seatDisplay(seat, wo, practice, match.labels)} ${verb}`;
   }
   return "等待中";
 }

@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 import sys
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "engine/SYNCED.sha256"
@@ -94,6 +96,22 @@ def check(root: Path, errors: list[str]) -> tuple[dict[str, str], dict[str, str]
     return recorded, computed
 
 
+def write_manifest(path: Path, data: bytes) -> None:
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.exists():
+            temporary.chmod(path.stat().st_mode & 0o777)
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
@@ -107,8 +125,9 @@ def main() -> int:
         hashes = filesystem_hashes(ROOT, errors)
         if not errors:
             try:
-                (ROOT / MANIFEST).write_bytes(
-                    "".join(f"{hashes[relative]}  {relative}\n" for relative in SHARED).encode("ascii")
+                write_manifest(
+                    ROOT / MANIFEST,
+                    "".join(f"{hashes[relative]}  {relative}\n" for relative in SHARED).encode("ascii"),
                 )
             except OSError as exc:
                 errors.append(f"{ROOT / MANIFEST}: cannot write manifest: {exc}")

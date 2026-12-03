@@ -156,6 +156,12 @@ def finish_hand(s, winner):
 
 
 def apply(s, seat, move):
+    """Apply an authoritative move, or only check it on a seat projection.
+
+    For a projection (``_view_seat``), a legal bid, pass or play returns
+    ``MoveResultOk`` with the original state and no log. Hidden deal/history
+    data is unavailable; callers must submit the move to the authority.
+    """
     if s["phase"] == "over":
         return MoveResultErr("对局已经结束")
     if type(seat) is not int or seat not in range(3):
@@ -225,8 +231,6 @@ def apply(s, seat, move):
     if reading is None:
         return MoveResultErr("这不是有效的牌型，或压不过当前出牌")
     if projected:
-        # The missing bottom cards, shuffle state and play history cannot
-        # be used to settle a bid/redeal or score a finished hand.
         return MoveResultOk(s)
     name = combo_name(reading)
     act = {
@@ -275,6 +279,7 @@ class Doudizhu(GameModule):
         return create(ctx.seed, int(hands) if hands in ("1", "3", "6") else 1)
 
     def apply(self, state, seat, move):
+        """Apply a move; for a seat projection, only validate it (see :func:`apply`)."""
         return apply(state, seat, move)
 
     def waiting_on(self, state):

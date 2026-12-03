@@ -154,6 +154,11 @@ DELETE = object()
     ("gomoku", ("seats", 1), DELETE, "快照座位数不符"),
     ("gomoku", ("log",), [{"seat": 2, "move": "H8"}], "log.seat 越界"),
     ("gomoku", ("state", "winLine"), [225], "state.winLine 非法"),
+    ("gomoku", ("state", "full"), True, "state.full 非法"),
+    ("aeroplane", ("state", "roll"), DELETE, r"state\.roll 缺失"),
+    ("aeroplane", ("state", "rollBy"), DELETE, r"state\.rollBy 缺失"),
+    ("aeroplane", ("state", "prev"), DELETE, r"state\.prev 缺失"),
+    ("aeroplane", ("state", "last"), DELETE, r"state\.last 缺失"),
     ("reversi", ("state", "passed"), True, "state.passed 非法"),
     ("reversi", ("state", "over"), "yes", "state.over 非法"),
     ("doudizhu", ("state", "turn"), 3, "state.turn 非法"),
@@ -187,12 +192,112 @@ def test_damaged_resignation_is_terminal_after_reload(bad_seat):
     assert move_result(match, 0, "H8").error == "game_over"
 
 
-def test_damaged_live_gomoku_win_line_fails_closed():
-    match = new_match("gomoku")
-    match = replace(match, state={**match.state, "winLine": [225]})
+@pytest.mark.parametrize("fabricated", [{"winLine": [225]}, {"winLine": [112]}, {"full": True}])
+def test_damaged_live_gomoku_terminal_flags_fail_closed(fabricated):
+    match = moved(new_match("gomoku"), 0, "H8")
+    match = replace(match, state={**match.state, **fabricated})
+    field = next(iter(fabricated))
+    with pytest.raises(ValueError, match=rf"state\.{field} 非法"):
+        engine.Match.from_dict(match.to_dict())
     expect_status(match, [], {"winners": [], "text": "对局数据损坏"})
     assert engine.view_match(match, None)["status"]["outcome"]["winners"] == []
     assert move_result(match, 0, "H8").error == "game_over"
+
+
+def test_gomoku_overline_snapshot_requires_the_actual_line_through_last_move():
+    match = new_match("gomoku")
+    for black, white in zip(("A15", "B15", "C15", "E15", "F15"),
+                            ("A1", "B1", "C1", "E1", "F1")):
+        match = moved(moved(match, 0, black), 1, white)
+    match = moved(match, 0, "D15")
+    snapshot = match.to_dict()
+    assert snapshot["state"]["winLine"] == list(range(6))
+    expect_status(engine.Match.from_dict(snapshot), [], {"winners": [0], "text": "黑连五"})
+    for invalid in (list(range(5)), [0, 1, 2, 3, 5], [5, 4, 3, 2, 1, 0]):
+        raw = {**snapshot, "state": {**snapshot["state"], "winLine": invalid}}
+        with pytest.raises(ValueError, match=r"state\.winLine 非法"):
+            engine.Match.from_dict(raw)
+
+
+def test_aeroplane_snapshot_roll_fields_match_the_phase():
+    match = new_match("aeroplane", seed=4)
+    opening = match.to_dict()
+    assert all(opening["state"][key] is None for key in ("roll", "rollBy", "prev", "last"))
+    assert engine.Match.from_dict(opening).state == match.state
+    for _ in range(20):
+        match = moved(match, match.state["toMove"], "roll")
+        assert engine.Match.from_dict(match.to_dict()).state == match.state
+        if match.state["phase"] == "choose":
+            break
+    else:
+        pytest.fail("expected a take-off roll")
+    for roll, roll_by in ((None, match.state["toMove"]), (6, None), (6, 1 - match.state["toMove"])):
+        raw = match.to_dict()
+        raw["state"] = {**raw["state"], "roll": roll, "rollBy": roll_by}
+        with pytest.raises(ValueError, match="不符合选机阶段"):
+            engine.Match.from_dict(raw)
+
+
+def test_doudizhu_projected_apply_validates_without_transition_or_log():
+    mod = engine.games.get("doudizhu")
+    match_module = import_module(f"{PREFIX}engine.match")
+    match = new_match("doudizhu", seed=12)
+
+    def check(match, legal, illegal):
+        seat = match.state["turn"]
+        view = mod.view(match.state, seat)
+        state = match_module.state_from_public_view(mod, view, seat)
+        assert state is not None
+        before = canonical(state)
+        for move in legal:
+            result = mod.apply(state, seat, move)
+            assert isinstance(result, engine.MoveResultOk)
+            assert result.state is state and result.log is None
+        assert isinstance(mod.apply(state, seat, illegal), engine.MoveResultErr)
+        assert canonical(state) == before
+
+    check(match, ("bid 3", "pass"), "bid 4")
+    match = moved(match, 0, "bid 3")
+    card = match.state["cards"][0][0]
+    check(match, (card,), "pass")
+    check(moved(match, 0, card), ("pass",), "bid 3")
+
+
+@pytest.mark.parametrize("failure", ["write", "replace"])
+def test_sync_manifest_failure_keeps_original(tmp_path, monkeypatch, failure):
+    sync = import_module("scripts.engine_sync_check")
+    path = tmp_path / "SYNCED.sha256"
+    path.write_bytes(b"original\n")
+    if failure == "write":
+        open_temporary = sync.NamedTemporaryFile
+
+        class FailingWriter:
+            def __init__(self, **kwargs):
+                self.stream = open_temporary(**kwargs)
+
+            def __enter__(self):
+                self.name = self.stream.__enter__().name
+                return self
+
+            def __exit__(self, *exc):
+                return self.stream.__exit__(*exc)
+
+            def write(self, data):
+                self.stream.write(data[:1])
+                raise OSError("disk full")
+
+        monkeypatch.setattr(sync, "NamedTemporaryFile", FailingWriter)
+    else:
+        def failed_replace(self, target):
+            assert self.parent == target.parent
+            assert self.read_bytes() == b"new manifest\n"
+            raise OSError("replace failed")
+
+        monkeypatch.setattr(Path, "replace", failed_replace)
+    with pytest.raises(OSError, match="disk full|replace failed"):
+        sync.write_manifest(path, b"new manifest\n")
+    assert path.read_bytes() == b"original\n"
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_damaged_live_doudizhu_degrades_view_and_status():

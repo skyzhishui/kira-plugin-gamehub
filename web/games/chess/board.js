@@ -686,6 +686,9 @@ export class ChessBoard {
       return;
     }
     if (!this._interactive()) return;
+    // Leave modifier-key combos to the browser (copy/find/back, etc.);
+    // plain e2e4 text input still works.
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     const slot = this.typed.length;
     const coordinateKey = slot < 4 && (slot % 2 === 0 ? /^[a-h]$/i : /^[1-8]$/).test(key);
     const promotionKey = /^[a-h][1-8][a-h][1-8]$/.test(this.typed) && /^[qrbn]$/i.test(key);
@@ -724,9 +727,14 @@ export class ChessBoard {
       }
       if (this.cursor) this._activate(this.cursor.y * 8 + this.cursor.x);
       else {
+        // With no visible keyboard cursor, place it where the arrow keys would
+        // and redraw; this keypress must not submit a move, so a mouse-selected
+        // piece can never be committed through an invisible last-move square.
         const last = lastMoveSquares(this.view);
         const p = last ? pointOf(last.to) : null;
-        this._activate(p ? p.y * 8 + p.x : 27);
+        this.cursor = p || { x: 3, y: 3 };
+        this._syncAria();
+        if (!this._raf) this._render(performance.now());
       }
       return;
     }

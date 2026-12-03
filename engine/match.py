@@ -1075,7 +1075,8 @@ def _merged_recent_lines(
       台词，只以房间行渲染一次；其它角色（玩家/主 agent 等）即使文本相同也
       独立渲染并保留自己的发言人；
     - 房间尾部中未被镜像覆盖的行追加在末尾，保证选中的房间行一定可见；
-    - 外部名称/文本经 ``_clean_external`` 归一；总量按 ``GROUP_VIEW_LIMIT`` 截取。
+    - Normalize external names/text with ``_clean_external``. Reserve room slots
+      first, then fill the remaining ``GROUP_VIEW_LIMIT`` with recent group lines.
     """
     if chat_limit <= 0:
         return []
@@ -1088,9 +1089,11 @@ def _merged_recent_lines(
     if not group_messages:
         return [room_line(c) for c in room_tail]
 
+    room_tail = room_tail[-GROUP_VIEW_LIMIT:]
     used: set[int] = set()
     seen_ids: set[str] = set()
-    lines: list[str] = []
+    lines: list[tuple[bool, str]] = []
+    group_count = 0
     for item in group_messages:
         if not isinstance(item, dict):
             continue
@@ -1103,24 +1106,27 @@ def _merged_recent_lines(
                 continue
             seen_ids.add(item_id)
         if str(item.get("role") or "") == "game_agent":
-            mirror = next(
-                (
-                    i
-                    for i, c in enumerate(room_tail)
-                    if i not in used and _is_mirror_of(item, c)
-                ),
-                None,
-            )
-            if mirror is not None:
-                used.add(mirror)
-                lines.append(room_line(room_tail[mirror]))
+            mirrors = [i for i, c in enumerate(room_tail) if _is_mirror_of(item, c)]
+            if mirrors:
+                mirror = next((i for i in mirrors if i not in used), None)
+                if mirror is not None:
+                    used.add(mirror)
+                    lines.append((True, room_line(room_tail[mirror])))
                 continue
         sender = _clean_external(item.get("sender"), GROUP_NAME_LIMIT) or "玩家"
-        lines.append(f"- {sender}: {text}")
+        lines.append((False, f"- {sender}: {text}"))
+        group_count += 1
     for index, c in enumerate(room_tail):
         if index not in used:
-            lines.append(room_line(c))
-    return lines[-GROUP_VIEW_LIMIT:]
+            lines.append((True, room_line(c)))
+    excess = max(0, group_count + len(room_tail) - GROUP_VIEW_LIMIT)
+    rendered: list[str] = []
+    for is_room, line in lines:
+        if not is_room and excess:
+            excess -= 1
+        else:
+            rendered.append(line)
+    return rendered
 
 
 def _view_fields(view: dict, fields: str) -> dict:
@@ -1295,6 +1301,8 @@ def _chess_view_state(view: dict, mod: GameModule) -> dict:
             or (state["plies"] > 0 and "last" not in state)
             or mod.validate_state(state)):
         raise ValueError("invalid chess position")
+    if "fen" in view and not _same_view_value(view["fen"], fen_of(state)):
+        raise ValueError("inconsistent FEN")
     pos = to_pos(state)
     # Prior repetitions are never sent; retain the authoritative result if
     # already over, and only the current repetition key for move validation.
@@ -1356,9 +1364,7 @@ def state_from_public_view(kind_or_module: str | GameModule, view: dict, seat: i
         elif kind == "aeroplane":
             state = _view_fields(view, "takeoff colours toMove phase roll rollBy sixes turn winner events prev last")
             state["planes"] = [[p["progress"] for p in player["planes"]] for player in view["players"]]
-            if (seat >= len(state["colours"]) or mod.validate_state(dict(state, rng=0))
-                    or (state["phase"] == "choose"
-                        and (state["roll"] is None or state["rollBy"] != state["toMove"]))):
+            if seat >= len(state["colours"]) or mod.validate_state(dict(state, rng=0)):
                 return None
             state["rng"] = None
             checks = "players"
@@ -1574,6 +1580,24 @@ def _render_agent_view(
     return "\n".join(out)
 
 
+def _describe_closed_projection(mod: GameModule, state: Any, names: list[str]) -> str:
+    """Show a final position when the game state itself has no result."""
+    if mod.kind == "chess":
+        from .games.chess import _board_text
+        from .games.chess.rules import fen_of
+
+        return f"FEN: {fen_of(state)}\n\n{_board_text(state['board'])}"
+    if mod.kind == "gomoku":
+        from .games.gomoku import board_text
+
+        return board_text(state)
+    if mod.kind == "reversi":
+        from .games.reversi import board_text
+
+        return board_text(state)
+    return mod.describe(state, None, names)
+
+
 def agent_view_text_from_view(
     kind_or_module: str | GameModule,
     view: dict,
@@ -1652,9 +1676,15 @@ def agent_view_text_from_view(
         out.append("Seats: " + " · ".join(
             f"{i} {name}" + (f" ({labels[i]})" if labels[i] else "") for i, name in enumerate(names)
         ))
+
+        def describe() -> str:
+            if terminal and result is None:
+                return _describe_closed_projection(mod, state, names)
+            return mod.describe(state, seat, names)
+
         return _render_agent_view(
             out, mod, state, seat, names, status, kind=kind,
-            describe=lambda: mod.describe(state, seat, names),
+            describe=describe,
             recent=lambda: chat_lines[-chat_limit:] if chat_lines is not None and chat_limit > 0 else (),
             plan_text=plan_text, plan_review=False,
             analysis_allowed=lambda: threat_analysis and not terminal,
