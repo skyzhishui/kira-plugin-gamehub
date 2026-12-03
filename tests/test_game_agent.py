@@ -19,6 +19,7 @@ from typing import Any, ClassVar
 
 import pytest
 from engine import (
+    CreateContext,
     GameModule,
     MoveResultErr,
     MoveResultOk,
@@ -30,7 +31,7 @@ from engine import (
     games,
     view_match,
 )
-from engine.match import Match
+from engine.match import Match, agent_view_text_from_view, state_from_public_view
 from game_agent import (
     PLAY_TOOL_DEF,
     TEXT_ONLY_REMINDER,
@@ -41,6 +42,33 @@ from game_agent import (
 from host import llm as host_llm
 from host.settings import Settings
 from room import GameRoom, RoomManager
+
+
+def test_chess_projection_requires_a_consistent_fen_if_supplied():
+    chess = games.get("chess")
+    state = chess.create(CreateContext(players=2, seed=0, options={}))
+    view = chess.view(state, 0)
+    fen = view["fen"]
+    without_fen = {key: value for key, value in view.items() if key != "fen"}
+    assert state_from_public_view("chess", view, 0) is not None
+    assert state_from_public_view("chess", without_fen, 0) is not None
+    assert state_from_public_view("chess", {**view, "board": fen}, 0) is not None
+    assert state_from_public_view("chess", {**view, "fen": fen.replace(" w ", " b ")}, 0) is None
+    assert state_from_public_view("chess", {**view, "fen": None}, 0) is None
+
+
+def test_resigned_chess_projection_has_no_action_instructions():
+    chess = games.get("chess")
+    view = chess.view(chess.create(CreateContext(players=2, seed=0, options={})), 0)
+    kwargs = {"names": ["White Player", "Black Player"], "assistance_text": ""}
+    active = agent_view_text_from_view(chess, view, 0, **kwargs)
+    assert active is not None
+    assert "YOUR TURN" in active and "Your legal moves" in active
+    terminal = agent_view_text_from_view(chess, view, 0, status_text="GAME OVER: White resigned.", **kwargs)
+    assert terminal is not None
+    assert "GAME OVER: White resigned." in terminal and f"FEN: {view['fen']}" in terminal
+    for action in ("YOUR TURN", "White to move", "Your legal moves", "Reply with one move"):
+        assert action not in terminal
 
 
 @pytest.fixture(scope="session", autouse=True)

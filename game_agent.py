@@ -56,20 +56,21 @@ try:  # production: plugin package (``plugins.<plugin>.game_agent``)
     from . import modes
     from .agent_history import AgentHistory, normalize_tool_calls
     from .engine import games
-    from .engine.match import agent_view_text, bot_move
+    from .engine.match import agent_view_text
     from .host import llm as host_llm
     from .plan import normalize_plan_text, plan_remaining
     from .room import (
         is_stale_move_error,
         sample_bot_delay_s,
+        search_bot_move,
     )
 except ImportError:  # standalone tests import modules as top-level
     import modes
     from agent_history import AgentHistory, normalize_tool_calls
     from engine import games
-    from engine.match import agent_view_text, bot_move
+    from engine.match import agent_view_text
     from plan import normalize_plan_text, plan_remaining
-    from room import is_stale_move_error, sample_bot_delay_s
+    from room import is_stale_move_error, sample_bot_delay_s, search_bot_move
 
     try:
         from host import llm as host_llm
@@ -1067,7 +1068,9 @@ class GameAgent:
             return
         # The engine's canonical move entry (keeps level-based difficulty
         # perturbation); no-bot and empty move share the no_bot fallback.
-        move = bot_move(latest["match"], seat)
+        move = await search_bot_move(latest["match"], seat)
+        if getattr(self._plugin, "stopping", False):
+            return
         if not move:
             await self._log(
                 snap,
@@ -1085,6 +1088,8 @@ class GameAgent:
         await self._wait_bot_pace(started)
         if getattr(self._plugin, "stopping", False):
             return
+        # Search and pacing run outside the lock. The room checks the original
+        # move count, active turn and seat again before committing.
         match, _error = await room.apply_ai_move(
             seat, move, expected_move_count=int(latest["move_count"])
         )
