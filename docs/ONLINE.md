@@ -84,7 +84,7 @@
 
 ## 测试
 
-验证范围：插件 Python 套件使用本地 authority checkout，仅访问回环服务；前端使用 `cd web && node --test` 的 Node 单元测试。共享清单通过 `engine_sync_check.py --check` 自校验（29 文件），不等于跨仓一致性验证。本地 Nori checkout 不完整，无法复现此前记录的 Nori golden 65 passed 和跨仓 29 项一致，故不将其计为本次验证结论。宿主完整套件仍有收集错误，不能计为通过；插件测试不代替宿主全套测试。当前结果：`pytest -q tests` 922 passed / 15 skipped，`node --test` 299 passed。
+最新验证范围：在隔离工作区运行插件 Python 套件，结果为 `pytest -q tests` 941 passed / 20 skipped；缺少 authority checkout 或宿主目录布局的相关用例按环境条件跳过，不计为通过。前端使用 `cd web && node --test`，312 passed / 0 skipped。共享清单通过 `engine_sync_check.py --check` 自校验（29 文件），不等于跨仓一致性验证。本地 Nori checkout 不完整，无法复现此前记录的 Nori golden 65 passed 和跨仓 29 项一致，故不将其计为本次验证结论。宿主完整套件此前仍有收集错误，本轮未复验，不能计为通过；插件测试不代替宿主全套测试。
 
 专项覆盖默认离线、启动偏好、登录落盘失败回滚、resume 恢复、固定会话单次供给与失败重试、七项常驻工具权限、原生批次归属、重连迟到消息隔离及发送前栅栏。纯文本和媒体重试复用原请求号；不明确的宿主接收结果不自动重放。未验证生产部署、真实模型或实际网络下的延迟。
 
