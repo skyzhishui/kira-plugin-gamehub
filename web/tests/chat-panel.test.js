@@ -237,7 +237,7 @@ test("mergeMessages：POST 回包与 WS 同 id 撞车只保留一条（无重复
 });
 
 test("mergeMessages：WS 合成 id 与库回填 id 不同、同文本 2s 内 → 只留一条；超过窗口各留一条", () => {
-  const ws = { id: "", ts: 1_700_000_000_000, role: "agent", sender: "汐祈", text: "这手走天元" };
+  const ws = msg("ws:legacy:1700000000000", 1_700_000_000_000, "agent", "汐祈", "这手走天元");
   const withWs = mergeMessages([], [ws]);
   assert.equal(withWs.list.length, 1);
   const backfill = mergeMessages(withWs.list, [

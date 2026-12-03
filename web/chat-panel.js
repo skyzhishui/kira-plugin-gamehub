@@ -104,6 +104,7 @@ export function normalizeMessage(raw, normalizeMedia = normalizeChatMedia) {
     ts,
     role,
     ...(typeof raw.mine === "boolean" ? { mine: raw.mine } : {}),
+    ...(raw.hasAuthoritativeId === true ? { hasAuthoritativeId: true } : {}),
     ...(typeof raw.speech_source === "string" ? { speech_source: raw.speech_source } : {}),
     ...(mediaList.length ? { media: mediaList } : {}),
     ...(quote ? { quote } : {}),
@@ -116,7 +117,8 @@ export function normalizeMessage(raw, normalizeMedia = normalizeChatMedia) {
  * 合并进现有列表：按 id 去重（重复 id 用新内容覆盖）、按 ts 升序、裁剪到
  * CHAT_KEEP_MAX。返回 { list, added }，added 只含真正新增的条目。
  * Unclassified legacy agent rows retain the short text fallback for synthetic
- * WS ids. Explicit speech sources are deduplicated only by identity.
+ * WS ids. Authoritative online rows and explicit speech sources are deduplicated
+ * only by identity.
  */
 export function mergeMessages(list, incoming, normalizeMedia = normalizeChatMedia, { sort = true } = {}) {
   const out = Array.isArray(list) ? list.slice() : [];
@@ -133,7 +135,8 @@ export function mergeMessages(list, incoming, normalizeMedia = normalizeChatMedi
     }
     // Empty text is a media-only line (sticker/voice): the text-duplicate
     // window only applies to real text, so it can never swallow it.
-    if (msg.text && msg.role === "agent" && !msg.speech_source && isDuplicateText(out, msg.text, msg.ts)) continue;
+    if (msg.text && msg.role === "agent" && !msg.hasAuthoritativeId && !msg.speech_source
+      && isDuplicateText(out, msg.text, msg.ts)) continue;
     index.set(msg.id, out.length);
     out.push(msg);
     added.push(msg);

@@ -272,6 +272,7 @@ export function chatMessages(rows, { myId = "" } = {}) {
     if (!text && !media.length) return;
     out.push({
       id: `room:${row.msgId || row.key || row.seq || index}`,
+      ...(row.msgId ? { hasAuthoritativeId: true } : {}),
       ts: row.ts, // 秒级时间戳，chat-panel 自己折算毫秒
       role: row.role === "spectator" ? "spectator" : row.kind === "agent" ? "agent" : "player",
       sender: String(row.display || "").trim(),
@@ -310,6 +311,7 @@ export function chatLineMessage(line, index = null) {
   }
   return {
     id: line.key || (msgId ? `msg:${msgId}` : `line:${line.id || ""}`),
+    ...(msgId ? { hasAuthoritativeId: true } : {}),
     ts: line.ts,
     role: line.role === "agent" ? "agent" : line.role === "spectator" ? "spectator" : "player",
     sender: String(line.sender == null ? "" : line.sender).trim(),

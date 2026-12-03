@@ -30,6 +30,8 @@ import {
   seatOrderFromViewer,
   settledText,
 } from "../online-room.js";
+import { mergeMessages } from "../chat-panel.js";
+import { normalizeChatLine } from "../chat-live.js";
 import { humanTurn, normalizeEvents, normalizeRoom, seatCardRow } from "../shared/online.js";
 import { statusInfo } from "../shared/match-render.js";
 
@@ -392,6 +394,43 @@ test("chatMessages：房间聊天行 → 面板消息（纯附件行也是消息
   assert.equal(messages[1].media[0].source, "lobby");
   assert.equal(messages[0].ts, 1764000000, "秒级时间戳原样交给面板折算");
   assert.deepEqual(roomChatRows({ chat: rows.slice(1) }, { history: rows }).map((row) => row.seq), [1, 2]);
+});
+
+for (const [description, secondSender] of [["different agents", "id_b"], ["the same agent", "id_a"]]) {
+  test(`room chat history preserves identical text from ${description} with distinct IDs`, () => {
+    const agent = (identity_id) => person({ identity_id, display: identity_id, kind: "agent" });
+    const history = normalizeEvents([
+      { msg_id: "m-1", seq: 1, ts: 1764000000, sender: agent("id_a"), text: "Hello!" },
+    ]);
+    const live = normalizeEvents([
+      { msg_id: "m-2", seq: 2, ts: 1764000001, sender: agent(secondSender), text: "Hello!" },
+    ]);
+    const rows = roomChatRows({ chat: live }, { history });
+    const first = mergeMessages([], chatMessages(rows));
+    assert.deepEqual(first.list.map(({ id, sender }) => [id, sender]), [
+      ["room:m-1", "id_a"], ["room:m-2", secondSender],
+    ]);
+
+    const replay = mergeMessages(first.list, chatMessages(roomChatRows({ chat: live })));
+    assert.deepEqual(replay.list, first.list);
+    assert.deepEqual(replay.added, []);
+  });
+}
+
+test("online chat lines retain distinct IDs across history and live, and update by ID on replay", () => {
+  const line = (msg_id, ts, text = "Hello!") => chatLineMessage(normalizeChatLine({
+    msg_id, ts, text, role: "agent", uid: "id_a", sender: "A",
+  }, { scope: "room" }));
+  const history = mergeMessages([], line("m-1", 1764000000000));
+  const live = mergeMessages(history.list, line("m-2", 1764000001000));
+  assert.deepEqual(live.list.map((m) => m.id), ["msg:m-1", "msg:m-2"]);
+  assert.deepEqual(live.added.map((m) => m.id), ["msg:m-2"]);
+
+  const replay = mergeMessages(live.list, line("m-2", 1764000001000, "Hello again!"));
+  assert.deepEqual(replay.list.map(({ id, text }) => [id, text]), [
+    ["msg:m-1", "Hello!"], ["msg:m-2", "Hello again!"],
+  ]);
+  assert.deepEqual(replay.added, []);
 });
 
 /* ---------------- 走子日志分页 ---------------- */
