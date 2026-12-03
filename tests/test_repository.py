@@ -31,6 +31,7 @@ from engine import (
     apply_match_action,
     create_match,
     status_of,
+    view_match,
 )
 from host.store import (
     CHAT_KEEP_LINES,
@@ -102,9 +103,10 @@ async def test_round_trip_preserves_chinese_log_chat_and_seat_fields(store):
     )
 
     plan = {"direction": "先稳后攻，别急着连四", "aggression": "steady", "ttl_moves": 4}
+    opponent_plan = {"direction": "opponent-plan-sentinel"}
     match = replace(
         match,
-        seats=[replace(match.seats[0], plan=plan, source="chat"), *match.seats[1:]],
+        seats=[replace(match.seats[0], plan=plan, source="chat"), replace(match.seats[1], plan=opponent_plan)],
         # Top-level plan is a runtime side field; it is not persisted.
         plan={"direction": "不该落库"},
     )
@@ -116,7 +118,16 @@ async def test_round_trip_preserves_chinese_log_chat_and_seat_fields(store):
     assert loaded is not None
     assert loaded.to_dict() == match.to_dict()
     assert loaded.seats[0].plan == plan
-    assert loaded.seats[1].plan is None
+    assert loaded.seats[1].plan == opponent_plan
+    assert loaded.seats[0].to_public()["plan"] == plan
+    for viewer in (0, 1, None, True):
+        seats = view_match(loaded, viewer)["seats"]
+        for index, expected in enumerate((plan, opponent_plan)):
+            assert not {"token", "actor", "session_id", "source"}.intersection(seats[index])
+            if type(viewer) is int and viewer == index:
+                assert seats[index]["plan"] == expected
+            else:
+                assert "plan" not in seats[index]
     assert loaded.seats[0].actor == "qq:10001"
     assert loaded.seats[0].session_id == "qq-10001-私聊"
     assert loaded.seats[0].token == "m1-abc123"

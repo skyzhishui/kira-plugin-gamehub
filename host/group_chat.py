@@ -6,12 +6,14 @@ import time
 import uuid
 from typing import Any
 
-from .session import GAME_SID
+from .session import GAME_SID, ONLINE_ROOM_GROUP, ONLINE_ROOM_SID
 
 
 def _build_event(
     plugin, uid: str, name: str, text: str, *, role: str, match_id: str = "",
-    is_notice: bool = False,
+    is_notice: bool = False, group_id: str = "room",
+    message_id: str | None = None, self_id: str = "gamehub-ai", mentioned: bool | None = None,
+    references: list | None = None,
 ):
     """Build the native group event for one line (no dispatch).
 
@@ -28,15 +30,18 @@ def _build_event(
     if adapter is None:
         raise RuntimeError("Game Hub adapter is unavailable")
     now = int(time.time())
+    supported = (["text", "at", "reply", "img", "record", "sticker"]
+                 if group_id in ("lobby", ONLINE_ROOM_GROUP) else ["text"])
     return KiraMessageEvent(
-        adapter=adapter.info, supported_elements=["text"], timestamp=now,
+        adapter=adapter.info, supported_elements=supported, timestamp=now,
         message=KiraIMMessage(
-            message_id=uuid.uuid4().hex, self_id="gamehub-ai", timestamp=now,
+            message_id=message_id or uuid.uuid4().hex, self_id=self_id, timestamp=now,
             sender=User(user_id=uid, nickname=name),
-            group=Group(group_id="room", group_name="游戏房间"),
-            chain=MessageChain([Text(text)]),
+            group=Group(group_id=group_id, group_name={"lobby": "游戏大厅", ONLINE_ROOM_GROUP: "在线游戏房间"}
+                        .get(group_id, "游戏房间")),
+            chain=MessageChain([Text(text), *(references or ())]),
             is_notice=is_notice,
-            is_mentioned=is_notice or role == "player",
+            is_mentioned=mentioned if mentioned is not None else is_notice or role == "player",
             extra={"gamehub_role": role, "match_id": match_id},
         ),
     )
@@ -51,7 +56,7 @@ async def _buffer_event(plugin, event) -> None:
             buffer.pop(buffer.get_length() - 100)
 
 
-async def build_notice_event(plugin, text: str, *, match_id: str = ""):
+async def build_notice_event(plugin, text: str, *, match_id: str = "", group_id: str = "room"):
     """Build a notice for the shared game session, carrying its match in ``extra``.
 
     Mirrors ``ctx.publish_notice`` (system sender, mentioned, notice flag) but
@@ -59,7 +64,7 @@ async def build_notice_event(plugin, text: str, *, match_id: str = ""):
     """
     return _build_event(
         plugin, "unknown", "system", text, role="notice",
-        match_id=match_id, is_notice=True,
+        match_id=match_id, is_notice=True, group_id=group_id,
     )
 
 
@@ -67,6 +72,14 @@ async def publish_chat(plugin, uid: str, name: str, text: str, *, role: str, mat
     event = _build_event(plugin, uid, name, text, role=role, match_id=match_id)
     await plugin.ctx.event_bus.publish(event)
     return event
+
+
+async def append_spectator_history(plugin, uid: str, name: str, text: str, *, match_id: str,
+                                   group_id: str = "room", message_id: str | None = None):
+    """Archive a spectator line without publishing an inbound event."""
+    event = _build_event(plugin, uid, name, text, role="spectator", match_id=match_id,
+                         group_id=group_id, message_id=message_id)
+    await plugin.ctx.message_history.record_incoming_safely(event.message, str(event.session), event.adapter.platform)
 
 
 async def publish_agent_say(plugin, uid: str, name: str, text: str, *, match_id: str = ""):
@@ -142,14 +155,63 @@ async def route_group_message(plugin, event):
     """Players/notices always flush; spectators never arm a reply task.
 
     Player identity is assigned by the authenticated server transport, not by
-    message text or a guest-supplied role. Every player message is a strong
-    signal: no probability, wake-word, activity or scoring gate is consulted.
-    A trigger flushes only events with the same match scope; unscoped
-    triggers form their own batches.
+    message text or a guest-supplied role. Local player lines and notices are
+    strong signals. Online room lines force a reply only during play. A trigger
+    flushes only events with the same match scope; unscoped triggers form their
+    own batches.
     """
-    if str(event.session) != GAME_SID:
+    sid = str(event.session)
+    online = sid == ONLINE_ROOM_SID
+    if sid != GAME_SID and not online:
         return
     extra = event.extra or {}
+    from .remote_chat import ONLINE_NOTICE_GRANT_KEY, remote_scope
+
+    scope = remote_scope(event)
+    if online:
+        bridge = getattr(plugin, "_online_chat", None)
+        if scope is None or bridge is None or not bridge.is_live(scope):
+            event.stop()
+            return
+        message = event.message
+        sender = getattr(message.sender, "user_id", None)
+        notice = event.is_notice and scope.source in {"agent", "agent_terminal"}
+        action_key = extra.get(ONLINE_NOTICE_GRANT_KEY)
+        if notice and action_key is not None:
+            grant = plugin._director.active_grant_for_match(sid, scope.room) if plugin._director else None
+            if grant is None or action_key != grant.key or not grant.room.turn_is_current():
+                event.stop()
+                return
+        if not notice and (event.is_notice or extra.get("gamehub_role") != "player"
+                           or not sender or sender == message.self_id):
+            event.stop()
+            return
+        owner = scope.owner_key()
+
+        def same_owner(item):
+            previous = remote_scope(item)
+            return previous is not None and previous.owner_key() == owner
+
+        # The stock waiting/terminal debounce flush is unfiltered, so remove
+        # obsolete entries before it sees the shared session's buffer.
+        if callable(getattr(plugin.ctx, "get_buffer", None)):
+            buffer = plugin.ctx.get_buffer(sid)
+            async with buffer.lock:
+                if not bridge.is_live(scope):
+                    event.stop()
+                    return
+                buffer.flush(filter_fn=lambda item: not same_owner(item))
+        if notice or bridge.room_playing(scope):
+            event.flush(force=True, filter_fn=same_owner)
+        return
+    if scope is not None:
+        event.stop()
+        return
+
+    # Explicit local match-page lines and diagnostic notices retain the
+    # established per-match routing, including replies to completed games.
+    if not _match_of(event) and not extra.get("gamehub_role") and not event.is_notice:
+        return
     trigger = bool(event.is_notice or extra.get("gamehub_role") == "player")
     # Agent lines are buffered by ``publish_agent_say`` before publication, so
     # the route only stops them and never adds them a second time.

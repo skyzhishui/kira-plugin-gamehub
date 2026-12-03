@@ -290,7 +290,7 @@ class TableTalk:
         if event_type == "move" and not over:
             role = modes.role_of(match)
             mover = modes.trigger_seat(match, event)
-            if role == ROLE_TEAMMATE and not modes.is_wanted_trigger(match, mover):
+            if role == ROLE_TEAMMATE and not self._wanted_trigger(room, match, mover):
                 # Teammate matches: comment only on the opponent's reply.
                 return
             if mode == "judge" and role != ROLE_TEAMMATE:
@@ -327,6 +327,15 @@ class TableTalk:
             except Exception:
                 return False
         return modes.is_directed(match) or modes.is_delegated(match)
+
+    @staticmethod
+    def _wanted_trigger(room: Any, match: Any, mover: int) -> bool:
+        # In a local teammate game the opposing seat is a bot. Online its
+        # occupant can also be human; side is relative to this installation.
+        own_seat = getattr(room, "teammate_seat", None)
+        if own_seat is not None and modes.role_of(match) == ROLE_TEAMMATE:
+            return 0 <= mover < len(match.seats) and mover != own_seat
+        return modes.is_wanted_trigger(match, mover)
 
     def _put_item(self, item: tuple[Any, ...]) -> None:
         try:
@@ -487,7 +496,7 @@ class TableTalk:
         # page_chat_talk_default.
         mode = self._mode_for(match)
         status = status_of(match)
-        over = status.outcome is not None
+        over = bool(event.get("over")) or status.outcome is not None
         event_type = str(event.get("type") or "")
         mover = modes.trigger_seat(match, event)
 
@@ -500,7 +509,7 @@ class TableTalk:
             role == ROLE_TEAMMATE
             and event_type == "move"
             and not over
-            and not modes.is_wanted_trigger(match, mover)
+            and not self._wanted_trigger(room, match, mover)
         ):
             # Teammate matches: never self-trigger on our own side's move.
             return "self_trigger"
@@ -522,7 +531,7 @@ class TableTalk:
             role == ROLE_TEAMMATE
             and event_type == "move"
             and not over
-            and modes.is_wanted_trigger(match, mover)
+            and self._wanted_trigger(room, match, mover)
         )
 
         if event_type == "start" and not bool(getattr(cfg, "talk_on_start", True)):
@@ -595,6 +604,8 @@ class TableTalk:
             room.last_talk_ts = now
 
         fields = self._fields(match, event, status)
+        if event.get("result_text"):
+            fields["event"] = f"对局结束：{event['result_text']}。"
         event_text = _safe(str(fields.get("event") or "").strip())
         game_name = _safe(str(fields.get("game") or "").strip())
         # Record start/end events for the context block BEFORE publishing:
@@ -692,7 +703,7 @@ class TableTalk:
         mover_name = (
             names[mover] if 0 <= mover < len(names) else names[0] if names else "玩家"
         )
-        if match.kind == "doudizhu":
+        if games.hides_private_hand(match.kind):
             human = modes.human_seat_index(match)
             if human is None:
                 human = 0
@@ -711,8 +722,8 @@ class TableTalk:
             else:
                 event_text = f"{mover_name} 完成公开动作"
             return {
-                "opponent": "、".join(names[i] for i in range(3) if i != human),
-                "game": "斗地主", "seat": f"{names[human]} 的场边队友（不占席位）",
+                "opponent": "、".join(name for i, name in enumerate(names) if i != human),
+                "game": mod.name["zh"], "seat": f"{names[human]} 的场边队友（不占席位）",
                 "event": event_text,
                 "board": mod.describe(match.state, None, names), "plan": "未设定",
             }
@@ -833,7 +844,11 @@ class TableTalk:
             except ImportError:  # standalone tests import modules as top-level
                 from host.notices import send_notice as host_send
             sender = host_send
-        ok = await sender(self._plugin, session_id, text, match_id=match_id)
+        if __package__:
+            from .host.notices import send_table_notice
+        else:
+            from host.notices import send_table_notice
+        ok = await send_table_notice(sender, self._plugin, session_id, text, match_id=match_id)
         if not ok:
             raise RuntimeError(f"table_talk: notice publish failed for {session_id!r}")
         logger.info("table_talk published notice session=%s", session_id)

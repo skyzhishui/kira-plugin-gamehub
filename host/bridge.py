@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Awaitable, Callable
 
-OutboundSink = Callable[[str, Any], Awaitable[None]]
+OutboundSink = Callable[[str, Any], Awaitable[str | None]]
 
 _outbound_sink: OutboundSink | None = None
 
@@ -16,29 +16,44 @@ def set_outbound_sink(sink: OutboundSink | None) -> None:
     _outbound_sink = sink
 
 
-async def emit_outbound(sid: str, chain: Any) -> None:
-    """Forward one outbound chain to the runtime; silently drop when unwired."""
+async def emit_outbound(sid: str, chain: Any) -> str | None:
+    """Forward one outbound chain to the runtime; silently drop when unwired.
+
+    Returns the platform id reported by the sink (the authority ``msg_id`` for
+    adapters that relay), so the caller can stamp the same outgoing history row.
+    """
     sink = _outbound_sink
     if sink is None:
-        return
-    await sink(sid, chain)
+        return None
+    return await sink(sid, chain)
+
+
+def project_chat_line(line: dict[str, Any], *, spectator_uid: str | None = None) -> dict[str, Any]:
+    """Keep guest UIDs internal and derive ownership for the authenticated viewer."""
+    is_guest_line = line.get("role") == "spectator"
+    if spectator_uid is None and not is_guest_line:
+        return line
+    public = dict(line)
+    sender_uid = public.pop("uid", None)
+    public["mine"] = bool(spectator_uid and is_guest_line and sender_uid == spectator_uid)
+    return public
 
 
 class MatchWSHub:
     """Per-match WebSocket fan-out used by the lobby/match pages."""
 
     def __init__(self) -> None:
-        self._subscribers: dict[str, set[Any]] = {}
+        self._subscribers: dict[str, dict[Any, str | None]] = {}
         self._lock = asyncio.Lock()
 
-    def subscribe(self, match_id: str, websocket: Any) -> None:
-        self._subscribers.setdefault(str(match_id), set()).add(websocket)
+    def subscribe(self, match_id: str, websocket: Any, *, spectator_uid: str | None = None) -> None:
+        self._subscribers.setdefault(str(match_id), {})[websocket] = spectator_uid
 
     def unsubscribe(self, match_id: str, websocket: Any) -> None:
         bucket = self._subscribers.get(str(match_id))
         if bucket is None:
             return
-        bucket.discard(websocket)
+        bucket.pop(websocket, None)
         if not bucket:
             self._subscribers.pop(str(match_id), None)
 
@@ -46,16 +61,18 @@ class MatchWSHub:
         return len(self._subscribers.get(str(match_id), ()))
 
     async def broadcast(self, match_id: str, payload: dict[str, Any]) -> None:
-        """Send one payload to every socket of a match; drop broken sockets."""
+        """Fan out a match event, projecting chat per viewer and dropping broken sockets."""
         async with self._lock:
-            sockets = list(self._subscribers.get(str(match_id), ()))
-        for websocket in sockets:
+            sockets = list(self._subscribers.get(str(match_id), {}).items())
+        is_chat = payload.get("type") == "chat_message"
+        for websocket, spectator_uid in sockets:
             try:
+                frame = project_chat_line(payload, spectator_uid=spectator_uid) if is_chat else payload
                 sender = getattr(websocket, "send_json", None)
                 if callable(sender):
-                    await sender(payload)
+                    await sender(frame)
                 else:
-                    await websocket.send_text(str(payload))
+                    await websocket.send_text(str(frame))
             except Exception:  # noqa: BLE001 - a broken socket must not break fan-out
                 self.unsubscribe(match_id, websocket)
 

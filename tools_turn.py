@@ -45,6 +45,7 @@ except ImportError:  # standalone tests import this module as top-level
 
 try:  # production: plugin package (``<plugin>.tools_turn``)
     from .naming import play_tool_name, state_tool_name
+    from .host.session import ONLINE_ROOM_SID
     from .tools import (
         BOUND_STATE_DESCRIPTION,
         BaseTool,
@@ -53,6 +54,7 @@ try:  # production: plugin package (``<plugin>.tools_turn``)
     )
 except ImportError:  # standalone tests import this module as top-level
     from naming import play_tool_name, state_tool_name
+    from host.session import ONLINE_ROOM_SID
     from tools import (
         BOUND_STATE_DESCRIPTION,
         BaseTool,
@@ -339,23 +341,37 @@ async def submit_play_from_actions(
     submit = getattr(director, "submit_play", None)
     if not callable(submit):
         return False
-    if say:
+    online = str(sid or "") == ONLINE_ROOM_SID
+    if say and not online:
         result = await submit(grant.match_id, grant.key, move, say, persist_say=True)
     else:
         result = await submit(grant.match_id, grant.key, move)
     if not bool(getattr(result, "ok", False)):
         status = str(getattr(result, "status", "") or "")
         error = str(getattr(result, "error", "") or "")
-        logger.warning(
-            "turn director: play tag rejected (%s seat %s <- %s: %s)",
-            grant.match_id, grant.seat, move, status or error or "unknown",
-        )
+        # UNO errors quote hand cards ("你没有 B9"，"B9 不能压在 R5 上")；
+        # 插件日志只记状态与原因，不落私牌/原始提交。
+        if str(getattr(grant, "match_kind", "") or "") == "uno":
+            logger.warning(
+                "turn director: play tag rejected (%s seat %s status=%s)",
+                grant.match_id, grant.seat, status or "unknown",
+            )
+        else:
+            logger.warning(
+                "turn director: play tag rejected (%s seat %s <- %s: %s)",
+                grant.match_id, grant.seat, move, status or error or "unknown",
+            )
         if status == "invalid":
             await _reject(plugin, director, sid, grant, move, error, reason="invalid")
         return False
     grant.last_rejection = None  # the contract feedback is resolved
     grant.tag_misplaced = ""  # any stale nested-tag marker is moot now
     grant.tag_misplaced_at = 0.0
+    if online:
+        # The same main-AI reply continues through normal adapter delivery;
+        # the online authority receives its text/media, not the local read model.
+        actions[:] = [action for action in actions if not _action_is_play_tag(action, tag_name)]
+        return True
     logger.info(
         "turn director: play tag submitted (%s seat %s <- %s)",
         grant.match_id, grant.seat, move,
@@ -366,7 +382,7 @@ async def submit_play_from_actions(
     record = getattr(runtime, "record_agent_line", None)
     if callable(record) and say:
         try:
-            await record(str(sid or ""), say, match_id=grant.match_id)
+            await record(str(sid or ""), say, match_id=grant.match_id, speech_source="match_say")
         except Exception:  # noqa: BLE001 - the window line must not block the stop
             logger.debug("gamehub: window line record failed", exc_info=True)
     # Stop the reply: the agent loop ends, the delivery tail is skipped and

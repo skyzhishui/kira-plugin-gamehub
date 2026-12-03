@@ -45,6 +45,7 @@ from typing import Any
 try:  # production: plugin package (``<plugin>.director``)
     from . import modes
     from .engine import games
+    from .engine.coords import COLUMNS, to_gtp
     from .engine.match import bot_move, status_of
     from .room import is_gone_move_error, is_stale_move_error
     from .tools import NOTICE_ACTOR
@@ -52,6 +53,7 @@ try:  # production: plugin package (``<plugin>.director``)
 except ImportError:  # standalone tests import these modules as top-level
     import modes
     from engine import games
+    from engine.coords import COLUMNS, to_gtp
     from engine.match import bot_move, status_of
     from room import is_gone_move_error, is_stale_move_error
     from tools import NOTICE_ACTOR
@@ -76,12 +78,15 @@ except ImportError:  # standalone tests outside the host: a plain stdlib logger
     logger = logging.getLogger(__name__)
 
 try:  # production: plugin package (``<plugin>.context``)
-    from .context import note_stage_event as _note_stage_event
+    from .context import move_count_of, note_stage_event as _note_stage_event
 except ImportError:  # standalone tests import modules as top-level
     try:
-        from context import note_stage_event as _note_stage_event
+        from context import move_count_of, note_stage_event as _note_stage_event
     except ImportError:  # pragma: no cover - context unavailable
         _note_stage_event = None  # type: ignore[assignment]
+
+        def move_count_of(match):  # pragma: no cover - context unavailable
+            return len(getattr(match, "log", None) or ())
 
 # Grant states.
 ST_ACTIVE = "active"
@@ -154,6 +159,8 @@ class TurnGrant:
     # Monotonic silence deadline (``turn_play_timeout_s`` window; extended
     # by host progress, capped in F1 short-window mode).
     deadline: float = 0.0
+    room: Any = None
+    position_key: Any = None
     # Last observed host-side progress (step/tool results); 0 = never.
     last_progress: float = 0.0
     # Last observed *tool* result for the session; distinguishes a mid
@@ -168,6 +175,7 @@ class TurnGrant:
     resolved_at: float = 0.0
     notice_sent: bool = False
     notice_session_id: str = ""
+    match_kind: str = ""
     # True when the notice target is the shared game session: lifecycle hooks
     # then scope every signal by ``match_id`` (never by the bare session).
     shared_session: bool = False
@@ -375,12 +383,33 @@ def _doudizhu_situation(match: Any, names: list[str]) -> str:
     return "轮到你行动"
 
 
+def _board_last_move(kind: str, state: dict) -> tuple[int, str] | None:
+    """Recover the mover and notation from a logless board projection."""
+    last = state.get("last")
+    if kind == "chess":
+        turn = state.get("turn")
+        if isinstance(last, dict) and turn in ("w", "b"):
+            for text in (last.get("san"), last.get("uci")):
+                if isinstance(text, str) and text.strip():
+                    return (1 if turn == "w" else 0), text.strip()
+    elif kind in ("gomoku", "reversi"):
+        size, to_play = state.get("size"), state.get("toPlay")
+        if (type(size) is int and 0 < size <= len(COLUMNS)
+                and type(last) is int and 0 <= last < size * size
+                and type(to_play) is int and to_play in (1, 2)):
+            # After a Reversi auto-pass the mover keeps the turn.
+            if kind == "reversi" and state.get("passed") == 3 - to_play:
+                return to_play - 1, to_gtp(last, size)
+            return 2 - to_play, to_gtp(last, size)
+    return None
+
+
 def _chess_situation(
     match: Any, seat: int, names: list[str]
-) -> tuple[str, str, str]:
+) -> tuple[str | None, str, str]:
     """The public event that triggered this chess (gomoku/reversi) turn.
 
-    Returns ``(fact, turn_prefix, turn_suffix)``: the fact sentence and the
+    Returns ``(fact, turn_prefix, turn_suffix)``: the optional fact and the
     turn-phrase pieces (``现在``/``仍`` plus an optional suffix such as
     ``先行``), so the notice folds the actor into one
     "…，现在轮到你（<agent>，执<label>）" clause instead of a second
@@ -389,13 +418,23 @@ def _chess_situation(
     log = list(getattr(match, "log", None) or ())
     state = getattr(match, "state", None)
     auto_pass = bool(state.get("passed")) if isinstance(state, dict) else False
-    if not log:
-        return "对局开始", "现在", "先行"
-    try:
-        mover = int(getattr(log[-1], "seat", -1))
-    except (TypeError, ValueError):
-        mover = -1
-    move = str(getattr(log[-1], "move", "") or "")
+    if log:
+        try:
+            mover = int(getattr(log[-1], "seat", -1))
+        except (TypeError, ValueError):
+            mover = -1
+        move = str(getattr(log[-1], "move", "") or "")
+    else:
+        kind = getattr(match, "kind", "")
+        move_state = state if isinstance(state, dict) else {}
+        previous = _board_last_move(kind, move_state)
+        if previous is None or not 0 <= previous[0] < len(names):
+            count_key = "plies" if kind == "chess" else "moves"
+            count = move_state.get(count_key)
+            if type(count) is int and count == 0 and move_state.get("last") is None:
+                return "对局开始", "现在", "先行" if seat == 0 else ""
+            return None, "现在", ""
+        mover, move = previous
     mover_name = names[mover] if 0 <= mover < len(names) else "对手"
     if mover == seat:
         if auto_pass:
@@ -442,6 +481,9 @@ def build_turn_notice(
     tag name and a legal example) lives in the context requirements section.
     """
     agent = _agent_name(plugin)
+    # Online rooms have no log mirror; use the board projection's authoritative
+    # count instead of the caller's always-zero online snapshot count.
+    move_count = move_count_of(match)
     state_tool = state_tool_name(str(getattr(match, "id", "") or ""))
     seats = list(getattr(match, "seats", ()) or ())
     names = [_seat_name(s, i, agent) for i, s in enumerate(seats)]
@@ -472,18 +514,43 @@ def build_turn_notice(
             f"{_turn_phrase('现在')}。{fallback_line}]"
         )
 
+    if getattr(match, "kind", "") == "aeroplane":
+        public = games.get(match.kind).view(match.state, None)
+        phase = "选择飞机" if public.get("phase") == "choose" else "掷骰子"
+        roll = public.get("roll")
+        roll_fact = f"已掷出 {roll}，" if phase == "选择飞机" and roll is not None else ""
+        table = "、".join(
+            f"座位{index} {name}（{_label(labels, index)}）"
+            for index, name in enumerate(names) if index != seat
+        )
+        return (
+            f"[System: 对局通知 · 飞行棋：{roll_fact}{_turn_phrase('现在', suffix=phase)}。"
+            f"同桌：{table}。盘面与规则见本轮 gamehub_context 注入块；"
+            f"若缺失，先调用 {state_tool} 查看局面再行动。]"
+        )
+
+    if getattr(match, "kind", "") == "uno":
+        log = getattr(match, "log", ()) or ()
+        situation = f"第{move_count}手：{log[-1].move}" if log else "开局"
+        return (
+            f"[System: 对局通知 · UNO：{situation}，{_turn_phrase('现在')}。"
+            "局势与规则见本轮 gamehub_context 注入块；"
+            f"若缺失，先调用 {state_tool} 查看局面再行动。]"
+        )
+
     fallback_line = (
         "盘面与规则见本轮 gamehub_context 注入块；"
         f"若缺失，先调用 {state_tool} 查看局面再行动。"
     )
     situation, prefix, suffix = _chess_situation(match, seat, names)
+    turn = _turn_phrase(prefix, suffix=suffix)
+    event = f"{situation}，{turn}" if situation else turn
     return (
-        f"[System: 对局通知 · {move_count} 手：{situation}，"
-        f"{_turn_phrase(prefix, suffix=suffix)}。{fallback_line}]"
+        f"[System: 对局通知 · {move_count} 手：{event}。{fallback_line}]"
     )
 
 
-def stage_event_text(match: Any, stage: str, *, plugin: Any = None) -> str:
+def stage_event_text(match: Any, stage: str, *, plugin: Any = None, result_text: str = "") -> str:
     """The context-side rendering of a start/end event (no pointer, no grant).
 
     Recorded through ``context.note_stage_event`` right before the notice is
@@ -497,11 +564,10 @@ def stage_event_text(match: Any, stage: str, *, plugin: Any = None) -> str:
     labels = _seat_labels(match)
     seats = list(getattr(match, "seats", ()) or ())
     names = [_seat_name(s, i, agent) for i, s in enumerate(seats)]
-    nori_seat = modes.nori_seat_index(match)
     parts: list[str] = []
     for index, name in enumerate(names):
         label = _label(labels, index)
-        if index == nori_seat:
+        if modes.seat_driver_of(match, index) == modes.DRIVER_TURN:
             parts.append(f"你（{agent}）执{label}")
         else:
             parts.append(f"{name} 执{label}")
@@ -509,13 +575,13 @@ def stage_event_text(match: Any, stage: str, *, plugin: Any = None) -> str:
     if stage == "start":
         return f"对局开始 · {title}：{seat_desc}。"
     status = status_of(match)
-    result = status.result_text or (
+    result = result_text or status.result_text or (
         status.outcome.text if status.outcome is not None else "对局结束"
     )
     return f"对局结束 · {title}：{result}；{seat_desc}。"
 
 
-def build_stage_notice(match: Any, stage: str, *, plugin: Any = None) -> str:
+def build_stage_notice(match: Any, stage: str, *, plugin: Any = None, result_text: str = "") -> str:
     """Tool-free start/end notice: short event + pointer, no authorization.
 
     Only used for ``driver=turn`` matches (teammate matches keep table talk).
@@ -525,7 +591,7 @@ def build_stage_notice(match: Any, stage: str, *, plugin: Any = None) -> str:
     requests a move — no play tag, no state-tool action guidance beyond the
     read-only pointer.
     """
-    event = stage_event_text(match, stage, plugin=plugin)
+    event = stage_event_text(match, stage, plugin=plugin, result_text=result_text)
     if stage == "start":
         return (
             f"[System: {event}"
@@ -717,6 +783,9 @@ class TurnDirector:
         )
 
     def _match_kind(self, match_id: str) -> str:
+        grant = self.grant_of(match_id)
+        if grant is not None and grant.room is not None:
+            return grant.room.match.kind
         rooms = _rooms_of(self._plugin)
         getter = getattr(rooms, "get_room", None)
         room = getter(match_id) if callable(getter) else None
@@ -1059,7 +1128,8 @@ class TurnDirector:
         if self._stopping or not self._is_current(grant):
             return
         # Record first: even a budgeted-out rejection keeps its context trail.
-        grant.last_rejection = (str(move or "").strip(), str(error or "").strip())
+        if (grant.match_kind or self._match_kind(grant.match_id)) != "uno":
+            grant.last_rejection = (str(move or "").strip(), str(error or "").strip())
         cap = int(_cfg(self._plugin, "turn_text_retry_max", 2))
         if grant.tag_retries >= max(0, cap):
             return
@@ -1127,9 +1197,15 @@ class TurnDirector:
         event_type: str,
         status: Any,
         options: dict[str, Any],
+        *, result_text: str = "",
     ) -> None:
         """One tool-free notice per (match, start|over) for directed matches."""
-        if options.get("driver") != modes.DRIVER_TURN:
+        drivers = options.get("seat_drivers")
+        directed = (
+            modes.DRIVER_TURN in drivers if isinstance(drivers, list)
+            else options.get("driver") == modes.DRIVER_TURN
+        )
+        if not directed:
             return
         if event_type == "start":
             stage = "start"
@@ -1148,7 +1224,7 @@ class TurnDirector:
                 logger.info("turn director: no target for %s notice (%s)", stage, match_id)
                 return
             try:
-                text = build_stage_notice(match, stage, plugin=self._plugin)
+                text = build_stage_notice(match, stage, plugin=self._plugin, result_text=result_text)
                 # Record before publishing: the triggered reply's request
                 # must already see the event (the room may not be in the
                 # active set any more, especially after a match ends).
@@ -1159,7 +1235,7 @@ class TurnDirector:
                         session_id,
                         str(getattr(match, "id", "") or ""),
                         getattr(match, "version", 0),
-                        stage_event_text(match, stage, plugin=self._plugin),
+                        stage_event_text(match, stage, plugin=self._plugin, result_text=result_text),
                     )
             except Exception:  # noqa: BLE001 - losing one notice is acceptable
                 logger.warning(
@@ -1167,13 +1243,24 @@ class TurnDirector:
                     exc_info=True,
                 )
                 return
-            if not await send_notice(self._plugin, session_id, text, match_id=match_id):
+            if callable(getattr(notice_channel, "send_table_notice", None)):
+                if not await notice_channel.send_table_notice(send_notice, self._plugin, session_id, text,
+                                                              match_id=match_id):
+                    return
+            elif not await send_notice(self._plugin, session_id, text, match_id=match_id):
                 return
             self._stage_seen[key] = None
             while len(self._stage_seen) > _STAGE_SEEN_LIMIT:
                 self._stage_seen.pop(next(iter(self._stage_seen)))
         finally:
             self._stage_inflight.discard(key)
+
+    async def notify_stage(self, room: Any, event: dict[str, Any]) -> None:
+        if self._stopping or event["type"] not in ("start", "over", "resign"):
+            return
+        match = event["match"]
+        await self._stage_notice(room, match, event["type"], status_of(match), modes.options_of(match),
+                                 result_text=event.get("result_text", ""))
 
     def _pending_seat(
         self, match: Any, options: dict[str, Any]
@@ -1186,7 +1273,11 @@ class TurnDirector:
         if status.outcome is not None:
             return None, ""
         waiting = set(status.waiting_on or [])
-        if options.get("driver") == modes.DRIVER_TURN:
+        if isinstance(options.get("seat_drivers"), list):
+            for seat in status.waiting_on:
+                if modes.seat_driver_of(match, seat) == modes.DRIVER_TURN:
+                    return seat, NORI_TURN
+        elif options.get("driver") == modes.DRIVER_TURN:
             seat = modes.nori_seat_index(match)
             if seat is not None and seat in waiting:
                 return seat, NORI_TURN
@@ -1211,6 +1302,8 @@ class TurnDirector:
         runtime's contract; ``is_page`` only decides page vs chat delivery on
         the host side and is not needed here.
         """
+        if getattr(room, "session_id", None):
+            return room.session_id
         resolver = _notice_target_of(self._plugin)
         if not callable(resolver):
             logger.warning("turn director: plugin.notice_target missing (%s)", match_id)
@@ -1277,7 +1370,12 @@ class TurnDirector:
                 move_count=int(snap.get("move_count", 0) or 0),
                 reason=reason,
                 deadline=time.monotonic() + max(0.5, timeout_s),
+                match_kind=room.match.kind,
+                room=room if getattr(room, "session_id", None) else None,
+                position_key=snap.get("position_key"),
             )
+            if snap.get("deadline") is not None:
+                grant.deadline = min(grant.deadline, float(snap["deadline"]))
             grant.session_id = await self._resolve_session(room, match_id)
             grant.shared_session = grant.session_id == GAME_SID
             self._grants[match_id] = grant
@@ -1387,7 +1485,7 @@ class TurnDirector:
             )
         rooms = _rooms_of(self._plugin)
         loader = getattr(rooms, "get_or_load", None)
-        room = await loader(grant.match_id) if callable(loader) else None
+        room = grant.room or (await loader(grant.match_id) if callable(loader) else None)
         if room is None:
             self._finish(grant, ST_CANCELLED, "no_room")
             return PlayResult(
@@ -1411,7 +1509,8 @@ class TurnDirector:
                 status="no_grant",
                 text="这一手的授权已经结束，不能再落子。",
             )
-        if not snap.get("active") or int(snap.get("move_count", -1)) != grant.move_count:
+        if (not snap.get("active") or int(snap.get("move_count", -1)) != grant.move_count
+                or snap.get("position_key") != grant.position_key):
             self._finish(grant, ST_STALE, "stale_snapshot")
             return PlayResult(
                 ok=False,
@@ -1499,7 +1598,8 @@ class TurnDirector:
                 ok=False,
                 terminal=False,
                 status="invalid",
-                text=f"落子 {text} 失败：{error}。不要重复同样的非法落子。",
+                text=(f"落子失败：{error}。不要重复同样的非法落子。" if grant.match_kind == "uno"
+                      else f"落子 {text} 失败：{error}。不要重复同样的非法落子。"),
                 error=error,
             )
         log = getattr(applied, "log", None) or ()
@@ -1632,7 +1732,8 @@ class TurnDirector:
                 snap = await room.turn_snapshot(grant.seat)
                 if not self._is_current(grant):
                     return
-                if not snap.get("active") or int(snap.get("move_count", -1)) != grant.move_count:
+                if (not snap.get("active") or int(snap.get("move_count", -1)) != grant.move_count
+                        or snap.get("position_key") != grant.position_key):
                     self._finish(grant, ST_STALE, "watchdog_stale")
                     return
                 match = snap.get("match")
@@ -1842,12 +1943,6 @@ class TurnDirector:
         if match is None:
             return False
         options = modes.options_of(match)
-        if options.get("driver") != modes.DRIVER_TURN and not (
-            options.get("mode") == modes.MODE_BOT
-            and options.get("role") == modes.ROLE_TEAMMATE
-            and options.get("delegation")
-        ):
-            return False
         seat, kind = self._pending_seat(match, options)
         if seat is None:
             return False

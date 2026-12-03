@@ -13,11 +13,13 @@ which keeps the real wiring under test.
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import sys
 import types
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -28,27 +30,42 @@ PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "gamehub_under_test"
 
 
+def _import_or_stub(name: str, *, path: list[str] | None = None) -> Any:
+    """Use the real host module when importable, otherwise install a minimal stub.
+
+    The runtime only needs a handful of host names at import time. When the Kira
+    checkout is on ``sys.path`` we must not shadow it with a bare stub: later
+    tests import ``webui.plugin_bindings`` (which needs ``core.adapter.builtin``)
+    and would silently skip if a stub ``core`` package were still cached.
+    """
+    module = sys.modules.get(name)
+    if module is not None:
+        return module
+    try:
+        return importlib.import_module(name)
+    except Exception:
+        module = types.ModuleType(name)
+        if path is not None:
+            module.__path__ = path  # type: ignore[attr-defined]
+        sys.modules[name] = module
+        return module
+
+
 def _stub_host_modules() -> None:
     """Provide the host modules imported at module scope by the runtime.
 
     Only names used at import time are needed; behaviour under test is the
     plugin's own room wiring, not the host adapter layer.
     """
-    core = sys.modules.get("core")
-    if core is None:
-        core = types.ModuleType("core")
-        core.__path__ = []  # type: ignore[attr-defined]
-        sys.modules["core"] = core
-
-    plugin_stub = sys.modules.setdefault("core.plugin", types.ModuleType("core.plugin"))
+    _import_or_stub("core", path=[])
+    plugin_stub = _import_or_stub("core.plugin", path=[])
     if not hasattr(plugin_stub, "logger"):
         plugin_stub.logger = __import__("logging").getLogger("gamehub-test")
 
-    adapter = sys.modules.setdefault("core.adapter", types.ModuleType("core.adapter"))
-    adapter.__path__ = []  # type: ignore[attr-defined]
-    info = sys.modules.setdefault(
-        "core.adapter.adapter_info", types.ModuleType("core.adapter.adapter_info")
-    )
+    adapter = _import_or_stub("core.adapter", path=[])
+    if not hasattr(adapter, "__path__"):
+        adapter.__path__ = []  # type: ignore[attr-defined]
+    info = _import_or_stub("core.adapter.adapter_info", path=[])
     if not hasattr(info, "AdapterInfo"):
         info.AdapterInfo = type("AdapterInfo", (), {"__init__": lambda self, **kw: self.__dict__.update(kw)})
 
@@ -68,6 +85,30 @@ def _load_runtime() -> Any:
     sys.modules[PACKAGE] = package
 
     return importlib.import_module(f"{PACKAGE}.host.runtime")
+
+
+@pytest.mark.asyncio
+async def test_outbound_sink_forwards_only_lobby_sticker_chains():
+    from core.chat.message_elements import Image, Record, Sticker, Text
+    from core.chat.message_utils import MessageChain
+
+    module = _load_runtime()
+    direct = AsyncMock(return_value="gh-online-m-1796000000000-00000001-abcd")
+    runtime = module.GamehubRuntime(types.SimpleNamespace(_online_chat=types.SimpleNamespace(delivered_direct=direct)))
+    inline = base64.b64encode(b"test attachment").decode()
+    sticker = MessageChain([Text("caption"), Sticker(sticker=inline)])
+    await runtime._on_outbound(module.GAME_SID, sticker)
+    for element in (Text("lobby"), Image(inline), Record(inline)):
+        await runtime._on_outbound(module.LOBBY_SID, MessageChain([element]))
+    direct.assert_not_awaited()
+
+    # The authority id comes back so the adapter result can stamp the same
+    # outgoing history row (otherwise the live echo has no shared dedup key).
+    assert await runtime._on_outbound(module.LOBBY_SID, sticker) == "gh-online-m-1796000000000-00000001-abcd"
+    direct.assert_awaited_once_with(sticker)
+    del runtime.plugin._online_chat
+    await runtime._on_outbound(module.LOBBY_SID, sticker)
+    direct.assert_awaited_once_with(sticker)
 
 
 class _Repo:

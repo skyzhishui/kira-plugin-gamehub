@@ -179,6 +179,28 @@ def _event(sid: str = "webchat:dm:u1") -> _Event:
     return _Event(sid)
 
 
+@pytest.mark.parametrize(("args", "wanted"), [
+    ({}, "four"),
+    ({"players": 3}, "trio"),
+    ({"preset": "duel_agent"}, "duel_agent"),
+    ({"preset": "duel_agent", "players": 4}, None),
+])
+async def test_chat_aeroplane_uses_the_same_preset_contract(args, wanted):
+    from test_room import make_manager
+
+    rooms = make_manager()
+    text = await game_new(_plugin(rooms), _event(), kind="aeroplane", **args)
+    if wanted is None:
+        assert "开局失败" in text and not rooms.active_rooms()
+        return
+    [room] = rooms.active_rooms()
+    try:
+        assert "已开局：飞行棋" in text
+        assert modes.options_of(room.match)["preset"] == wanted
+    finally:
+        await room.close_all()
+
+
 # ----------------------------------------------------------------------
 #  game_list
 # ----------------------------------------------------------------------
@@ -186,6 +208,8 @@ async def test_game_list():
     text = await game_list(_plugin(_Rooms()), _event())
     assert "gomoku" in text
     assert "H8" in text
+    assert "chess：国际象棋" in text
+    assert "e2e4" in text and "Nf3" in text
 
 
 # ----------------------------------------------------------------------
@@ -258,6 +282,14 @@ async def test_game_new_defaults_and_mode_derived_options():
         "level": "intermediate",
     }
     assert rooms.match.seats[1].kind == "bot"
+
+
+async def test_game_new_chess_honours_the_requested_level():
+    rooms = _Rooms()
+    text = await game_new(_plugin(rooms), _event(), kind="chess", level="advanced")
+    assert "已开局" in text
+    assert rooms.match.kind == "chess"
+    assert rooms.match.mode_options["level"] == "advanced"
 
 
 async def test_game_new_doudizhu_honours_the_requested_lineup():
@@ -440,11 +472,12 @@ async def test_resign_by_id_refuses_a_teammate_match_before_resigning():
 # ----------------------------------------------------------------------
 #  Tool surface
 # ----------------------------------------------------------------------
-def test_module_exposes_exactly_four_chat_tools():
-    """The global surface stays four read/lifecycle functions.
+def test_module_exposes_local_chat_tool_functions():
+    """The global module exports the four local read/lifecycle functions.
 
     Moves ride the ``play_<match>`` tag and plans are data-only (deferred),
     so no ``game_move`` / ``play`` / ``game_plan`` tool may reappear.
+    Kira registers the online wrappers in main.py, not through this export list.
     """
     assert callable(tools_module.game_list)
     names = [name for name in tools_module.__all__ if name.startswith("game_")]

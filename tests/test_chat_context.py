@@ -68,11 +68,12 @@ def _match(
     *,
     now: int = 1000,
     human: str = "Alice",
+    kind: str = "gomoku",
 ) -> object:
     match = create_match(
         NewMatchOptions(
             id=match_id,
-            kind="gomoku",
+            kind=kind,
             seats=[
                 NewSeat(kind="human", token="t0", name=human),
                 NewSeat(kind="ai", token="t1", name="诺里"),
@@ -335,6 +336,47 @@ def test_full_payload_threat_toggle_is_independent() -> None:
     assert "最近 6 手：" in block
 
 
+def test_chess_context_follows_level_instead_of_legacy_toggle() -> None:
+    match = _match("m-chess", [(0, "e2e4")], kind="chess")
+    plugin = _Plugin([_room(match)])
+    plugin.settings = SimpleNamespace(turn_threat_analysis_enabled=True)
+    match.mode_options["level"] = "beginner"
+    block = game_context.build_game_state_context(plugin, "s1")
+    assert games.get("chess").rules in block
+    assert "局面分析（仅信息参考" not in block
+    assert "Bot top-3 recommendations" not in block
+
+    plugin.settings.turn_threat_analysis_enabled = False
+    match.mode_options["level"] = "advanced"
+    block = game_context.build_game_state_context(plugin, "s1")
+    assert "局面分析（仅信息参考" in block
+    assert "Bot top-3 recommendations" in block
+
+
+def test_full_context_keeps_chess_payload_when_ranker_raises(monkeypatch) -> None:
+    match = _match("m-chess-rank-failure", [(0, "e2e4")], kind="chess")
+    match.mode_options["level"] = "advanced"
+    plugin = _Plugin([_room(match)])
+    chess = games.get("chess")
+    calls = []
+
+    def broken_ranker(self, state, seat):
+        calls.append(seat)
+        raise RuntimeError("chess ranking failed")
+
+    monkeypatch.setattr(type(chess), "ranked_moves", broken_ranker)
+
+    block = game_context.build_game_state_context(plugin, "s1")
+
+    assert calls == [1]
+    assert "完整局面（match m-chess-rank-failure · version" in block
+    assert "4  . . . . P . . .  4" in block
+    assert chess.rules in block
+    assert "最近 1 手：Alice e4" in block
+    assert "局面分析（仅信息参考" in block
+    assert "Bot top-3 recommendations" not in block
+
+
 # ----------------------------------------------------------------------
 #  Grant authority: full payload priority + viewer seat
 # ----------------------------------------------------------------------
@@ -375,12 +417,12 @@ def test_grant_match_wins_the_full_payload_slot() -> None:
     assert "规则（完整）" in block
 
 
-def test_doudizhu_teammate_block_shows_the_human_private_view() -> None:
-    """The doudizhu special case is gone: the block stands with the human.
+def test_doudizhu_teammate_block_is_public_without_a_live_grant() -> None:
+    """A passive teammate block carries no private hand.
 
-    The block is ephemeral (persist=False) and its only reader is this
-    session's host AI, so the user's private hand may appear here — while
-    the persisted history keeps none of it.
+    Hidden-hand games (doudizhu / uno) share one rule: the private hand
+    reaches the injected block only inside a live action turn for that seat
+    (see ``test_doudizhu_grant_block_shows_the_granted_private_view``).
     """
     module = games.get("doudizhu")
     state = module.create(SimpleNamespace(seed=1, options={"hands": "1"}))
@@ -399,8 +441,68 @@ def test_doudizhu_teammate_block_shows_the_human_private_view() -> None:
 
     block = game_context.build_game_state_context(_Plugin([_room(match)]), "s1")
 
-    assert "Your PRIVATE hand" in block
+    assert "Your PRIVATE hand" not in block
     assert "规则（完整）" in block
+
+
+def test_doudizhu_grant_block_shows_the_granted_private_view() -> None:
+    """Inside a live granted turn the block carries that seat's private hand."""
+    module = games.get("doudizhu")
+    state = module.create(SimpleNamespace(seed=1, options={"hands": "1"}))
+    match = Match(
+        id="m-ddz-grant", kind="doudizhu", created_at=0, updated_at=0, version=1,
+        seats=[
+            SeatInfo(kind="human", name="Alice", token=""),
+            SeatInfo(kind="bot", name="陪练A", token=""),
+            SeatInfo(kind="bot", name="陪练B", token=""),
+        ],
+        state=state,
+    )
+    match.mode_options = {"lineup": "bot_bot"}
+    seat = int(state["turn"])
+    grant = _TurnGrant(match.id, seat, "delegated_human")
+    # A delegated human seat is waiting, so the grant is live for this seat.
+    grant.state = "active"
+    grant.deadline = time.monotonic() + 60
+    grant.notice_sent = True
+    grant.move_count = len(match.log)
+
+    block = game_context.build_game_state_context(
+        _GrantMatchPlugin([_room(match)], grant), "s1"
+    )
+
+    assert "Your PRIVATE hand" in block
+
+
+def test_doudizhu_stale_grant_is_stripped_from_requirements_and_view() -> None:
+    """A stale grant for a hidden-hand game must not leak requirements or seat view."""
+    module = games.get("doudizhu")
+    state = module.create(SimpleNamespace(seed=1, options={"hands": "1"}))
+    match = Match(
+        id="m-ddz-stale", kind="doudizhu", created_at=0, updated_at=0, version=1,
+        seats=[
+            SeatInfo(kind="human", name="Alice", token=""),
+            SeatInfo(kind="bot", name="陪练A", token=""),
+            SeatInfo(kind="bot", name="陪练B", token=""),
+        ],
+        state=state,
+    )
+    match.mode_options = {"lineup": "bot_bot"}
+    seat = int(state["turn"])
+    grant = _TurnGrant(match.id, seat, "delegated_human")
+    grant.state = "active"
+    grant.deadline = time.monotonic() + 60
+    grant.notice_sent = False  # notice not sent yet -> not live
+    grant.move_count = len(match.log)
+
+    block = game_context.build_game_state_context(
+        _GrantMatchPlugin([_room(match)], grant), "s1"
+    )
+
+    assert "Your PRIVATE hand" not in block
+    assert "本回合落子要求" not in block
+    assert f"play_{match.id}" not in block
+
 
 
 # ----------------------------------------------------------------------
@@ -552,6 +654,7 @@ def _doudizhu_requirements_match(match_id: str, *, phase: str = "bid") -> Match:
     module = games.get("doudizhu")
     state = dict(module.create(SimpleNamespace(seed=1, options={"hands": "1"})))
     state["phase"] = phase
+    state["turn"] = 1
     match = Match(
         id=match_id, kind="doudizhu", created_at=0, updated_at=0, version=1,
         seats=[
@@ -565,6 +668,15 @@ def _doudizhu_requirements_match(match_id: str, *, phase: str = "bid") -> Match:
     return match
 
 
+def _live_grant(match: Match, seat: int, kind: str = "nori_turn") -> _TurnGrant:
+    grant = _TurnGrant(match.id, seat, kind)
+    grant.state = "active"
+    grant.deadline = time.monotonic() + 60
+    grant.notice_sent = True
+    grant.move_count = len(match.log)
+    return grant
+
+
 def test_requirements_example_follows_the_phase(monkeypatch) -> None:
     """The taught example always matches the module's current phase.
 
@@ -573,7 +685,7 @@ def test_requirements_example_follows_the_phase(monkeypatch) -> None:
     """
     bid = _doudizhu_requirements_match("m-ddz-bid")
     block = game_context.build_game_state_context(
-        _GrantMatchPlugin([_room(bid)], _TurnGrant(bid.id, 1, "nori_turn")), "s1"
+        _GrantMatchPlugin([_room(bid)], _live_grant(bid, 1)), "s1"
     )
     assert "示例：<play_mddzbid>bid 1</play_mddzbid>" in block \
         or "示例：<play_mddzbid>pass</play_mddzbid>" in block
@@ -583,7 +695,7 @@ def test_requirements_example_follows_the_phase(monkeypatch) -> None:
     monkeypatch.setattr(type(module), "bot", lambda self, state, seat: "3 3")
     play = _doudizhu_requirements_match("m-ddz-play", phase="play")
     block = game_context.build_game_state_context(
-        _GrantMatchPlugin([_room(play)], _TurnGrant(play.id, 1, "nori_turn")), "s1"
+        _GrantMatchPlugin([_room(play)], _live_grant(play, 1)), "s1"
     )
     assert "示例：<play_mddzplay>3 3</play_mddzplay>" in block
 
@@ -613,19 +725,8 @@ def test_requirements_survive_block_degradation(monkeypatch) -> None:
 
 
 def test_doudizhu_requirements_keep_the_private_card_boundary() -> None:
-    module = games.get("doudizhu")
-    state = module.create(SimpleNamespace(seed=1, options={"hands": "1"}))
-    match = Match(
-        id="m-ddz-priv", kind="doudizhu", created_at=0, updated_at=0, version=1,
-        seats=[
-            SeatInfo(kind="human", name="Alice", token=""),
-            SeatInfo(kind="ai", name="汐祈", token=""),
-            SeatInfo(kind="ai", name="nori", token=""),
-        ],
-        state=state,
-    )
-    match.mode_options = {"lineup": "nori_agent"}
-    plugin = _GrantMatchPlugin([_room(match)], _TurnGrant(match.id, 1, "nori_turn"))
+    match = _doudizhu_requirements_match("m-ddz-priv")
+    plugin = _GrantMatchPlugin([_room(match)], _live_grant(match, 1))
 
     block = game_context.build_game_state_context(plugin, "s1")
 

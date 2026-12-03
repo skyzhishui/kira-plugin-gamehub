@@ -52,6 +52,12 @@ DRIVER_TURN = "turn"
 DRIVER_AGENT = "agent"
 DRIVER_BOT = "bot"
 
+# 外部席位驱动（§6.4 契约预留）：本批不进入有效取值，归一函数遇到时明确报错，
+# 入口与持久化数据都不能悄悄落到误驱动。
+DRIVER_EXTERNAL_HUMAN = "external_human"
+DRIVER_EXTERNAL_AI = "external_ai"
+_EXTERNAL_DRIVERS = (DRIVER_EXTERNAL_HUMAN, DRIVER_EXTERNAL_AI)
+
 # 难度：nori 模式固定 standard；bot 模式 easy（纯 bot）/ advanced（game_agent）
 DIFF_STANDARD = ""
 DIFF_EASY = "easy"
@@ -61,6 +67,7 @@ DIFF_ADVANCED = "advanced"
 _MODES = (MODE_NORI, MODE_BOT)
 _DRIVERS = (DRIVER_TURN, DRIVER_AGENT, DRIVER_BOT)
 _DIFFS = (DIFF_STANDARD, DIFF_EASY, DIFF_ADVANCED)
+LEVELS = ("beginner", "intermediate", "advanced")
 
 # 全席位对齐（含人类），绝不以 kind=ai 猜测宿主主 agent 身份。
 LINEUPS = {
@@ -110,11 +117,14 @@ def _table_options(raw: Any, *, seats: Any = None, strict: bool = True) -> dict[
         if strict:
             raise ValueError("不支持的斗地主阵容")
         # Persisted bad lineup: normalise to a playable default, never crash a
-        # read path and never accept it silently (one warning per bad value).
-        lineage = f"{lineup!r}->{fallback}"
+        # read path. Bound the diagnostic and never stringify malformed objects.
+        label = repr(lineup[:80]) if isinstance(lineup, str) else f"<{type(lineup).__name__}>"
+        lineage = f"{label}->{fallback}"
         if lineage not in _warned_lineups:
+            if len(_warned_lineups) >= 256:
+                _warned_lineups.clear()
             _warned_lineups.add(lineage)
-            logger.warning("斗地主阵容 %r 非法，按 %s 读取", lineup, fallback)
+            logger.warning("斗地主阵容 %s 非法，按 %s 读取", label, fallback)
         lineup = fallback
     drivers = list(LINEUPS[lineup])
     nori = next((i for i, driver in enumerate(drivers) if driver == "turn"), None)
@@ -139,6 +149,263 @@ def _table_options(raw: Any, *, seats: Any = None, strict: bool = True) -> dict[
     }
 
 
+# ── 席位预设（能力声明，§6.1） ────────────────────────────────────────
+#
+# 游戏模块可声明 ``seat_presets``（``{id: spec}``）替代单 ``driver`` 模型：
+# 每个预设给出固定座位数与全席驱动列表（``human``/``turn``/``agent``/``bot``），
+# 以及宿主主 agent 的身份位（``nori_seat``/``nori_role``）与顶层
+# ``mode``/``driver``/``difficulty``。spec 支持 dict 或对象属性两种形态；
+# 未声明/非法条目直接忽略（无预设游戏保持原路径，零回归）。
+
+
+def seat_presets_of(module: Any) -> dict[str, dict[str, Any]]:
+    """模块声明的席位预设表（空 dict = 该游戏走原 mode/driver 路径）。"""
+    raw = getattr(module, "seat_presets", None)
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    table: dict[str, dict[str, Any]] = {}
+    for pid, spec in raw.items():
+        if not isinstance(pid, str) or not pid:
+            continue
+        drivers = (
+            spec.get("seat_drivers") if isinstance(spec, dict)
+            else getattr(spec, "seat_drivers", None)
+        )
+        if not isinstance(drivers, list) or not drivers:
+            continue
+        if isinstance(spec, dict):
+            table[pid] = spec
+        else:
+            table[pid] = {
+                key: getattr(spec, key, None)
+                for key in (
+                    "players", "seat_drivers", "nori_seat", "nori_role",
+                    "mode", "driver", "difficulty",
+                )
+            }
+    return table
+
+
+def default_seat_preset(
+    table: dict[str, dict[str, Any]], total: int, *, mode: str = ""
+) -> str:
+    """单点默认预设选择（§0.9）：先按人数筛，再按模式偏好取一个。
+
+    返回 "" 表示该人数没有可用预设（由调用方报可读错误）。同一人数有
+    多个预设时，``mode=bot``（陪练/队友局）优先取 bot 模式预设，其余
+    优先取 nori 模式预设；都不命中按声明顺序取第一个。
+    """
+    candidates = [
+        (pid, spec)
+        for pid, spec in table.items()
+        if int(spec.get("players") or 0) == int(total)
+    ]
+    if not candidates:
+        return ""
+    wanted = MODE_BOT if mode == MODE_BOT else MODE_NORI
+    for pid, spec in candidates:
+        if spec.get("mode") == wanted:
+            return pid
+    return candidates[0][0]
+
+
+# Persisted bad preset data is warned about only once per lineage, mirroring
+# the dou-dizhu lineup recovery discipline.
+_warned_presets: set[str] = set()
+
+
+def _preset_warn_once(lineage: str) -> None:
+    if lineage in _warned_presets:
+        return
+    if len(_warned_presets) >= 256:
+        _warned_presets.clear()
+    _warned_presets.add(lineage)
+    logger.warning("席位预设数据非法，按 %s 读取", lineage)
+
+
+def _preset_result(
+    spec: dict[str, Any],
+    preset_id: str,
+    source: dict[str, Any],
+) -> dict[str, Any]:
+    """把白名单预设 spec 归一为 schema:2 模式选项。
+
+    seat_drivers/nori_seat/mode/driver/difficulty **只来自服务端白名单
+    预设声明**；客户端不得指定驱动（冗余字段由
+    ``_preset_redundancy_conflict`` 逐字核对）。
+    """
+    seat_drivers = [str(d) for d in spec["seat_drivers"]]
+    nori_seat = spec.get("nori_seat")
+    nori_role = _option_text(spec.get("nori_role"))
+    mode = str(spec.get("mode") or MODE_NORI)
+    driver = str(spec.get("driver") or "")
+    difficulty = str(spec.get("difficulty") or DIFF_STANDARD)
+    if mode not in _MODES:
+        mode = MODE_NORI
+    if nori_role not in ("player", "coach"):
+        nori_role = "player" if nori_seat is not None else "coach"
+    return {
+        "schema": 2,
+        "preset": preset_id,
+        "seat_drivers": seat_drivers,
+        "nori_seat": nori_seat,
+        "nori_role": nori_role,
+        "mode": mode,
+        "role": ROLE_OPPONENT if nori_role == "player" else ROLE_TEAMMATE,
+        "driver": driver,
+        "difficulty": difficulty,
+        "delegation": source.get("delegation") is True and mode == MODE_BOT,
+    }
+
+
+def _preset_redundancy_conflict(
+    preset_id: str, spec: dict[str, Any], source: dict[str, Any]
+) -> str:
+    """冗余驱动字段与白名单预设声明逐项核对（§6.3）。
+
+    预设游戏的 seat_drivers/nori_seat 由**服务端**从白名单预设派生；payload
+    若额外携带这些字段，必须与预设声明逐字一致才被接受——不能由客户端
+    任意指定驱动。返回冲突说明（空串=一致或缺省）。
+    """
+    declared_drivers = [str(d) for d in spec["seat_drivers"]]
+    raw_drivers = source.get("seat_drivers")
+    if isinstance(raw_drivers, list) and [str(d) for d in raw_drivers] != declared_drivers:
+        return f"seat_drivers 与预设 {preset_id} 的白名单声明不一致"
+    if "players" in source:
+        raw_players = source.get("players")
+        declared_players = int(spec.get("players") or 0)
+        if isinstance(raw_players, bool) or not isinstance(raw_players, int) or (
+            raw_players <= 0 or raw_players != declared_players
+        ):
+            return f"预设 {preset_id} 是 {declared_players} 人阵容，与请求人数不一致"
+    if "nori_seat" in source:
+        raw_nori_seat = source.get("nori_seat")
+        declared_nori_seat = spec.get("nori_seat")
+        valid = raw_nori_seat is None or (
+            isinstance(raw_nori_seat, int) and not isinstance(raw_nori_seat, bool)
+        )
+        if not valid or raw_nori_seat != declared_nori_seat:
+            return f"nori_seat 与预设 {preset_id} 的白名单声明不一致"
+    if "nori_role" in source:
+        raw_role = _option_text(source.get("nori_role"))
+        declared_role = _option_text(spec.get("nori_role")) or (
+            "player" if spec.get("nori_seat") is not None else "coach"
+        )
+        if raw_role != declared_role:
+            return f"nori_role 与预设 {preset_id} 的白名单声明不一致"
+    return ""
+
+
+def _preset_options(
+    source: dict[str, Any],
+    *,
+    table: dict[str, dict[str, Any]],
+    seats: Any,
+    strict: bool,
+) -> dict[str, Any]:
+    """席位预设游戏的模式选项归一（schema:2，含 ``preset``/全席驱动）。
+
+    输入以白名单预设为唯一驱动来源：``preset``（预设 id）直接解析；旧
+    冗余载荷只带 ``seat_drivers`` 时必须**精确命中唯一**白名单预设，否则
+    报错——不保留自定义驱动路径（任意内部驱动可伪造多 ``turn`` 死座）。
+    冗余 ``players``/``nori_seat``/``nori_role`` 与预设声明不一致同样报错；
+    显式 ``players`` 非法（bool/字符串/≤0）或与实际座位数冲突不悄悄回退。
+    ``external_human``/``external_ai`` 明确报错（§6.4）。``strict=True``
+    （新开局写入路径）对非法输入抛 ``ValueError``；``strict=False``（读取
+    路径）按**实际 seats** 恢复同人数预设并告警；没有对应预设时仍可读取
+    对局，但不指派驱动或授权。
+    """
+    seat_list = _seats_of(seats)
+    explicit_players = "players" in source
+    raw_players = source.get("players")
+    players_valid = (
+        isinstance(raw_players, int)
+        and not isinstance(raw_players, bool)
+        and raw_players > 0
+    )
+    if explicit_players and not players_valid:
+        # 显式非法人数：写入拒绝；读取路径告警后按实际座位数读取。
+        if strict:
+            raise ValueError("players 必须是正整数")
+        _preset_warn_once("players 非法->按实际座位数读取")
+    players = raw_players if players_valid else len(seat_list)
+    if players_valid and seats is not None and len(seat_list) != players:
+        # 显式人数与实际座位数冲突：写入拒绝；读取以实际 seats 为准。
+        if strict:
+            raise ValueError(f"players={players} 与实际座位数 {len(seat_list)} 不符")
+        _preset_warn_once(f"players 与实际座位数不符({players}->{len(seat_list)})")
+        players = len(seat_list)
+    mode_hint = _option_text(source.get("mode"))
+
+    def reject(message: str) -> dict[str, Any]:
+        if strict:
+            raise ValueError(message)
+        # 读路径兜底：实际座位数优先（persisted 数据必须按真实 seats 派生）。
+        count = len(seat_list) if seats is not None else players
+        preset_id = default_seat_preset(
+            {pid: spec for pid, spec in table.items() if len(spec["seat_drivers"]) == count},
+            count, mode=mode_hint,
+        )
+        if preset_id:
+            _preset_warn_once(f"{message}->{preset_id}")
+            return _preset_result(table[preset_id], preset_id, source)
+        _preset_warn_once(f"{message}->无 {count or '未知'} 人预设，仅读取对局")
+        return {"schema": 2, "preset": "", "driver": "", "nori_seat": None, "delegation": False}
+
+    def check(spec: dict[str, Any], preset_id: str) -> str:
+        problem = _preset_redundancy_conflict(preset_id, spec, source)
+        if problem:
+            return problem
+        if seats is not None and (
+            len(seat_list) != len(spec["seat_drivers"])
+            or len(seat_list) != int(spec.get("players") or 0)
+        ):
+            return f"预设 {preset_id} 与实际座位数不符"
+        return ""
+
+    requested = _option_text(source.get("preset"))
+    if requested:
+        spec = table.get(requested)
+        if spec is None:
+            return reject(f"不支持的席位预设：{requested}")
+        problem = check(spec, requested)
+        if problem:
+            return reject(problem)
+        return _preset_result(spec, requested, source)
+
+    raw_drivers = source.get("seat_drivers")
+    if isinstance(raw_drivers, list):
+        drivers = [_option_text(d) for d in raw_drivers]
+        if any(d in _EXTERNAL_DRIVERS for d in drivers):
+            return reject("外部席位接入尚未开放")
+        if not drivers or any(d not in ("human", *_DRIVERS) for d in drivers):
+            return reject("座位驱动列表非法")
+        # 白名单唯一匹配：旧冗余载荷（只带 seat_drivers、无 preset id）精确
+        # 解析回预设；不匹配任何预设（含多 ``turn`` 伪造等任意内部驱动）
+        # 一律拒绝，绝不保留自定义驱动路径。
+        matches = [
+            pid
+            for pid, spec in table.items()
+            if [str(d) for d in spec["seat_drivers"]] == drivers
+        ]
+        if len(matches) > 1:
+            return reject("座位驱动列表命中多个白名单预设，请显式指定 preset")
+        if not matches:
+            return reject("座位驱动列表不匹配任何白名单预设")
+        problem = check(table[matches[0]], matches[0])
+        if problem:
+            return reject(problem)
+        return _preset_result(table[matches[0]], matches[0], source)
+
+    preset_id = default_seat_preset(table, players or 0, mode=mode_hint)
+    if not preset_id:
+        return reject(f"没有支持 {players or '未知'} 人的席位预设")
+    problem = check(table[preset_id], preset_id)
+    if problem:
+        return reject(problem)
+    return _preset_result(table[preset_id], preset_id, source)
+
+
 def seat_driver_of(match: Any, seat: int) -> str:
     options = options_of(match)
     drivers = options.get("seat_drivers")
@@ -149,6 +416,9 @@ def seat_driver_of(match: Any, seat: int) -> str:
         kind = getattr(seats[seat], "kind", "")
         if kind in ("human", "bot"):
             return kind
+    if options.get("preset") == "":
+        # The room drive task catches this before invoking an arbitrary agent.
+        raise ValueError("没有与实际座位数匹配的席位预设，无法指派驱动")
     return str(options["driver"])
 
 
@@ -177,17 +447,16 @@ def _has_kind(seats: list[Any], kind: str) -> bool:
     return any(getattr(s, "kind", "") == kind for s in seats)
 
 
-def _supports_turn_driver(kind: str | None) -> bool:
-    """该 kind 是否声明支持「行动通知回合」（S2 turn 驱动）。
+def _option_text(value: Any) -> str:
+    # Do not stringify malformed option values, which may be nested JSON.
+    return value.strip().lower() if isinstance(value, str) else ""
 
-    能力来自游戏模块的 ``supports_turn_driver`` 声明（gomoku/reversi=True），
-    不再写死 ``kind == "gomoku"``。未知/未加载 kind、模块声明缺失或读取
-    异常一律保守返回 False（旧 ``agent`` 行为），绝不把 S2 语义外溢到未来
-    游戏。
-    """
+
+def _game_module(kind: str | None) -> Any:
+    """Resolve optional capabilities without requiring a loaded registry."""
     text = str(kind or "").strip().lower()
     if not text:
-        return False
+        return None
     try:
         from .engine.games import maybe_get
     except ImportError:
@@ -195,14 +464,13 @@ def _supports_turn_driver(kind: str | None) -> bool:
         try:
             from engine.games import maybe_get
         except Exception:  # noqa: BLE001 - 引擎未就绪按无能力处理
-            return False
+            return None
     except Exception:  # noqa: BLE001 - 引擎未就绪按无能力处理
-        return False
+        return None
     try:
-        module = maybe_get(text)
+        return maybe_get(text)
     except Exception:  # noqa: BLE001 - 注册表异常按无能力处理
-        return False
-    return bool(getattr(module, "supports_turn_driver", False))
+        return None
 
 
 def normalize_mode_options(
@@ -217,7 +485,7 @@ def normalize_mode_options(
     ``raw`` 为空（旧数据/未指定）时按座位构成推断；给了 ``raw`` 则逐键
     校验，缺驱动时按 ``kind`` 决定默认。**kind 划界（按游戏能力声明）**：
 
-    - 模块声明 ``supports_turn_driver=True``（gomoku / reversi）：legacy
+    - 模块声明 ``supports_turn_driver=True``：legacy
       （无选项行）的 ai 座位局迁移为 ``driver=turn``（用户口径「与宿主主 agent 对战
       不再有 game_agent 参与」，重启后既有 active 局即得新语义）；新开局
       缺驱动同样默认 turn；
@@ -226,11 +494,14 @@ def normalize_mode_options(
 
     座位构成（``seats``）只在推断时使用。
 
-    ``strict`` only affects the dou-dizhu lineup: ``True`` (the write entry
-    point for new matches) raises ``ValueError`` for an invalid lineup;
-    ``False`` (the read path ``options_of``) normalises an already-persisted
-    bad lineup to a playable default and logs a warning, so a bad row can
-    never break view/state derivation.
+    模块声明 ``seat_presets``（席位预设，如飞行棋）时走 ``_preset_options``：
+    输出 schema:2 的 ``preset``/``seat_drivers``/``nori_seat``/``nori_role``，
+    顶层 ``mode``/``driver``/``difficulty`` 从 ``seat_drivers[1]``（或预设
+    声明）派生；``external_human``/``external_ai`` 明确报错。
+
+    ``strict=True`` rejects invalid lineups and seat presets on writes.
+    ``False`` recovers a usable default where possible and otherwise leaves a
+    preset match unassigned so it remains readable without guessing drivers.
     """
     if kind == "doudizhu":
         return _table_options(raw, seats=seats, strict=strict)
@@ -238,10 +509,16 @@ def normalize_mode_options(
     has_bot = _has_kind(seat_list, "bot")
     has_ai = _has_kind(seat_list, "ai")
     source = raw if isinstance(raw, dict) and raw else None
+    module = _game_module(kind)
+    # 席位预设游戏（能力声明，§6.1）：按 preset/seat_drivers 归一，
+    # 不走单一 driver 模型；无预设的游戏保持原路径。
+    presets = seat_presets_of(module)
+    if presets:
+        return _preset_options(source or {}, table=presets, seats=seats, strict=strict)
     # S2（turn 驱动/行动通知回合）按能力声明生效，不写死具体棋种。
-    s2_kind = _supports_turn_driver(kind)
+    s2_kind = bool(getattr(module, "supports_turn_driver", False))
 
-    raw_mode = str((source or {}).get("mode") or "").strip().lower()
+    raw_mode = _option_text((source or {}).get("mode"))
     if raw_mode not in (MODE_NORI, MODE_BOT):
         # 旧数据回填：bot 座位局是陪练局；ai 座位局是宿主主 agent 局。
         raw_mode = MODE_BOT if (has_bot and not has_ai) else MODE_NORI
@@ -249,11 +526,11 @@ def normalize_mode_options(
 
     role = ROLE_OPPONENT if mode == MODE_NORI else ROLE_TEAMMATE
 
-    raw_diff = str((source or {}).get("difficulty") or "").strip().lower()
+    raw_diff = _option_text((source or {}).get("difficulty"))
     if raw_diff not in _DIFFS:
         raw_diff = ""
 
-    raw_driver = str((source or {}).get("driver") or "").strip().lower()
+    raw_driver = _option_text((source or {}).get("driver"))
     if raw_driver not in _DRIVERS:
         # 缺驱动：
         # - legacy（无选项行）：ai 座位局按历史行为回退——**声明
@@ -298,9 +575,12 @@ def normalize_mode_options(
         "difficulty": difficulty,
         "delegation": delegation,
     }
-    if kind in ("gomoku", "reversi"):
-        level = (source or {}).get("level", "intermediate")
-        result["level"] = level if level in ("beginner", "intermediate", "advanced") else "intermediate"
+    level = (source or {}).get("level")
+    if getattr(module, "supports_levels", False):
+        result["level"] = level if level in LEVELS else "intermediate"
+    elif module is None and level in LEVELS:
+        # Preserve a valid persisted value if the game cannot be resolved yet.
+        result["level"] = level
     return result
 
 
@@ -332,7 +612,8 @@ def role_of(match: Any) -> str:
 
 
 def driver_of(match: Any) -> str:
-    return str(options_of(match).get("driver") or DRIVER_AGENT)
+    options = options_of(match)
+    return "" if options.get("preset") == "" else str(options.get("driver") or DRIVER_AGENT)
 
 
 def difficulty_of(match: Any) -> str:
@@ -501,6 +782,23 @@ def validate_mode_switch(
         if (mode and mode != current["mode"]) or (difficulty and difficulty != current["difficulty"]):
             return None, "斗地主阵容开局后不可切换，请重开一局"
         return current, ""
+    if seat_presets_of(_game_module(getattr(match, "kind", None))):
+        if not current.get("preset"):
+            return None, "没有与本局座位数匹配的席位预设，请重开一局"
+        # 席位预设游戏：阵容与 mode/difficulty 在开局时固定，中途只允许
+        # 切委托。当前选项**原样返回**（含 seat_drivers/nori_seat/preset）：
+        # 若按 mode/difficulty 重建 raw，``room.set_mode_options`` 会把全席
+        # 驱动抹掉，多 ``ai`` 座位局要么漏驱（座位 2 变 turn）要么双驱
+        # （座位 1 变 agent，game_agent 与 TurnDirector 同驱）。
+        if (
+            (mode and mode != current.get("mode"))
+            or (difficulty and difficulty != current.get("difficulty"))
+        ):
+            return None, (
+                "席位阵容在开局时已固定，中途只能切换委托，"
+                "不能改模式/难度；请重开一局"
+            )
+        return current, ""
     seats = match
     requested = str(mode or "").strip().lower()
     requested_mode = requested or str(current.get("mode") or "")
@@ -513,7 +811,7 @@ def validate_mode_switch(
             "mode": requested_mode,
             "difficulty": requested_diff,
             "delegation": current.get("delegation"),
-            "level": current.get("level", "intermediate"),
+            "level": current.get("level"),
         },
         seats=seats,
         kind=getattr(match, "kind", None),

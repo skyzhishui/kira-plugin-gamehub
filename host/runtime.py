@@ -15,7 +15,8 @@ from ..notice_judge import NoticeJudge
 from ..room import RoomManager
 from ..talk import TableTalk
 from .bridge import set_outbound_sink, ws_hub
-from .session import GAME_SID
+from .media import archive_chain_media, normalize_media_entries
+from .session import GAME_SID, LOBBY_SID, ONLINE_ROOM_SID
 from .store import MatchStore
 
 # Fixed identity of the plugin-owned game_agent inside the shared game group.
@@ -92,17 +93,9 @@ class GamehubRuntime:
 
         self.rooms.event_hook = self._dispatch_event
         self.rooms.drive_ai_hook = self._drive_ai
-        await self.rooms.restore()
-        if self.director is not None:
-            try:
-                await self.director.restore_active()
-            except Exception as e:  # noqa: BLE001 - restore is best-effort
-                logger.warning(f"gamehub: turn restore failed: {e}")
 
-        self.talk.start()
-        self.judge.start()
-        set_outbound_sink(self._on_outbound)
-
+        # Restored rooms can immediately schedule drives and notices. Publish
+        # the runtime services and notice resolver before those tasks start.
         plugin.stopping = False
         plugin._rooms = self.rooms
         plugin._talk = self.talk
@@ -116,6 +109,15 @@ class GamehubRuntime:
         # so an *active grant* (not just the mode flags) decides ownership.
         if self.director is not None:
             plugin.turn_owns = self.director.owns
+        await self.rooms.restore()
+        if self.director is not None:
+            try:
+                await self.director.restore_active()
+            except Exception as e:  # noqa: BLE001 - restore is best-effort
+                logger.warning(f"gamehub: turn restore failed: {e}")
+        self.talk.start()
+        self.judge.start()
+        set_outbound_sink(self._on_outbound)
         self._started = True
         logger.info("gamehub runtime started")
 
@@ -240,8 +242,19 @@ class GamehubRuntime:
             await self._publish_agent_say(room, event)
         except Exception as e:  # noqa: BLE001 - group chat is cosmetic
             logger.warning(f"gamehub: game_agent group say failed: {e}", exc_info=True)
+        return await self._notify_room_event(room, event)
+
+    async def dispatch_online_event(self, room: Any, event: dict[str, Any]) -> Any:
+        return await self._notify_room_event(room, event, online=True)
+
+    async def _notify_room_event(self, room: Any, event: dict[str, Any], *, online=False) -> Any:
         if self.director is not None:
-            await _maybe_await(self.director.on_event(room, event))
+            if online:
+                # Authority transport owns whether a grant is live. Reuse the
+                # local stage notices without inferring grants from engine state.
+                await self.director.notify_stage(room, event)
+            else:
+                await _maybe_await(self.director.on_event(room, event))
         if self.talk is None:
             return None
         return await _maybe_await(self.talk.on_event(room, event))
@@ -336,31 +349,46 @@ class GamehubRuntime:
     #  Outbound rendering
     # ------------------------------------------------------------------
 
-    async def _on_outbound(self, sid: str, chain: Any) -> None:
-        """Adapter sink for the internal session: no window write here.
+    async def _on_outbound(self, sid: str, chain: Any) -> str | None:
+        """Forward lobby stickers even when the host has no reply batch for the send.
 
-        The adapter cannot tell which match a reply belongs to, so the window
-        write is attributed by the ``ON_MESSAGE_SENT`` hook (see
-        ``main.record_window_reply``), which knows the trigger batch. The sink
-        stays installed as the adapter bridge and only logs at debug level.
+        Returns the authority ``msg_id`` of that send so the adapter's result can
+        stamp the outgoing history row; a missing id is what duplicated own AI
+        stickers in the online panel (archived row + live echo, no shared key).
         """
         logger.debug("gamehub: outbound reply on %s is attributed by its hook", sid)
+        if sid != LOBBY_SID or (chat := getattr(self.plugin, "_online_chat", None)) is None:
+            return None
+        from core.chat.message_elements import Sticker
 
-    async def record_agent_line(self, sid: str, text: str, *, match_id: str = "") -> None:
+        if any(isinstance(element, Sticker) for element in (getattr(chain, "message_list", ()) or ())):
+            return await chat.delivered_direct(chain)
+        return None
+
+    async def record_agent_line(
+        self, sid: str, text: str, *, match_id: str = "", speech_source: str = "",
+        media: Any = None,
+    ) -> None:
         """Write one agent line to a match's window read model + WS.
 
         ``match_id`` is required: a line with no origin match is never written,
         so an unscoped reply cannot reach another room's window. Lines from any
         session other than ``GAME_SID`` are never mirrored into this page.
 
+        ``media`` carries entries archived by ``host.media`` (sticker / image /
+        voice record). A media-only reply (a sticker or voice message with no
+        text) is a valid line, so emptiness only skips a line with neither.
+
         The frame carries the stored line's id/ts when available: the page keys
         WS rows and reconnect backfills by the same id, so a refresh after a
-        reconnect can never duplicate a reply. Persistence failure is cosmetic;
-        the WS broadcast still goes out.
+        reconnect can never duplicate a reply. An explicit speech source
+        distinguishes a conversational reply from a mirror of match chat and
+        is included in the frame even if persistence fails.
         """
         text = str(text or "").strip()
+        entries = normalize_media_entries(media)
         target = str(match_id or "").strip()
-        if not text or sid != GAME_SID:
+        if (not text and not entries) or sid != GAME_SID:
             return
         if not target:
             logger.debug("gamehub: agent line has no origin match (sid=%s); not mirrored", sid)
@@ -370,7 +398,7 @@ class GamehubRuntime:
             try:
                 scoped = await self.store.chat_append(
                     "agent", self.plugin.host_agent_name or "AI", text,
-                    match_id=target,
+                    match_id=target, speech_source=speech_source, media=entries,
                 )
             except Exception:
                 logger.debug("gamehub: chat record failed", exc_info=True)
@@ -378,12 +406,18 @@ class GamehubRuntime:
             "type": "agent_message",
             "sid": sid,
             "text": text,
+            **({"media": entries} if entries else {}),
+            **({"speech_source": speech_source} if speech_source else {}),
             **({"id": scoped["id"], "ts": scoped["ts"]} if scoped else {}),
         })
 
     async def record_window_reply(self, chain: Any, *, match_id: str) -> None:
-        """Mirror the text of an attributed delivery from the game session."""
-        await self.record_agent_line(GAME_SID, self._chain_text(chain), match_id=match_id)
+        """Mirror the text and media of an attributed delivery from the game session."""
+        media = await archive_chain_media(self.plugin, chain)
+        await self.record_agent_line(
+            GAME_SID, self._chain_text(chain), match_id=match_id,
+            speech_source="coach_reply", media=media,
+        )
 
     @staticmethod
     def _chain_text(chain: Any) -> str:
@@ -413,6 +447,8 @@ class GamehubRuntime:
 
     async def notice_target(self, room: Any) -> tuple[str, bool] | None:
         """Return ``(session_id, is_page)`` for talk notices."""
+        if getattr(room, "session_id", None) == ONLINE_ROOM_SID:
+            return (ONLINE_ROOM_SID, True) if room.is_current() else None
         match = getattr(room, "match", None)
         origin = self.match_origin(match)
         if origin["kind"] == SOURCE_CHAT and origin["session_id"]:
@@ -424,6 +460,8 @@ class GamehubRuntime:
 
     def notice_target_session_sync(self, room: Any) -> str | None:
         """Pure-memory target lookup used by the per-turn prompt builder."""
+        if getattr(room, "session_id", None) == ONLINE_ROOM_SID:
+            return ONLINE_ROOM_SID if room.is_current() else None
         match = getattr(room, "match", None)
         origin = self.match_origin(match)
         if origin["kind"] == SOURCE_CHAT and origin["session_id"]:

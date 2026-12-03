@@ -188,6 +188,58 @@ def _has_bot(module: GameModule) -> bool:
     return type(module).bot is not GameModule.bot
 
 
+def resolve_seat_preset(
+    module: GameModule,
+    presets: dict[str, dict[str, Any]],
+    players: int | None,
+    mode_options: dict[str, Any] | None,
+) -> tuple[int, dict[str, Any]]:
+    """Resolve creation against the server's preset table, never a client lineup."""
+    raw = dict(mode_options or {})
+    if "players" in raw:
+        nested_players = raw.pop("players")
+        if type(nested_players) is not int or (
+            players is not None and (type(players) is not int or players != nested_players)
+        ):
+            raise ValueError("mode_options.players 与顶层人数不一致")
+        players = players if players is not None else nested_players
+    requested = raw.get("preset", "")
+    if not isinstance(requested, str):
+        raise ValueError("preset 必须是字符串")
+    preset = requested.strip()
+    if preset and preset not in presets:
+        raise ValueError(f"不支持的席位预设：{preset}")
+    if players is None:
+        players = presets[preset]["players"] if preset else module.players.default
+    if type(players) is not int or not module.players.min <= players <= module.players.max:
+        raise ValueError(f"players 必须是 {module.players.min}-{module.players.max} 的整数")
+    if not preset and "seat_drivers" in raw:
+        # Legacy driver lists may identify an existing preset, never define one.
+        matches = [
+            key for key, spec in presets.items()
+            if raw["seat_drivers"] == spec["seat_drivers"]
+        ]
+        if len(matches) > 1:
+            raise ValueError("座位驱动列表命中多个白名单预设，请显式指定 preset")
+        if not matches:
+            raise ValueError("座位驱动列表不匹配任何白名单预设")
+        preset = matches[0]
+    if not preset:
+        preset = modes.default_seat_preset(presets, players, mode=raw.get("mode", ""))
+    if not preset:
+        raise ValueError(f"没有支持 {players} 人的席位预设")
+    spec = presets[preset]
+    if spec["players"] != players:
+        raise ValueError(f"预设 {preset} 是 {spec['players']} 人阵容，与请求人数不一致")
+    for key in ("seat_drivers", "nori_seat", "nori_role"):
+        if key in raw and (type(raw[key]) is not type(spec.get(key)) or raw[key] != spec.get(key)):
+            raise ValueError(f"{key} 与预设 {preset} 的声明不一致")
+    return players, normalize_mode_options(
+        {"preset": preset, "players": players, "delegation": raw.get("delegation", False)},
+        kind=module.kind,
+    )
+
+
 def _probe_seats(opponent: str, total: int) -> list[Any]:
     """开局前的座位构成探测（SimpleNamespace 形状，供模式归一校验）。"""
     from types import SimpleNamespace
@@ -277,7 +329,16 @@ class GameRoom:
     # ------------------------------------------------------------------
     def view(self, viewer: int | None) -> dict[str, Any]:
         """某座位（None=观战）可见的完整 MatchView。"""
-        return view_match(self.match, viewer)
+        view = view_match(self.match, viewer)
+        drivers = view["mode_options"].get("seat_drivers")
+        if (
+            view["mode_options"].get("preset")
+            and isinstance(drivers, list)
+            and len(drivers) == len(view["seats"])
+        ):
+            for seat, driver in zip(view["seats"], drivers):
+                seat["driver"] = driver
+        return view
 
     def public_state(self) -> dict[str, Any]:
         """大厅/工具摘要：不含 token（``SeatInfo.to_public`` 已剥口令）。"""
@@ -843,9 +904,12 @@ class GameRoom:
             ):
                 raise RoomError("stale_version", "页面已过期，请刷新后重试")
             current = options_of(self.match)
-            requested_level = changes.get("level", current.get("level", "intermediate"))
-            if self.match.kind in ("gomoku", "reversi") and requested_level not in ("beginner", "intermediate", "advanced"):
-                raise RoomError("bad_mode", "难度只能是初级、中级或高级")
+            requested_level = current.get("level")
+            module = modes._game_module(self.match.kind)
+            if getattr(module, "supports_levels", False):
+                requested_level = changes.get("level", requested_level)
+                if requested_level not in modes.LEVELS:
+                    raise RoomError("bad_mode", "难度只能是初级、中级或高级")
             requested_mode = str(changes.get("mode") or current.get("mode") or "")
             requested_diff = str(changes.get("difficulty") or "").strip().lower()
             if not requested_diff:
@@ -974,50 +1038,6 @@ class GameRoom:
         self._spawn_drive(seats)
         self._spawn_bot_steps(bots)
 
-    async def rebind_actor(
-        self,
-        actor: str,
-        *,
-        new_actor: str | None = None,
-        name: str | None = None,
-        session_id: str | None = None,
-        source: str | None = None,
-    ) -> bool:
-        """改页面玩家在座位上的归属/显示名（身份设置或旧 ``webui`` 迁移）。
-
-        只改匹配该 actor 的人端座位；不改口令、不终止对局。成功变更会
-        bump version 并广播，页面上的座位条即时更新。``source`` 仅用于把
-        历史未标注来源的页面局显式标成 ``webui``，聊天局不会被改。
-        """
-        async with self.lock:
-            seats = list(self.match.seats)
-            changed = False
-            for i, seat in enumerate(seats):
-                if not seat.actor or seat.actor != actor:
-                    continue
-                new_seat = replace(
-                    seat,
-                    actor=(new_actor if new_actor is not None else seat.actor),
-                    name=name or seat.name,
-                    session_id=session_id or seat.session_id,
-                    source=(source or seat.source),
-                )
-
-                if new_seat != seat:
-                    seats[i] = new_seat
-                    changed = True
-            if not changed:
-                return False
-            self.match = replace(
-                self.match,
-                seats=seats,
-                version=self.match.version + 1,
-                updated_at=self.now_fn(),
-            )
-            await self._persist_locked(force=True)
-            self._broadcast_locked()
-            return True
-
     async def flush(self) -> None:
         """Force a persist (called by ``runtime.stop``'s ``flush_all`` path).
 
@@ -1052,9 +1072,12 @@ class GameRoom:
         if self.drive_ai_hook is None or self.status == "over":
             return []
         status = status_of(self.match)
+        drivers = modes.options_of(self.match).get("seat_drivers")
         triggered: list[int] = []
         for seat in status.waiting_on:
             if self.match.seats[seat].kind != "ai":
+                continue
+            if isinstance(drivers, list) and seat < len(drivers) and drivers[seat] != modes.DRIVER_AGENT:
                 continue
             if seat in self.ai_pending:
                 continue
@@ -1083,10 +1106,10 @@ class GameRoom:
     def _bot_delay(self) -> float:
         """Human-like delay (seconds) before this bot move.
 
-        The value comes from the injected ``bot_delay_fn`` (parsing lives in
-        ``RoomManager._bot_delay``, sampling the plugin config range); when
-        not injected or on injection errors it falls back to
-        ``DEFAULT_BOT_DELAY_S`` (1-2s).
+        The value comes from the injected ``bot_delay_fn``. The room manager
+        normally samples the config range parsed by :func:`bot_delay_range_s`.
+        Without an injection or on injection errors, use ``DEFAULT_BOT_DELAY_S``
+        (1-2s).
         """
         fallback = random.uniform(*DEFAULT_BOT_DELAY_S)
         fn = self.bot_delay_fn
@@ -1506,11 +1529,19 @@ class RoomManager:
             if not module.ready:
                 raise RoomError("bad_kind", f"「{module.name['zh']}」暂不可用")
 
-            total = int(players) if players is not None else module.players.default
-            total = max(total, 1)
             normalized_mode: dict[str, Any] | None = None
             advanced_name: str | None = None
-            if kind == "doudizhu":
+            presets = modes.seat_presets_of(module)
+            if not presets:
+                total = max(int(players) if players is not None else module.players.default, 1)
+            if presets:
+                try:
+                    total, normalized_mode = resolve_seat_preset(
+                        module, presets, players, mode_options
+                    )
+                except ValueError as exc:
+                    raise RoomError("bad_request", str(exc)) from exc
+            elif kind == "doudizhu":
                 if total != 3:
                     raise RoomError("bad_request", "斗地主固定三个席位")
                 try:
@@ -1560,7 +1591,7 @@ class RoomManager:
                 )
             ]
             for index in range(1, total):
-                if kind == "doudizhu":
+                if normalized_mode is not None and "seat_drivers" in normalized_mode:
                     driver = normalized_mode["seat_drivers"][index]
                     seat_kind = "bot" if driver == "bot" else "ai"
                     if driver == "turn":

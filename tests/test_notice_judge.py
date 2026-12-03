@@ -268,8 +268,7 @@ async def _wait_until(predicate, timeout: float = 1.0) -> bool:
 
 
 async def _evaluate(judge: NoticeJudge, match: Any, before: Any, move: str):
-    room = _FakeRoom(match)
-    return await judge._evaluate(room, _event(match, before, 0, move))
+    return await judge._evaluate(_event(match, before, 0, move))
 
 
 @pytest.mark.asyncio
@@ -322,6 +321,19 @@ async def test_human_move_enters_judge_queue(tmp_path) -> None:
     after = _seq_match(["H8"])
     talk.on_event(_FakeRoom(after), _event(after, before, 0, "H8"))
     assert judge._pending
+
+
+@pytest.mark.asyncio
+async def test_move_without_snapshot_does_not_displace_pending_move(tmp_path) -> None:
+    _, _, judge, _ = _wire(tmp_path, _cfg())
+    before = _seq_match([])
+    after = _seq_match(["H8"])
+    room = _FakeRoom(after)
+    event = _event(after, before, 0, "H8")
+    judge.on_event(room, event)
+    room.match = _seq_match(["H8", "A4"])
+    judge.on_event(room, {"type": "move", "match_id": after.id, "seat": 0})
+    assert judge._pending == {after.id: (room, event)}
 
 
 @pytest.mark.asyncio

@@ -157,6 +157,112 @@ NORI = {"mode": "nori", "driver": "turn"}
 DELEGATED = {"mode": "bot", "difficulty": "easy", "delegation": True}
 
 
+async def test_aeroplane_duel_turn_director_selects_only_waiting_host(monkeypatch):
+    monkeypatch.setattr("room.secrets.randbits", lambda _bits: 110)  # human rolls 1
+    rooms, _plugin, recorder, director = _harness_bound(turn_play_timeout_s=10)
+    room, _, _ = await rooms.create(
+        kind="aeroplane", actor="u1", session_id="private-u1", name="玩家",
+        mode_options={"preset": "duel_turn"},
+    )
+    try:
+        assert room.match.mode_options["seat_drivers"] == ["human", "turn"]
+        assert room.status_info().waiting_on == [0]
+        assert not await director.refresh_turn(room)
+        assert director.grant_of(room.match.id) is None
+
+        await room.apply(0, {"type": "move", "move": "roll"}, client_version=1)
+        assert room.status_info().waiting_on == [1]
+        await _wait(lambda: bool(recorder.sent))
+        grant = director.grant_of(room.match.id)
+        assert grant is not None and (grant.seat, grant.kind) == (1, "nori_turn")
+    finally:
+        await director.stop()
+        await room.close_all()
+
+
+async def test_aeroplane_roll_and_choose_are_driven_by_the_owning_seat(monkeypatch):
+    # Seed 110 rolls 1, 5, 5, 5: human passes, all other seats get a choice.
+    monkeypatch.setattr("room.secrets.randbits", lambda _bits: 110)
+    rooms, plugin, recorder, director = _harness_bound(turn_play_timeout_s=10)
+    rooms._bot_delay_override = lambda: 0.0
+    plugin.host_agent_name = "宿主人设"
+    rooms.set_bot_name(plugin.host_agent_name)
+    agent_calls = []
+
+    async def agent_drive(room, seat):
+        agent_calls.append((seat, room.match.state["phase"]))
+        move = "roll" if room.match.state["phase"] == "roll" else "launch 1"
+        applied, error = await room.apply_ai_move(seat, move)
+        assert applied is not None, error
+
+    rooms.drive_ai_hook = agent_drive
+    room, _, _ = await rooms.create(
+        kind="aeroplane", actor="u1", session_id="private-u1", name="玩家",
+        mode_options={"preset": "four"}, options={"takeoff": "56"}, opponent_name="独立棋手",
+    )
+    try:
+        await room.apply(0, {"type": "move", "move": "roll"}, client_version=1)
+        await _wait(lambda: len(recorder.sent) == 1)
+        first = director.grant_of(room.match.id)
+        assert first is not None and first.seat == 1
+        assert all(name in _notice_text(recorder) for name in ("宿主人设", "玩家", "独立棋手", "掷骰子"))
+        assert (await director.submit_play(room.match.id, first.key, "roll")).ok
+        await _wait(lambda: len(recorder.sent) == 2)
+        second = director.grant_of(room.match.id)
+        assert second is not None and second.seat == 1 and second.key != first.key
+        assert "已掷出 5" in _notice_text(recorder) and "选择飞机" in _notice_text(recorder)
+        assert (await director.submit_play(room.match.id, second.key, "launch 1")).ok
+        await _wait(lambda: len(room.match.log) >= 7)
+        assert agent_calls == [(2, "roll"), (2, "choose")]
+        assert [entry.seat for entry in room.match.log] == [0, 1, 1, 2, 2, 3, 3]
+        assert room.match.state["phase"] == "roll"
+        assert room.status_info().waiting_on == [0]
+        assert len(recorder.sent) == 2
+    finally:
+        await director.stop()
+        await room.close_all()
+
+
+async def test_aeroplane_delegated_roll_gets_fresh_choose_grant_after_restore(monkeypatch):
+    from engine.match import Match
+
+    monkeypatch.setattr("room.secrets.randbits", lambda _bits: 2)  # first roll is 5
+    rooms, plugin, recorder, director = _harness_bound(turn_play_timeout_s=10)
+    room, _, _ = await rooms.create(
+        kind="aeroplane", actor="u1", session_id="private-u1", name="玩家",
+        mode_options={"preset": "duel_agent"}, options={"takeoff": "56"},
+    )
+    await room.set_mode_options(delegation=True)
+
+    async def load_active():
+        return [Match.from_dict(row) for row in rooms.repository.rows.values()]
+
+    monkeypatch.setattr(rooms.repository, "load_active", load_active)
+    restored = RoomManager(repository=rooms.repository, config=rooms.config)
+    restored.event_hook = director.on_event
+    plugin.rooms = restored
+    room = None
+    try:
+        await restored.restore()
+        [room] = restored.active_rooms()
+        assert await director.restore_active() == 1
+        await _wait(lambda: len(recorder.sent) == 1)
+        first = director.grant_of(room.match.id)
+        assert first is not None and first.kind == "delegated_human" and first.seat == 0
+        assert (await director.submit_play(room.match.id, first.key, "roll")).ok
+        await _wait(lambda: len(recorder.sent) == 2)
+        second = director.grant_of(room.match.id)
+        assert second is not None and second.key != first.key and second.seat == 0
+        assert "选择飞机" in _notice_text(recorder)
+        assert not (await director.submit_play(room.match.id, first.key, "launch 1")).ok
+        assert (await director.submit_play(room.match.id, second.key, "launch 1")).ok
+        assert room.status_info().waiting_on == [1]
+    finally:
+        await director.stop()
+        if room is not None:
+            await room.close_all()
+
+
 # ----------------------------------------------------------------------
 #  Trigger timing and notice content
 # ----------------------------------------------------------------------
@@ -554,14 +660,14 @@ async def test_turn_driver_never_drives_agent():
 
     legacy = SimpleNamespace(
         match=SimpleNamespace(
-            id="legacy-chess",
-            kind="chess",
+            id="legacy-unregistered",
+            kind="unregistered-test-game",
             seats=[SimpleNamespace(kind="human"), SimpleNamespace(kind="ai")],
             mode_options={},
         )
     )
     await drive_ai(legacy, 1)
-    assert driven == [("legacy-chess", 1)]  # non-turn legacy stays on the agent
+    assert driven == [("legacy-unregistered", 1)]  # non-turn legacy stays on the agent
     await director.stop()
 
 
