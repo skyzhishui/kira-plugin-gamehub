@@ -131,8 +131,9 @@ through `localStorage["language"]`; the same setting localizes spectator join pr
 ```bash
 python -m pytest tests -q     # engine + host integration tests
 cd web && node --test         # front-end unit tests (POSIX & Windows)
-node tests/chrome-lobby-media.mjs  # from web/: real Chrome image/voice playback
 ```
+
+Current results: `pytest` 921 passed / 15 skipped; `node --test` 290 passed.
 
 `tests/conftest.py` creates the plugin's untracked `data/` scratch directory
 before host imports.

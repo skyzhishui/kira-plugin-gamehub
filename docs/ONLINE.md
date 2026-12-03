@@ -84,7 +84,7 @@
 
 ## 测试
 
-验证范围：插件 Python 套件使用本地 authority checkout，仅访问回环服务；前端使用 Node 单元测试及 `chrome-online-session.mjs`、`chrome-online.mjs` 的本地 mock 浏览器回归。共享清单通过 `engine_sync_check.py --check` 自校验（29 文件），不等于跨仓一致性验证。本地 Nori checkout 不完整，无法复现此前记录的 Nori golden 65 passed 和跨仓 29 项一致，故不将其计为本次验证结论。宿主完整套件仍有收集错误，不能计为通过；插件测试不代替宿主全套测试。
+验证范围：插件 Python 套件使用本地 authority checkout，仅访问回环服务；前端使用 `cd web && node --test` 的 Node 单元测试。共享清单通过 `engine_sync_check.py --check` 自校验（29 文件），不等于跨仓一致性验证。本地 Nori checkout 不完整，无法复现此前记录的 Nori golden 65 passed 和跨仓 29 项一致，故不将其计为本次验证结论。宿主完整套件仍有收集错误，不能计为通过；插件测试不代替宿主全套测试。当前结果：`pytest -q tests` 921 passed / 15 skipped，`node --test` 290 passed。
 
 专项覆盖默认离线、启动偏好、登录落盘失败回滚、resume 恢复、固定会话单次供给与失败重试、七项常驻工具权限、原生批次归属、重连迟到消息隔离及发送前栅栏。纯文本和媒体重试复用原请求号；不明确的宿主接收结果不自动重放。未验证生产部署、真实模型或实际网络下的延迟。
 
@@ -93,14 +93,10 @@
 GAMEHUB_SERVER_CHECKOUT=/path/to/gamehub-server PYTHONPATH=/path/to/KiraAI \
   pytest -q tests/test_online_link.py tests/test_online_kira.py tests/test_online_chat.py tests/test_remote_chat.py
 # 在线会话复用本地行动机制
-pytest -q tests/test_online_room_turns.py tests/test_turn_director.py tests/test_turn_tag.py
-cd web && node --test        # 前端单元
-node tests/chrome-online.mjs      # 首页在线流程的 Chrome 模拟（在 web/ 下运行）
-node tests/chrome-online-session.mjs # 启动偏好、手动上线/离线与忘记登录
-node tests/chrome-lobby-media.mjs # 大厅图片解码、点击后语音播放及请求头检查
-node tests/chrome-online-room-geometry.mjs # 在线房间 1280/375/320 几何与按钮可点
-node tests/chrome-spectate-takeover.mjs    # 观战读记录/聊天 + 接管 + AI 在席房「加入游戏」
-node tests/chrome-match-golden.mjs         # 对局页整页 golden（座位/状态行/记录）
+pytest -q tests/test_online_room_turns.py tests/test_turn_director.py
+# 走子日志端点翻译与错误透传
+pytest -q tests/test_online_move_log.py
+cd web && node --test        # 前端单元（含在线房间、聊天、渲染与资源门禁）
 ```
 
 在线集成用例只在回环地址临时启动固定模式权威服务，使用临时数据库和一次性凭据；没有服务端检出时相关用例跳过。不会连接部署中的服务，也不会调用真实模型。
@@ -200,9 +196,7 @@ node tests/chrome-match-golden.mjs         # 对局页整页 golden（座位/状
 
 - 观战者与玩家走同一条读取路径（服务端按 `room.move.history` 准入），分页入口只按
   「不支持 / 本房被拒」收起；不能把权限问题写成「服务器没有这个接口」。
-- 失败面回归：`web/tests/online-moves-failure.test.js`（假 DOM + 假 transport，逐条覆盖上表）。
-  风暴闸门用变异探针验证过：删掉 `finally` 里的 `ONLINE.moveVersion = target`，
-  「5xx：每版一次 + 退避」用例立刻变红。
+- 失败面回归：`web/tests/online-room.test.js` 覆盖日志面板接入 `room.move.history`、旧服务端降级与本房被拒时收起分页入口；端点翻译、错误透传与空页游标由 `tests/test_online_move_log.py` 覆盖。
 
 ### 房间聊天（双媒体词表）
 
