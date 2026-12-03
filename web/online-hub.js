@@ -318,7 +318,8 @@ function resetOnlineRetry() {
 }
 
 function onlineDraftBlocksPoll() {
-  return document.querySelector(".online-name-input, .online-compose .is-composing, .chat-win-text:focus");
+  // Same-room updates reuse the chat composer, so its focus need not block polling.
+  return document.querySelector(".online-name-input, .online-compose .is-composing");
 }
 
 function onlinePageAvailable() {

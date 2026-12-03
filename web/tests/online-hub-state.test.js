@@ -17,7 +17,7 @@ const reply = (data) => ({ ok: true, json: async () => ({ ok: true, data }) });
 async function setup(t, { roomChat = false } = {}) {
   const card = { dataset: {}, classList: { remove() {}, toggle() {} } };
   const panel = { classList: { contains: () => true, toggle() {} } };
-  const element = () => {
+  const element = (tag) => {
     const listeners = new Map();
     const classes = new Set();
     const node = { children: [], dataset: {}, style: {}, attributes: {}, _text: "",
@@ -25,7 +25,7 @@ async function setup(t, { roomChat = false } = {}) {
       getAttribute(name) { return this.attributes[name] ?? null; },
       hasAttribute(name) { return this.attributes[name] != null; },
       removeAttribute(name) { delete this.attributes[name]; },
-      focus() {},
+      focus() { globalThis.document.activeElement = this; },
       classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c),
         contains: (c) => classes.has(c), toggle: (c, on = !classes.has(c)) => (on ? classes.add(c) : classes.delete(c)) },
       getBoundingClientRect: () => ({ width: 0, height: 0 }),
@@ -53,6 +53,7 @@ async function setup(t, { roomChat = false } = {}) {
         if (node._text === "") node.children = [];
       },
     });
+    if (tag === "input" || tag === "textarea") node.value = "";
     return node;
   };
   const nodes = { online: card, "panel-online": panel };
@@ -60,8 +61,15 @@ async function setup(t, { roomChat = false } = {}) {
     body: element(), createElement: element,
     createTextNode: (textContent) => ({ textContent }),
     getElementById: (id) => nodes[id] ?? null,
-    querySelector: (selector) => ["#online-lobby .compose-input", "#online-lobby .online-compose input"].includes(selector)
-      ? nodes.composer ?? null : null,
+    querySelector(selector) {
+      if (["#online-lobby .compose-input", "#online-lobby .online-compose input"].includes(selector)) {
+        return nodes.composer ?? null;
+      }
+      if (selector.split(/,\s*/).includes(".chat-win-text:focus") && this.activeElement?.className === "chat-win-text") {
+        return this.activeElement;
+      }
+      return null;
+    },
   };
   globalThis.document = document;
   globalThis.window = { confirm: () => true };
@@ -441,6 +449,57 @@ test("lobby overlays cannot hide polled disconnection, room transitions, or acco
 const roomState = (status, version, seq) => ({
   configured: true, connected: true, writable: true,
   room: { room_id: room, kind: "gomoku", status, version, seq, chat: [], seat: null, host_identity: "id_host" },
+});
+
+test("automatic room polls update turns while the chat composer stays focused, including after Enter", async (t) => {
+  const { ONLINE, loadOnline, fetch, nodes, timers } = await setup(t);
+  nodes["panel-online"] = document.createElement("div");
+  for (const id of ["online-hall", "online-lobby", "online-room", "hall-title", "hall-count"]) {
+    nodes[id] = document.createElement("div");
+    document.body.appendChild(nodes[id]);
+  }
+  const frame = (version, seat) => {
+    const state = roomState("playing", version, version + 10);
+    Object.assign(state.room, { viewer_role: "player", seat: 0, turn: { seat, turn_id: version } });
+    return state;
+  };
+  fetch.mock.mockImplementationOnce(async () => reply(frame(1, 1)));
+  await loadOnline();
+  const shell = ONLINE.roomShell;
+  const findComposer = (node) => node.className === "chat-win-text" ? node
+    : node.children?.map(findComposer).find(Boolean);
+  const composer = findComposer(shell.chat.root);
+  assert.equal(composer.disabled, false);
+  composer.focus();
+
+  const poll = async (version, seat, draft) => {
+    const before = fetch.mock.callCount();
+    fetch.mock.mockImplementationOnce(async () => reply(frame(version, seat)));
+    await timers.get(ONLINE.poll)();
+    assert.equal(fetch.mock.callCount(), before + 1, "focus must not suppress the scheduled GET");
+    assert.equal(ONLINE.data.room.version, version);
+    assert.equal(shell.room.turn.seat, seat, "the new turn reaches the rendered room");
+    assert.equal(ONLINE.roomShell, shell);
+    assert.equal(findComposer(nodes["online-room"]), composer);
+    assert.equal(document.activeElement, composer);
+    assert.equal(composer.value, draft);
+  };
+
+  await poll(2, 0, "");
+  composer.value = "good move";
+  composer.fire("input");
+  await poll(3, 1, "good move");
+
+  fetch.mock.mockImplementationOnce(async () => reply({ applied: true, msg_id: "m-1764000000000-00000001-abcd" }));
+  const preventDefault = t.mock.fn();
+  composer.fire("keydown", { key: "Enter", preventDefault });
+  assert.equal(preventDefault.mock.callCount(), 1);
+  const [, send] = fetch.mock.calls.at(-1).arguments;
+  assert.equal(send.method, "POST");
+  assert.deepEqual(JSON.parse(send.body).payload, { text: "good move" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(composer.value, "");
+  await poll(4, 0, "");
 });
 
 test("room spectator chat stays writable while the room is live, and closes with the room", async (t) => {
