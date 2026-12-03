@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from ...rng import shuffled
 from ...types import (
@@ -43,6 +43,26 @@ twice the hand score; each farmer receives/pays once. Scores accumulate for 1,3,
 Moves: bidding "bid 1", "bid 2", "bid 3", "pass"; playing "3 3 3 4", "10 J Q K A", "BJ RJ", "pass".
 Suits optional (S3 H3); rank-only picks your own cards deterministically. Never claim to know hidden hands.
 Private hand and strategy must not be repeated in public table speech. Only public actions and counts may be discussed publicly."""
+
+
+# 牌面 ID 校验（与 ``cards.deck()`` 产出一致：花色+点数 或 王）；快照校验用，
+# 防止垃圾字符串进入手牌后让 ``sort_cards/rank`` 在 apply/渲染路径裸抛。
+_CARD_RE = re.compile(r"[SHCD](?:10|[3-9TJQKA2])")
+
+
+def is_card(card: Any) -> bool:
+    return isinstance(card, str) and bool(
+        _CARD_RE.fullmatch(card) or card in ("BJ", "RJ")
+    )
+
+
+def is_combo(combo: Any) -> bool:
+    """牌型读数结构（``cards.combo`` 契约：type 字符串 + key/len/size 整数）。"""
+    return (
+        isinstance(combo, dict)
+        and isinstance(combo.get("type"), str)
+        and all(type(combo.get(k)) is int for k in ("key", "len", "size"))
+    )
 
 
 def deal(s: dict, hand_no: int, first: int, redeals: int) -> dict:
@@ -136,23 +156,34 @@ def finish_hand(s, winner):
 
 
 def apply(s, seat, move):
+    """Apply an authoritative move, or only check it on a seat projection.
+
+    For a projection (``_view_seat``), a legal bid, pass or play returns
+    ``MoveResultOk`` with the original state and no log. Hidden deal/history
+    data is unavailable; callers must submit the move to the authority.
+    """
     if s["phase"] == "over":
         return MoveResultErr("对局已经结束")
     if type(seat) is not int or seat not in range(3):
         return MoveResultErr("没有这个座位")
     if seat != s["turn"]:
         return MoveResultErr("还没轮到你")
+    projected = "_view_seat" in s
+    if projected and seat != s["_view_seat"]:
+        return MoveResultErr("没有该座位的私有视图")
     if not isinstance(move, str) or not move.strip():
         return MoveResultErr("没有写动作")
     text = move.strip()
     passed = text.lower() in PASS_WORDS
-    out = copy.deepcopy(s)
+    out = s if projected else copy.deepcopy(s)
     if s["phase"] == "bid":
         bid = 0 if passed else parse_bid(text)
         if bid is None:
             return MoveResultErr("还在叫分：叫 1、2、3 分或不叫")
         if bid and bid <= s["bid"]:
             return MoveResultErr(f"要叫得比 {s['bid']} 分高")
+        if projected:
+            return MoveResultOk(s)
         out["bids"].append({"seat": seat, "bid": bid})
         if bid:
             out.update(bid=bid, bidder=seat)
@@ -175,6 +206,8 @@ def apply(s, seat, move):
     if passed:
         if not s["trick"]:
             return MoveResultErr("该你先出，不能不要")
+        if projected:
+            return MoveResultOk(s)
         act = {
             "seat": seat,
             "cards": None,
@@ -197,6 +230,8 @@ def apply(s, seat, move):
     reading = read_against(cards, s["trick"]["combo"] if s["trick"] else None)
     if reading is None:
         return MoveResultErr("这不是有效的牌型，或压不过当前出牌")
+    if projected:
+        return MoveResultOk(s)
     name = combo_name(reading)
     act = {
         "seat": seat,
@@ -244,13 +279,14 @@ class Doudizhu(GameModule):
         return create(ctx.seed, int(hands) if hands in ("1", "3", "6") else 1)
 
     def apply(self, state, seat, move):
+        """Apply a move; for a seat projection, only validate it (see :func:`apply`)."""
         return apply(state, seat, move)
 
     def waiting_on(self, state):
-        return [] if state.get("phase") == "over" else [state["turn"]]
+        return [] if state["phase"] == "over" else [state["turn"]]
 
     def outcome(self, state):
-        if state.get("phase") != "over":
+        if state["phase"] != "over":
             return None
         scores = state["scores"]
         return Outcome(
@@ -260,63 +296,109 @@ class Doudizhu(GameModule):
             "积分 " + " · ".join(f"{n:+d}" for n in scores),
         )
 
-    def validate_state(self, state):
-        """Shape probe for persisted snapshots (not a rules check)."""
+    def validate_state(self, state: Any) -> str:
         if not isinstance(state, dict):
             return "state 不是对象"
-        for key in ("phase", "cards", "bottom", "scores", "results", "plays"):
-            if key not in state:
-                return f"state 缺少 {key}"
-        if state["phase"] not in ("bid", "play", "over"):
+        if state.get("phase") not in ("bid", "play", "over"):
             return "state.phase 非法"
-        cards = state["cards"]
-        if not isinstance(cards, list) or len(cards) != 3:
-            return "state.cards 不是三家手牌"
-        if not all(isinstance(hand, list) for hand in cards):
-            return "state.cards 元素不是列表"
-        if not isinstance(state["bottom"], list):
-            return "state.bottom 不是列表"
-        if not isinstance(state["scores"], list) or len(state["scores"]) != 3:
-            return "state.scores 不是三家积分"
-        if not isinstance(state["results"], list) or not isinstance(state["plays"], list):
-            return "state.results/plays 不是列表"
-        landlord = state.get("landlord")
-        if landlord is not None and (type(landlord) is not int or landlord not in range(3)):
-            return "state.landlord 非法"
-        turn = state.get("turn")
-        if type(turn) is not int or turn not in range(3):
+        if type(state.get("turn")) is not int or not 0 <= state["turn"] < 3:
             return "state.turn 非法"
+        landlord = state.get("landlord")
+        if "landlord" not in state or (
+            landlord is not None and (type(landlord) is not int or not 0 <= landlord < 3)
+        ) or (landlord is None) != (state["phase"] == "bid"):
+            return "state.landlord 非法"
+        # Mulberry32 stores its post-shuffle state as a signed JS int32.
+        if type(state.get("rng")) is not int:
+            return "state.rng 非法"
+        for key in ("hands", "handNo", "firstBidder", "redeals", "bid", "passes", "bombs"):
+            if type(state.get(key)) is not int or state[key] < 0:
+                return f"state.{key} 非法"
+        if not 0 <= state["firstBidder"] < 3 or not 0 <= state["bid"] <= 3:
+            return "state.firstBidder/bid 非法"
+        for key in ("cards", "bottom", "scores", "results", "plays", "bids", "playsBy"):
+            if not isinstance(state.get(key), list):
+                return f"state.{key} 不是列表"
+        if len(state["cards"]) != 3 or not all(
+            isinstance(hand, list) and all(isinstance(card, str) for card in hand)
+            for hand in state["cards"]
+        ) or not all(isinstance(card, str) for card in state["bottom"]):
+            return "state.cards 不是三家手牌"
+        # 牌面 ID 必须能被 cards.rank/sort_cards 消费，否则 bid 路径的
+        # become_landlord（无 try 保护）和 describe 渲染会裸抛。
+        if not all(
+            is_card(card) for hand in state["cards"] for card in hand
+        ) or not all(is_card(card) for card in state["bottom"]):
+            return "state.cards 含非法牌面"
+        if len(state["scores"]) != 3 or any(type(score) is not int for score in state["scores"]):
+            return "state.scores 不是三家积分"
+        if len(state["playsBy"]) != 3 or any(type(count) is not int for count in state["playsBy"]):
+            return "state.playsBy 非法"
+        if any(not isinstance(entry, dict) or type(entry.get("seat")) is not int
+               or not 0 <= entry["seat"] < 3 for entry in state["plays"] + state["bids"]):
+            return "state.plays/bids 非法"
+        for entry in state["bids"]:
+            bid = entry.get("bid")
+            if type(bid) is not int or not 0 <= bid <= 3:
+                return "state.bids[].bid 非法"
+        for entry in state["plays"]:
+            # describe 读 entry["name"]/entry["cards"]；key_events 读
+            # entry["combo"]["type"]——结构不符会在渲染/通知路径裸抛。
+            if not isinstance(entry.get("name"), str) or type(entry.get("n")) is not int:
+                return "state.plays[].name/n 非法"
+            entry_cards = entry.get("cards")
+            if entry_cards is not None and (
+                not isinstance(entry_cards, list) or not entry_cards
+                or not all(is_card(card) for card in entry_cards)
+            ):
+                return "state.plays[].cards 非法"
+            entry_combo = entry.get("combo")
+            if entry_combo is not None and not is_combo(entry_combo):
+                return "state.plays[].combo 非法"
+        if "bidder" not in state or "trick" not in state:
+            return "state.bidder/trick 缺失"
+        bidder = state["bidder"]
+        if bidder is not None and (type(bidder) is not int or not 0 <= bidder < 3):
+            return "state.bidder 非法"
+        # trick 只在 play 阶段可能非 None（become_landlord/finish_hand 都置 None）；
+        # apply 按 trick["combo"]/["name"] 取值，truthy 但缺键的垃圾会裸抛 KeyError。
+        trick = state["trick"]
+        if state["phase"] != "play":
+            if trick is not None:
+                return "state.trick 非法"
+        elif trick is not None and (
+            not isinstance(trick, dict)
+            or type(trick.get("seat")) is not int
+            or not 0 <= trick["seat"] < 3
+            or not isinstance(trick.get("cards"), list)
+            or not trick["cards"]
+            or not all(is_card(card) for card in trick["cards"])
+            or not is_combo(trick.get("combo"))
+            or not isinstance(trick.get("name"), str)
+            or type(trick.get("n")) is not int
+        ):
+            return "state.trick 非法"
         return ""
 
     def outcome_for_resign(self, state, seat):
-        """Resignation verdict by camp (three seats, landlord vs two farmers).
-
-        The landlord resigning loses the whole hand; a farmer resigning loses
-        for *both* farmers, so the partner must never be listed as a winner
-        (the legacy "everyone but the resigner wins" rule did exactly that).
-        The verdict is per-hand and does not depend on the accumulated score,
-        so an early resignation (before the landlord is decided) is still
-        terminal and unambiguous: a bidding seat resigning forfeits the deal.
-        """
+        """Judge the resignation by camp, not by the running hand scores."""
         if type(seat) is not int or seat not in range(3):
             return None
         landlord = state.get("landlord")
+        if landlord is None and state.get("phase") == "bid":
+            return Outcome(winners=[i for i in range(3) if i != seat], text="叫分阶段认输")
         if type(landlord) is not int or landlord not in range(3):
-            # Bidding phase: no camp is fixed yet. The resigner forfeits; the
-            # remaining seats share the win (there is no partner to misjudge).
-            return Outcome(
-                winners=[i for i in range(3) if i != seat], text="认输"
-            )
+            return None
         if seat == landlord:
-            farmers = [i for i in range(3) if i != landlord]
-            return Outcome(winners=farmers, text="地主认输 · 农民胜")
+            return Outcome(winners=[i for i in range(3) if i != seat], text="地主认输 · 农民胜")
         return Outcome(winners=[landlord], text="农民认输 · 地主胜")
 
     def seat_labels(self, state):
         if not isinstance(state, dict):
-            return ["地主", "农民", "农民"]
-        if state.get("landlord") is not None:
-            return ["地主" if i == state["landlord"] else "农民" for i in range(3)]
+            return []
+        landlord = state.get("landlord")
+        if type(landlord) is int and landlord in range(3):
+            return ["地主" if i == landlord else "农民" for i in range(3)]
         return [
             "叫分中" if i == state.get("turn") and state.get("phase") == "bid" else "待定"
             for i in range(3)
@@ -324,6 +406,8 @@ class Doudizhu(GameModule):
 
     def view(self, state, viewer):
         """显式白名单！不得 spread 原始 state（含 RNG 和三家手牌）。"""
+        if "_view_seat" in state and viewer != state["_view_seat"]:
+            viewer = None
         mine = type(viewer) is int and viewer in range(3)
         active = state["phase"] != "over"
         my_turn = mine and active and viewer == state["turn"]
@@ -458,8 +542,6 @@ class Doudizhu(GameModule):
 
     def key_events(self, state, *, before=None, seat=None):
         if before is None:
-            # Contract: always expose the summary bit ("at least the ``key``
-            # slot"), even without a before snapshot (offline diagnostics).
             return {"key": False}
         last = state["plays"][-1] if state["plays"] else None
         new_play = (
@@ -488,6 +570,8 @@ class Doudizhu(GameModule):
     def bot(self, state, seat):
         from .bot import bot_move
 
+        if "_view_seat" in state and seat != state["_view_seat"]:
+            return None
         return bot_move(state, seat)
 
     def plan_prompt(self, state, seat):

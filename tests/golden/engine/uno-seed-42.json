@@ -1,0 +1,489 @@
+{
+  "kind": "uno",
+  "seed": 42,
+  "players": 4,
+  "options": {},
+  "initial_digest": "fd7bd37675ce1db50833cb04fca9bad598e123ee918f2f50123e9276bb71519d",
+  "steps": [
+    [
+      0,
+      "play R9",
+      "38390bf12b358b7de60759820976c92356e15e21cd2337f2471746bc499ac75f"
+    ],
+    [
+      1,
+      "draw",
+      "ea9f972831816ebc7c843cf863546347b41abacf6160813468cd6131d93c5b82"
+    ],
+    [
+      2,
+      "play R0",
+      "ffa558698310590639f267c25a2f02c063e9e0cb385c6ff7e9a038a0a05fa244"
+    ],
+    [
+      3,
+      "play R1",
+      "f809ccf15015357301aacd2da67657b8cd75782888b5795fd6a1296078fcb49d"
+    ],
+    [
+      0,
+      "play RR",
+      "d480024a538df1bc7ebfe71a957751eb1518dbf948baee6f5037edca122b456f"
+    ],
+    [
+      3,
+      "draw",
+      "00bd2b7d5a4d84e1d3ccd78360fd5b29f4b8907433fd6731854d59ee58c63042"
+    ],
+    [
+      3,
+      "end",
+      "2471731244f89c95c8933deba8ef8aca64dba63b24df72277bfa3ce03c6c63a1"
+    ],
+    [
+      2,
+      "play R8",
+      "92f317e8f66239d245eee7deb07d0aabe42819e1197c66a731ce24c55eee929e"
+    ],
+    [
+      1,
+      "play R2",
+      "142397daedb5563b193b33e6929e24ffafee1095d9dd2475108e41b13e98d26d"
+    ],
+    [
+      0,
+      "play W B",
+      "82cb52977b16643c5cb1814b88fdb6a5e7ef2c7ccdac22ea4023f1d092196ec8"
+    ],
+    [
+      3,
+      "play B5",
+      "0734abfcd941293d7fa4699734c86eaaf6c398a4acf4f2c9e81b9e477070177f"
+    ],
+    [
+      2,
+      "play B8",
+      "666cf8ff0f80247c60c3ce0904f9201822b2cc7c89c761ae8775f133bebc2d7d"
+    ],
+    [
+      1,
+      "play B5",
+      "6eb6c9fda074bf41285d64d0b2f6aceaa979de0d86d8f879e81c20cb3740e60d"
+    ],
+    [
+      0,
+      "play B6",
+      "0718be059ad1bc57eddfbb3d60f367a48293a631ab98c5b81c73ac58b4389bcf"
+    ],
+    [
+      3,
+      "play B8",
+      "b4c7144e811e2d3ece1a3ac1d4483e9c24c33556a9b73dc2231e6fe19f269d20"
+    ],
+    [
+      2,
+      "play WD4 B",
+      "03e35c6fbe8f7469201e8f61ac28220ebf93563e503c269d6b7fe9c17ae801e8"
+    ],
+    [
+      1,
+      "challenge",
+      "480ec0b4869504962f1b1343b4cfab2b8fb118f67e4d8209aa31dfd404f8e9d4"
+    ],
+    [
+      0,
+      "draw",
+      "96036f6509fc78b3c2f919add72f7a03f93215121450c8fc1f70d3cb14c46dbe"
+    ],
+    [
+      3,
+      "play BD2",
+      "de7d902a6f6ec4115702599eb52e4a68d8ba600a3ea39b12d6ae8a1ba4e3da65"
+    ],
+    [
+      1,
+      "play B2",
+      "c8b408af858683b4de0349eeaef899b76b47581947463a4bf619ca5199c97a10"
+    ],
+    [
+      0,
+      "play R2",
+      "7974a760684b8fea5efcdc158d0b62ab3b11f3832fb672efc5a62cfddcadde7d"
+    ],
+    [
+      3,
+      "play R7",
+      "43ec930df52ac7cc324ecdce5efca64ee54d3fa2461820b8e0b5934ca48b6e97"
+    ],
+    [
+      2,
+      "play B7",
+      "30d7634fe64ef6be297d4406f9fd210ded17326ea3a1487533219870fe3f2ce0"
+    ],
+    [
+      1,
+      "play WD4 B",
+      "2fe13e8c36a9082ceeb7b692e45e36acb7fe17c96cf65077a65fa2821f3339f3"
+    ],
+    [
+      0,
+      "challenge",
+      "92aa7a3d4405da8e5869715932be0618df6437d243efe26c1c3b9117964f117d"
+    ],
+    [
+      3,
+      "draw",
+      "b828857e2ed906cbf55bf8666e1c9930878d3f7a2fe0093c455d416e9e161404"
+    ],
+    [
+      2,
+      "draw",
+      "7d3144ed0c6f860a28c929efbfcdae5c1af63374e2a0d1358482640260d5f0ca"
+    ],
+    [
+      1,
+      "draw",
+      "9e88d85a479488f00796f765a67ee69b1009af63b73ef24c9c13ecffd9532e71"
+    ],
+    [
+      0,
+      "play B1",
+      "323e77be737fefa548243eef9ca3dad96aaaea7ee3a9a5c352e16585959502d3"
+    ],
+    [
+      3,
+      "draw",
+      "6e083b542726e5b2844c5bf149e5c07d08d4cbf9a4bcb8dfffa1dbf41b28108f"
+    ],
+    [
+      2,
+      "play Y1",
+      "f4342b85f2378c940693f9539e6277db0e0c66a2c87ee024e32f7c8467890dcb"
+    ],
+    [
+      1,
+      "play Y2",
+      "6570840a698c884a682d11c9bc94702922e64b4836ddae0423d72dcb92458714"
+    ],
+    [
+      0,
+      "play Y9",
+      "efdd0c28e29939855ba4eb5e8bb91c240fb6d4a986708041e12eda03184794f1"
+    ],
+    [
+      3,
+      "play Y3",
+      "eaa0b9296545f0f904709fafc39644b1c27f1e6dd7d98940f0e2546406f04f94"
+    ],
+    [
+      2,
+      "play Y7",
+      "7c4f1686869b61b2b355b588233a00a5b090ff42ce60a86be17b6cb9fe2e46be"
+    ],
+    [
+      1,
+      "play Y4",
+      "8a5362daaa4001366728a0090fe89695bedc2ad7d214bf8ef151c5b4732e1411"
+    ],
+    [
+      0,
+      "play W B",
+      "fd3441ad1a8c0180a190663aac630a0c3edbaba1273b9de254f64a75201be9f5"
+    ],
+    [
+      3,
+      "draw",
+      "0476037e5446e637899583f595f9d2649a007333bc166446382e225c659bbb98"
+    ],
+    [
+      3,
+      "play BD2",
+      "754e5e241e161f35af315a2100327b876fdb6fe8c0fe782c9089fb14e9fbf0a4"
+    ],
+    [
+      1,
+      "play RD2",
+      "a4dfac17e901ebdbe8e504fd9b0f1b9061bc49e4cb659bc4a47c8cdf6bf1e5c2"
+    ],
+    [
+      3,
+      "draw",
+      "8363d1114c69d5d3af1f8772195f62f9a19354a90ea1a9085b9dfe78933f6979"
+    ],
+    [
+      2,
+      "play R6",
+      "8e514621635d127245fb56ce1ee13c7fe432616b198167d03d6a3800d1baf773"
+    ],
+    [
+      1,
+      "play R3",
+      "66a866c7ac658507aa3f440498605d7be6fe8402b85a80b2d6afd418a5bdcad6"
+    ],
+    [
+      0,
+      "play R8",
+      "9952e060878de9df99ec13293c0fa9f42994db09453e19c1410b31158106e846"
+    ],
+    [
+      3,
+      "play Y8",
+      "b7150709a7f8b313d6a78b246daf11ff29893d739ef04caa374f6ad0dfa09364"
+    ],
+    [
+      2,
+      "draw",
+      "f3481791c08c848960252b14807537f4fcc4f79d0aad626f1ce8c49d81d460c1"
+    ],
+    [
+      2,
+      "play YD2",
+      "3b141d1a68e355b1ad2807b7b5c25141cfc4ab49d9f25be1072a44ddf8ab7923"
+    ],
+    [
+      0,
+      "play GD2",
+      "8d35e3de0337d671ef47a2b411a5c39a74c249c6998ce016295f354d23b7f4cd"
+    ],
+    [
+      2,
+      "play G0",
+      "d48d278de2c75e1a6a5fbb8c0694da6a0038dc6f3ced46cd5a298af192613a9b"
+    ],
+    [
+      1,
+      "play G2",
+      "621f5d29676d17d15ff76b2e16c6f8cfc099d14b2e7d50ed32860fea1e08488c"
+    ],
+    [
+      0,
+      "play G7",
+      "b31bc297f0bf91e54e78b6853ae375a386d205435e547f00d27baf53a64ed271"
+    ],
+    [
+      3,
+      "play G4",
+      "e3be4ae4f7811ee4fe3cc0c02dea9ce4ad0edbb9bddc7850919278abc8253cdd"
+    ],
+    [
+      2,
+      "play GS",
+      "8470ecd5ef155de5b65b828be8a4ce5256f96a604d846fb0ee920c92af86755a"
+    ],
+    [
+      0,
+      "play GR",
+      "0feff5fdb4898b9f638e2962fe25e765a2b8dde37e54bd3a6041621c48c6221f"
+    ],
+    [
+      1,
+      "play G3",
+      "6e05868e8816abdd86d1a51ec0d7e256492b1139b56d5284dacad99d2476f86b"
+    ],
+    [
+      2,
+      "draw",
+      "c4b8661363b01b2cc2c436e1c2ebfb964babd4d33220cdc9b0bd0cfa2c55ae87"
+    ],
+    [
+      3,
+      "play G5",
+      "7e06681f08033345ca6aa78c1ecf09c84afa8c0559adaac99af85a38f9c0cea5"
+    ],
+    [
+      0,
+      "play W B",
+      "31f0512d0bdf453f1d36fdfa177e53445b39c1e255533358031f84d9f4845f17"
+    ],
+    [
+      1,
+      "play B3",
+      "0acee8306b8d57cd561ed52b31050cf9ae0483ba27fb71ad37780c1c329e2981"
+    ],
+    [
+      2,
+      "play B0",
+      "131445edb8e73b7b57fe2f4232ee51360d3ea63cb0fafefb1fbb6de37ebed1c0"
+    ],
+    [
+      3,
+      "play B4",
+      "879953266c37fdad2ddc14bccb2c4e084357d1a87777d7b941c00805f60408c7"
+    ],
+    [
+      0,
+      "play BR",
+      "d8bb39d951efca02ab7e7e573a0bdeb0d463d1a81155c8517e6c98c932ae1bfb"
+    ],
+    [
+      3,
+      "draw",
+      "3b45e5fd60d8e08261a978162c579834e56efcd175626de0d1aaf340ed411c5f"
+    ],
+    [
+      2,
+      "play B7",
+      "88ede2b51a3b876afdfc82f53afb7900326a1915adcd5e2290c81ebe9c532000"
+    ],
+    [
+      1,
+      "draw",
+      "1615780ec6ddb4594aba2ea46a2f67dfd175d2e1b4331932940c905638a340a5"
+    ],
+    [
+      0,
+      "play WD4 B",
+      "a5fb8e8ba6d000fe4f499834c45785dc34c13b26d83f64b74447e72cb9168817"
+    ],
+    [
+      3,
+      "challenge",
+      "5c3f5b3378b0cf7b7f6b38afb775bb3b1cc8234267e11749e7030c0a768ee5b9"
+    ],
+    [
+      2,
+      "draw",
+      "293c66ddeca69ed5e6e1fc189e242c2531728d9c210cdb703b48c21d627f7c5b"
+    ],
+    [
+      1,
+      "draw",
+      "c65ae43a33c652dd21850f10679d6aa711d76e5f44d6d1272f573232a519412f"
+    ],
+    [
+      0,
+      "draw",
+      "dffdb2ed6ec89720e63f8fdacc10fd505a080df5893a723c919d917643587a81"
+    ],
+    [
+      0,
+      "play B9",
+      "16c3412a38af6019445b7d0b1be0529d144acb386ec4f384212f2e8e116599c3"
+    ],
+    [
+      3,
+      "play BS",
+      "025e0f51ca57c1fdd9a2d0df0f5f284652bd65378dadb10f459ad5ed0072a20d"
+    ],
+    [
+      1,
+      "draw",
+      "f3d05cd5cfcf65309953b8fb3594323955e0438c6b5c13f9835ecfb51e8cdf42"
+    ],
+    [
+      0,
+      "play RS",
+      "8eb37d2e90998da2e398f11f42210334b9c67469633e16e1f91dac50f0eecd14"
+    ]
+  ],
+  "checkpoints": {
+    "5": {
+      "state": {
+        "current": 3,
+        "direction": -1,
+        "phase": "play",
+        "top": {
+          "card": "RR",
+          "color": "R"
+        },
+        "challenge": null
+      },
+      "log": {
+        "move": "play RR"
+      },
+      "waiting_on": [
+        3
+      ]
+    },
+    "6": {
+      "state": {
+        "current": 3,
+        "direction": -1,
+        "phase": "play",
+        "top": {
+          "card": "RR",
+          "color": "R"
+        },
+        "challenge": null
+      },
+      "log": {
+        "move": "draw"
+      },
+      "waiting_on": [
+        3
+      ]
+    },
+    "7": {
+      "state": {
+        "current": 2,
+        "direction": -1,
+        "phase": "play",
+        "top": {
+          "card": "RR",
+          "color": "R"
+        },
+        "challenge": null
+      },
+      "log": {
+        "move": "end"
+      },
+      "waiting_on": [
+        2
+      ]
+    },
+    "16": {
+      "state": {
+        "current": 1,
+        "direction": -1,
+        "phase": "challenge",
+        "top": {
+          "card": "WD4",
+          "color": "B"
+        },
+        "challenge": {
+          "by": 1,
+          "of": 2,
+          "card": "WD4",
+          "prevColor": "B"
+        }
+      },
+      "log": {
+        "move": "play WD4 B"
+      },
+      "waiting_on": [
+        1
+      ]
+    },
+    "17": {
+      "state": {
+        "current": 0,
+        "direction": -1,
+        "phase": "play",
+        "top": {
+          "card": "WD4",
+          "color": "B"
+        },
+        "challenge": null
+      },
+      "log": {
+        "move": "challenge"
+      },
+      "waiting_on": [
+        0
+      ]
+    }
+  },
+  "expect": {
+    "outcome": {
+      "winners": [
+        0
+      ],
+      "text": "1号位出完手牌"
+    },
+    "waiting_on": [],
+    "state": {
+      "phase": "over",
+      "winner": 0
+    }
+  }
+}

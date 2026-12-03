@@ -1,0 +1,171 @@
+{
+  "kind": "chess",
+  "seed": 7,
+  "options": {},
+  "initial_digest": "1b30313d4e138153380d3d38670708dfab82dd21189f51a5b800982dbdba1108",
+  "steps": [
+    [
+      0,
+      "e4",
+      "f0d72f8e253d84ce34a31a7a3a1408ec119a35a7500096589fa0727b612833c6"
+    ],
+    [
+      1,
+      "a6",
+      "e5f2274975cb13729240269dfc87587fea838636cc3d8bdf8b400af3b6ef33d1"
+    ],
+    [
+      0,
+      "e5",
+      "14afabf33af0f8209f9c05016811731ffce442861a27f61e7dc54b8f925f41d7"
+    ],
+    [
+      1,
+      "d5",
+      "5ae51e50eba4a1bb2d48df10202776b0ea089aef0309435179a0e7c69b3cde1b"
+    ],
+    [
+      0,
+      "exd6",
+      "aea988ea2d69c00c53ff8fbef88923294dd04f7ed00b6c9beaf2259f646313e5"
+    ],
+    [
+      1,
+      "cxd6",
+      "9b798ace99d9588edd242e1975cd7bf932184e2f23764a59e39a9008a00ac476"
+    ],
+    [
+      0,
+      "Nf3",
+      "c8309be282ffbf88da08f385e6371f0202e34548c646af8681e6cf15ea2853ef"
+    ],
+    [
+      1,
+      "Nc6",
+      "3c0ab60ec61f3a28aa0e5c4fbdee855bfee7652f3d2d32dfa7ed2c648e10a164"
+    ],
+    [
+      0,
+      "Be2",
+      "68899cc45936f3ad1ebdbff1812555d8a8950460ba944d463cee4d947deeb614"
+    ],
+    [
+      1,
+      "Nf6",
+      "c8704a2cbe04e7bf21fb238bedad10711fac06d2dddbff8a11768ddc54b94491"
+    ],
+    [
+      0,
+      "O-O",
+      "3d6f63426f90b744316b7801e155d3f3a3858d66cb5ab19fe9bf2eed08e9f6c0"
+    ],
+    [
+      1,
+      "Nb8",
+      "00b65352baf3d6d1440f60de339a9555c4729b582c59010e33a3e7b0f31596c1"
+    ],
+    [
+      0,
+      "Nh4",
+      "a7f85b96e88b073111b52cebd0c08cb4f5203695a77c8cb3acfd9554934c088e"
+    ],
+    [
+      1,
+      "Nc6",
+      "cc4e0583bccc911ae46c3e41f2832954d42fdf4db9dc779958cd4dae46d97df4"
+    ],
+    [
+      0,
+      "Nf3",
+      "1023c0b2846cdc3d3e8f31550aad3269d1304299f756a2ce06029eaf6e6e7696"
+    ],
+    [
+      1,
+      "Nb8",
+      "e89c44f45c64d8568c6c5dc239e27c6d93cf5007da640405956edeb719933a51"
+    ],
+    [
+      0,
+      "Nh4",
+      "e2a9db67f41adb931a986bfee49bc8626798d8c1391883eec34da4082c44f291"
+    ],
+    [
+      1,
+      "Nc6",
+      "ba0ab42d5495c3c643cc3137f0fb93d2a755335949c86677f60c8734cf9a7f72"
+    ],
+    [
+      0,
+      "Nf3",
+      "587031fe6d6c2c9fd6f9790f3eae073080ca4ac288ae7ee46802f8bd35e1a85d"
+    ]
+  ],
+  "checkpoints": {
+    "5": {
+      "state": {
+        "last": {
+          "from": 28,
+          "to": 19,
+          "uci": "e5d6",
+          "san": "exd6"
+        },
+        "castling": "KQkq",
+        "captured": {
+          "w": "p",
+          "b": ""
+        }
+      },
+      "waiting_on": [
+        1
+      ]
+    },
+    "11": {
+      "state": {
+        "last": {
+          "from": 60,
+          "to": 62,
+          "uci": "e1g1",
+          "san": "O-O"
+        },
+        "castling": "kq",
+        "captured": {
+          "w": "p",
+          "b": "P"
+        }
+      },
+      "waiting_on": [
+        1
+      ]
+    },
+    "19": {
+      "state": {
+        "last": {
+          "from": 39,
+          "to": 45,
+          "uci": "h4f3",
+          "san": "Nf3"
+        },
+        "castling": "kq",
+        "captured": {
+          "w": "p",
+          "b": "P"
+        }
+      },
+      "waiting_on": []
+    }
+  },
+  "expect": {
+    "waiting_on": [],
+    "outcome": {
+      "winners": [],
+      "text": "三次重复"
+    },
+    "state": {
+      "result": {
+        "winner": "draw",
+        "text": "三次重复"
+      },
+      "plies": 19
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "model": "gpt-image-2.5",
+  "endpoint_note": "internal image service (URL and credential intentionally omitted)",
+  "generated": "2026-11-24",
+  "size_requested": "1024x1024",
+  "delivered": "800x800 optimized PNG (full-resolution originals kept off-repo)",
+  "images": [
+    {
+      "file": "card-aeroplane.png",
+      "role": "lobby cover",
+      "prompt": "日系数字插画，方形 1:1 游戏封面。清新浅冰蓝色调：一张淡色木桌上摆着飞行棋盘，棋盘为浅蓝与柔粉配色，四角有可爱的停机坪，几架圆润粉嫩的迷你小飞机棋子停在轨道与停机坪上。桌旁散落着星星形亮片与柔和光斑，背景是干净的浅冰蓝与奶油白渐变。低饱和冰蓝配柔粉，细腻纸面颗粒，柔和分层阴影与清晰轮廓光，干净明亮，氛围可爱治愈。主体集中在画面中部，四周留出裁切余量。画面中不要任何人物或角色，不要文字、数字、字母、品牌、商标、水印，不要可识别的现有游戏角色，不要写实照片风格。"
+    },
+    {
+      "file": "board-aeroplane.png",
+      "role": "in-match board background",
+      "prompt": "以参考图为准的飞行棋棋盘改色图。最重要的要求：**严格、逐个保留参考图里每一个格子和四个圆角停机坪的位置、数量、大小、形状与排列，格子一个都不能移动、增加、删除或改变顺序**，保持完全相同的俯视正对平面视角与对称结构。只做视觉风格与配色替换：格子填充改为低饱和的浅冰蓝、柔粉、奶油白、淡紫等马卡龙色，描边改为纤细的白色或淡蓝色，停机坪用柔和的粉/蓝/紫/奶白区分；背景改为淡冰蓝渐变，并在格子之外的空白处点缀少量云朵、小星星与柔光光斑。画面干净明亮，线条利落，边缘清晰。不要任何人物或角色，不要文字、数字、字母、品牌、商标、水印，不要改变棋盘拓扑，不要写实照片风格，不要 3D 透视。",
+      "method": "image edit with reference",
+      "shared_with_other_host": true,
+      "note": "character-free; identical asset is safe for both hosts"
+    }
+  ],
+  "revision": "2026-11-24-b: board regenerated from the real grid reference to fix cell alignment",
+  "board_method": "gpt-image-2.5 /images/edits with the actual interactive SVG board as reference",
+  "board_reference": "clean 2757x2757 capture of the live aeroplane SVG grid (52 loop cells, 24 runway cells, 4 hangars; pieces and decorations hidden), generated locally from the shipped board.js; original kept off-repo at ~/workspace/gamehub-image-output/aeroplane-20261124/original-board-grid.png"
+}

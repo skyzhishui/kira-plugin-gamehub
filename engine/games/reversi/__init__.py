@@ -38,7 +38,8 @@ from .rules import (
     initial_cells,
     legal_moves,
 )
-from ..common import color_of, seat_of
+
+from ..common import color_of, seat_of, validate_board
 
 # 一次翻掉至少这么多子记为「大翻」（通知/关键手信号口径，纯规则）。
 BIG_FLIP = 5
@@ -116,7 +117,7 @@ def _corner_owner(cells: list[int], size: int, color: int) -> str:
 
 
 def reversi_ranked_moves(state: dict[str, Any], seat: Seat) -> list[dict[str, Any]]:
-    """单层贪心：位置权重 + 翻子数 + 确定性微扰；无合法点返回空列表。"""
+    """Rank one-ply moves by position, flips and deterministic jitter."""
     size = int(state.get("size") or SIZE)
     cells = _cells_of(state)
     if len(cells) != size * size:
@@ -319,8 +320,8 @@ def key_events(
     变化且落点此前为空，才把本手的大翻/pass/角位/吃光计入；重复判定同一
     局面（``before == state``）或手数未推进时不会重复报 key。连续两手各自
     让对手 pass 仍是两次新事件（每手 moves 递增、last 不同）。``before=None``
-    退化为现状诊断（离线/兼容用途）。``seat`` 不参与本函数判断：执色由
-    ``state.toPlay``/``last`` 的实际棋子颜色决定。
+    退化为现状诊断（离线/兼容用途）。The mover's color comes from the
+    board and turn state, not from the optional ``seat`` argument.
     """
     flags: dict[str, Any] = {name: False for name in KEY_EVENT_NAMES}
     flags["key"] = False
@@ -405,6 +406,7 @@ class Reversi(GameModule):
     )
     move_help = move_help()
     supports_turn_driver = True
+    supports_levels = True
 
     def create(self, ctx: CreateContext) -> dict[str, Any]:
         return {
@@ -416,25 +418,24 @@ class Reversi(GameModule):
             "over": False,
         }
 
-    def validate_state(self, state: dict[str, Any]) -> str:
-        """Shape probe for persisted snapshots (not a rules check)."""
-        if not isinstance(state, dict):
-            return "state 不是对象"
-        size = state.get("size")
-        if type(size) is not int or size < 1:
-            return "state.size 非法"
-        cells = state.get("cells")
-        if not isinstance(cells, list) or len(cells) != size * size:
-            return "state.cells 长度不符"
-        if not all(type(value) is int and value in (0, 1, 2) for value in cells):
-            return "state.cells 取值非法"
-        if state.get("toPlay") not in (1, 2):
-            return "state.toPlay 非法"
-        if type(state.get("moves")) is not int:
-            return "state.moves 非法"
-        flipped = state.get("flipped")
-        if flipped is not None and not isinstance(flipped, list):
+    def validate_state(self, state: Any) -> str:
+        if problem := validate_board(state, expected_size=SIZE):
+            return problem
+        if state.get("flipped") is not None and not isinstance(state["flipped"], list):
             return "state.flipped 非法"
+        if "over" in state and type(state["over"]) is not bool:
+            # over 是终局开关：任意 truthy 垃圾值会把活跃局伪造成终局。
+            return "state.over 非法"
+        last = state.get("last")
+        if last is not None and (
+            type(last) is not int or not 0 <= last < len(state["cells"])
+        ):
+            return "state.last 非法"
+        passed = state.get("passed")
+        if passed is not None and (
+            type(passed) is not int or passed not in (1, 2)
+        ):
+            return "state.passed 非法"
         return ""
 
     def apply(self, state: dict[str, Any], seat: Seat, move: str) -> MoveResult:

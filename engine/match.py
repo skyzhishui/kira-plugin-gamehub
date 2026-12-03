@@ -15,12 +15,19 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import re
+import sys
+from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 from typing import Any
 
 from . import games
 from .games.doudizhu.cards import parse_cards
-from .types import GameModule, MoveResultErr, Outcome, Seat, SeatKind
+from .types import DAMAGED_RESULT, GameModule, MoveResultErr, Outcome, Seat, SeatKind
+
+logger = logging.getLogger(__name__)
 
 MAX_CHAT_LENGTH = 280
 MAX_NAME_LENGTH = 40
@@ -37,273 +44,58 @@ SOURCE_WEBUI = "webui"
 # 陪练座位默认显示名（可配置；同一局多个陪练时第二位起加序号）。
 DEFAULT_PRACTICE_NAME = "小白"
 
-# Engine-layer logger: standalone stdlib logger (the engine must stay importable
-# without the host). Bad persisted snapshots are logged, never silently accepted.
-logger = logging.getLogger(__name__)
-
-# Status boundary: invalid resigned seats become a terminal marker rather than
-# indexing player names or reviving a finished match as active.
-_RESIGNED_BAD = object()
-
-# Canonical persisted marker for "somebody resigned, but the recorded seat was
-# corrupt". It is an int so it survives the DB integer column and a reload, and
-# it is out of range so ``status_of`` keeps treating the match as terminal.
-# ``-2`` is used (not ``-1``): SQLite happily stores negative ints, and a
-# smaller sentinel keeps it out of every ``0 <= seat < len(seats)`` test.
 RESIGNED_INVALID: Seat = -2
-
-# Status derivation runs on every view/broadcast; a corrupt row must not flood
-# the log with one warning per read. Keys are bounded (ids of bad rows only).
-_warned_status_keys: set[str] = set()
-
-# Sentinel for ``_log_resign_seat``: distinguishes "not a resign entry" from a
-# resign entry whose persisted seat is ``None``/garbage (which must fail closed).
-_NO_RESIGN = object()
+_warned_status_keys: set[tuple[str, str]] = set()
 
 
-def _warn_status_once(
-    key: str, message: str, *args: Any, exc_info: bool = False
-) -> None:
-    """Warn about a corrupt snapshot once per key, not once per read."""
+def _warn_status_once(match_id: str, reason: str, *, exc_info: bool = False) -> None:
+    key = (match_id, reason)
     if key in _warned_status_keys:
         return
     if len(_warned_status_keys) >= 256:
         _warned_status_keys.clear()
     _warned_status_keys.add(key)
-    logger.warning(message, *args, exc_info=exc_info)
-
-
-def _module_or_none(kind: str) -> GameModule | None:
-    """Resolve a game module without raising (unknown/unregistered kind).
-
-    ``get`` is the canonical entry point; unknown kinds raise ``KeyError`` there,
-    so the lookup is wrapped. Test doubles that only expose part of the registry
-    API therefore keep working, and a removed/renamed game degrades to a
-    terminal status instead of a 500 on every read.
-    """
-    try:
-        return games.get(kind)
-    except Exception:  # noqa: BLE001 - unknown kind -> terminal status
-        return None
-
-
-def _probe_module(
-    module: GameModule, seats: list[SeatInfo], state: Any, match_id: Any
-) -> str:
-    """Probe a persisted snapshot against its game module; "" = accepted.
-
-    Two independent checks, both minimal shape only:
-
-    - seat count must fit the module's declared ``players`` range (a truncated
-      or padded seat list would silently change which seat owns a token);
-    - the module's optional ``validate_state`` hook must accept the state.
-
-    Returns a short reason string for the caller to raise; a raising probe is
-    treated as a rejection (never allowed to escape as a 500).
-    """
-    players = getattr(module, "players", None)
-    minimum = int(getattr(players, "min", 0) or 0)
-    maximum = int(getattr(players, "max", 0) or 0)
-    if maximum >= minimum and not (minimum <= len(seats) <= maximum):
-        return (
-            f"persisted match seat count {len(seats)} not in "
-            f"{minimum}-{maximum} for {module.kind}"
-        )
-    try:
-        problem = module.validate_state(state)
-    except Exception:  # noqa: BLE001 - probe must never escape as a 500
-        logger.warning(
-            "对局 %s 的 state 形状探测失败，按坏行拒绝",
-            match_id,
-            exc_info=True,
-        )
-        return "persisted match state probe failed"
-    return str(problem or "")
-
-
-def _clean_resigned(value: Any, seat_count: int) -> Seat | None:
-    """Validate a persisted ``resigned`` value at the status boundary.
-
-    Returns the seat index when it is a real seat, ``None`` when the match is
-    not resigned, and the ``_RESIGNED_BAD`` sentinel when the value is garbage
-    (wrong type or out of range). Callers must not treat ``_RESIGNED_BAD`` as
-    "not resigned": reviving a match whose row says it was resigned would
-    resurrect it as active, so it is resolved to a safe terminal outcome
-    instead of ``None``.
-    """
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        return _RESIGNED_BAD
-    if isinstance(value, int):
-        if 0 <= value < seat_count:
-            return value
-        return _RESIGNED_BAD
-    # A numeric string is what a loose column reader can hand over; only an
-    # exact integer spelling is accepted (never floats / free text).
-    if isinstance(value, str) and value.strip().lstrip("+-").isdigit():
-        try:
-            seat = int(value.strip())
-        except (TypeError, ValueError):  # pragma: no cover - guarded by isdigit
-            return _RESIGNED_BAD
-        return seat if 0 <= seat < seat_count else _RESIGNED_BAD
-    return _RESIGNED_BAD
-
-
-def _persisted_int(value: Any, field: str) -> int:
-    """Read a persisted integer field, normalising failures to ``ValueError``.
-
-    ``from_dict`` rejects a bad row with ``ValueError``; that is the contract
-    the store relies on. A bare ``int(...)`` on persisted data escapes with
-    ``TypeError`` for ``None``/containers, so every numeric conversion goes
-    through here. Only *conversion* is guarded: an integer spelling in a string
-    (``"5"``) stays accepted for legacy rows, while malformed values reject the
-    whole row instead of silently falling back to a default (which would shift
-    log/chat seat indices or timestamps). Log/chat call sites pass
-    ``x.get(key, 0)``, so a missing key keeps its legacy default while an
-    explicit ``null`` fails closed; header call sites keep their historical
-    ``or 0`` / ``or 1`` normalisation.
-    """
-    try:
-        return int(value)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"persisted match {field} is not an integer") from exc
-
-
-def _log_resign_seat(entry: Any) -> Any:
-    """Seat recorded by a ``resign`` log entry; ``_NO_RESIGN`` for other entries.
-
-    The seat is returned unvalidated: a resign entry whose seat is garbage
-    (including ``None``) must still be *found* by the backward scan so the match
-    stays terminal instead of being skipped as if no resignation was logged.
-    Range checking is the caller's job.
-    """
-    if not isinstance(entry, LogEntry):
-        return _NO_RESIGN
-    if str(entry.move or "") != "resign":
-        return _NO_RESIGN
-    return entry.seat
-
-
-def _resignation(match: Match) -> tuple[Seat | None, bool]:
-    """Resolve a match's resignation to ``(seat, unresolvable)``.
-
-    - ``(None, False)``: the match was not resigned.
-    - ``(seat, False)``: a real seat resigned.
-    - ``(None, True)``: the snapshot says resigned but no valid seat can be
-      resolved (legacy rows where the column was lost, or garbage values).
-
-    The explicit ``resigned`` field wins when it names a real seat. Otherwise
-    (``None`` or a garbage value such as an out-of-range index) the log is the
-    fallback — a usable log entry is preferred over giving up. Only when nothing
-    usable is found is the match reported as unresolvable, which ``status_of``
-    turns into a safe terminal outcome: reviving it as active would resurrect a
-    finished game.
-
-    The log is scanned **backwards** for the last ``resign`` entry, not just
-    the tail. ``apply_match_action`` refuses a resign on a terminal match, so a
-    fresh snapshot never has entries after a resignation; but a legacy/hand-
-    repaired row can, and a tail-only check would then read it as active.
-    Scanning for the newest resign entry is also the correct precedence if a
-    corrupt row ever holds several (the last one ends the match). A found entry
-    whose seat is not a real seat index stays ``unresolvable`` (fail closed)
-    rather than being skipped to an older entry.
-    """
-    cleaned = _clean_resigned(match.resigned, len(match.seats))
-    if cleaned is not None and cleaned is not _RESIGNED_BAD:
-        return cleaned, False
-    says_resigned = cleaned is _RESIGNED_BAD
-    for entry in reversed(match.log):
-        seat = _log_resign_seat(entry)
-        if seat is _NO_RESIGN:
-            continue
-        if isinstance(seat, int) and not isinstance(seat, bool) and 0 <= seat < len(match.seats):
-            return seat, False
-        return None, True
-    return (None, True) if says_resigned else (None, False)
-
-
-def _resign_outcome(match: Match, mod: GameModule, seat: Seat) -> Outcome:
-    """Outcome of a resignation (game-aware, so team semantics are right).
-
-    Three cases, distinguished by *how* the module's optional
-    ``outcome_for_resign`` hook is provided:
-
-    - **Game override** (``type(mod).outcome_for_resign`` is not the inherited
-      ``GameModule`` default): the game owns faction semantics (doudizhu:
-      landlord vs two farmers) and a returned ``Outcome`` is used as-is.
-    - **Inherited default** (modules such as the two-seat turn games): the
-      generic rule "everyone but the resigner wins" is correct for a zero-sum
-      two-player game and is kept unchanged.
-    - **Hook failure** (an override raising, returning ``None``, or returning a
-      non-``Outcome``): the verdict is unknown, so no seat may be declared a
-      winner. Returning the generic rule here would hand doudizhu's *teammate*
-      a false win, which is exactly the bug P1-4 fixed. The result is therefore
-      a terminal outcome with ``winners=[]`` — the same safe shape
-      ``status_of`` uses for other underivable results — never a guessed
-      winner.
-    """
-    declared = getattr(type(mod), "outcome_for_resign", None)
-    if declared is None:
-        # Duck-typed test/extension module: only an instance hook counts as an
-        # override; no hook at all keeps the generic two-seat rule.
-        inherited = not callable(getattr(mod, "outcome_for_resign", None))
-    else:
-        inherited = declared is GameModule.outcome_for_resign
-    if inherited:
-        winners = [i for i in range(len(match.seats)) if i != seat]
-        return Outcome(winners=winners, text="认输")
-    try:
-        outcome = mod.outcome_for_resign(match.state, seat)
-    except Exception:  # noqa: BLE001 - a bad hook must not 500 the status read
-        _warn_status_once(
-            f"resign:{match.id}:{seat}",
-            "对局 %s 的认输裁决失败，按终局无胜者处理",
-            match.id,
-            exc_info=True,
-        )
-        return Outcome(winners=[], text="认输")
-    if isinstance(outcome, Outcome):
-        return outcome
-    if outcome is not None:
-        _warn_status_once(
-            f"resign:{match.id}:{seat}",
-            "对局 %s 的认输裁决返回了非法结果（%r），按终局无胜者处理",
-            match.id,
-            outcome,
-        )
-        return Outcome(winners=[], text="认输")
-    # An override that returns ``None`` did not judge the hand: the verdict is
-    # unknown, so the fail-closed no-winner shape applies (not the generic rule,
-    # which could still declare a teammate a winner).
-    _warn_status_once(
-        f"resign:{match.id}:{seat}",
-        "对局 %s 的认输裁决没有给出结果，按终局无胜者处理",
-        match.id,
-    )
-    return Outcome(winners=[], text="认输")
+    logger.warning("对局 %s %s，按终局处理", match_id, reason, exc_info=exc_info)
 
 
 def _host_module(name: str) -> Any | None:
-    """Resolve an optional host-layer module that lives beside ``engine``.
-
-    The engine is importable both as top-level ``engine`` (standalone tests)
-    and as ``<plugin>.engine`` (KiraAI host packaging), so the module is
-    looked up both as a sibling of the package and as a top-level module.
-    Returns ``None`` when the host layer is absent; errors raised *inside*
-    an existing host module still propagate.
-    """
+    """Find a plugin sibling in packaged or standalone engine imports."""
     parent = (__package__ or "").rpartition(".")[0]
-    candidates = [f"{parent}.{name}"] if parent else []
-    candidates.append(name)
+    candidates = (f"{parent}.{name}", name) if parent else (name,)
     for candidate in candidates:
-        try:
-            if importlib.util.find_spec(candidate) is None:
-                continue
-        except (ImportError, ValueError):
-            continue
-        return importlib.import_module(candidate)
+        if candidate in sys.modules:
+            return sys.modules[candidate]
+        if importlib.util.find_spec(candidate) is not None:
+            return importlib.import_module(candidate)
     return None
+
+
+def _module_or_none(kind: str) -> GameModule | None:
+    try:
+        return games.get(kind)
+    except KeyError:
+        return None
+
+
+def _probe_module(module: GameModule, seat_count: int, state: dict, match_id: str) -> None:
+    if not module.players.min <= seat_count <= module.players.max:
+        raise ValueError("快照座位数不符")
+    try:
+        problem = module.validate_state(state)
+    except Exception as exc:
+        _warn_status_once(match_id, "快照形状校验失败", exc_info=True)
+        raise ValueError("快照形状校验失败") from exc
+    if problem:
+        raise ValueError(problem)
+
+
+def _table_mode_options(
+    options: dict[str, Any], *, strict: bool, seats: list[SeatInfo] | None = None,
+) -> dict[str, Any]:
+    modes = _host_module("modes")
+    if modes is None:
+        return options
+    return modes.normalize_mode_options(options, kind="doudizhu", seats=seats, strict=strict)
 
 
 @dataclass
@@ -328,6 +120,13 @@ class SeatInfo:
             "joined": self.joined,
             "plan": self.plan,
         }
+
+    def to_view(self, *, own_seat: bool) -> dict[str, Any]:
+        """Project this seat without exposing its plan to others."""
+        data = self.to_public()
+        if not own_seat:
+            del data["plan"]
+        return data
 
     def to_dict(self, *, with_token: bool = True) -> dict[str, Any]:
         data = self.to_public()
@@ -361,9 +160,7 @@ class MatchChat:
     text: str
     t: int
     at: int
-    # 发言归属："" = 座位本人；"host" = 宿主主 agent 代该座位发言（S4 代下）。
-    # 只由房间层在代下落子时设置（apply_match_action 的 say_by 参数），
-    # 客户端动作 dict 传不进来；前端据此把这类 say 归到宿主的教练位气泡。
+    # The room may attribute delegated play speech to the host.
     by: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -386,6 +183,9 @@ class Match:
     # ``modes.normalize_mode_options``）。随快照持久化；旧数据缺省为空 dict，
     # 读取时按座位构成回填（``modes.options_of``）。
     mode_options: dict[str, Any] = field(default_factory=dict)
+    # host-extension: nori stores a fixed group session id; KiraAI ignores it.
+    # Shared engine behavior must not depend on it.
+    group_session_id: str = ""
     # 只属于运行时的旁路字段，不参与 engine 状态；持久化时忽略
     plan: dict[str, Any] | None = None
 
@@ -403,100 +203,129 @@ class Match:
             "log": [e.to_dict() for e in self.log],
             "chat": [c.to_dict() for c in self.chat],
             "mode_options": dict(self.mode_options or {}),
+            "group_session_id": str(self.group_session_id or ""),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Match":
-        # Minimal shape validation of the persisted snapshot. Nothing is
-        # filtered or dropped: a malformed element would shift seat indices
-        # (and therefore token/actor ownership), so any bad element rejects
-        # the whole row and the store skips it.
-        raw_seats = data.get("seats")
-        if not isinstance(raw_seats, list) or not raw_seats:
-            raise ValueError("persisted match seats is not a non-empty list")
-        if not all(isinstance(s, dict) for s in raw_seats):
-            raise ValueError("persisted match seat is not an object")
-        seats = [
-            SeatInfo(
-                kind=s.get("kind", "human"),
-                name=str(s.get("name") or ""),
-                token=str(s.get("token") or ""),
-                joined=bool(s.get("joined")),
-                plan=s.get("plan"),
-                actor=str(s.get("actor") or ""),
-                session_id=str(s.get("session_id") or ""),
-                source=str(s.get("source") or ""),
-            )
-            for s in raw_seats
-        ]
-        raw_log = data.get("log")
-        if raw_log is not None and not isinstance(raw_log, list):
-            raise ValueError("persisted match log is not a list")
-        if raw_log is not None and not all(isinstance(e, dict) for e in raw_log):
-            raise ValueError("persisted match log entry is not an object")
-        log = [
-            LogEntry(
-                _persisted_int(e.get("seat", 0), "log seat"),
-                str(e.get("move", "")),
-                _persisted_int(e.get("t", 0), "log t"),
-                list(e["cards"]) if isinstance(e.get("cards"), list) else None,
-            )
-            for e in raw_log or []
-        ]
-        raw_chat = data.get("chat")
-        if raw_chat is not None and not isinstance(raw_chat, list):
-            raise ValueError("persisted match chat is not a list")
-        if raw_chat is not None and not all(isinstance(c, dict) for c in raw_chat):
-            raise ValueError("persisted match chat entry is not an object")
-        chat = [
-            MatchChat(
-                _persisted_int(c.get("seat", 0), "chat seat"),
-                str(c.get("text", "")),
-                _persisted_int(c.get("t", 0), "chat t"),
-                _persisted_int(c.get("at", 0), "chat at"),
-                str(c.get("by") or ""),
-            )
-            for c in raw_chat or []
-        ]
+        kind, match_id = data.get("kind"), data.get("id")
+        if not isinstance(kind, str) or not kind.strip() or not match_id:
+            raise ValueError("快照缺少对局 ID 或游戏类型")
+        match_id = str(match_id)
+        module = _module_or_none(kind)
+        raw_seats = _snapshot_rows(data.get("seats"), "seats")
+        if not raw_seats or any(
+            seat.get("kind", "human") not in ("human", "ai", "bot") for seat in raw_seats
+        ):
+            raise ValueError("快照座位类型不符")
         state = data.get("state")
         if not isinstance(state, dict):
-            raise ValueError("persisted match state is not an object")
-        module = _module_or_none(str(data.get("kind") or ""))
+            raise ValueError("state 不是对象")
         if module is not None:
-            problem = _probe_module(module, seats, state, data.get("id"))
-            if problem:
-                raise ValueError(problem)
-        resigned = _clean_resigned(data.get("resigned"), len(seats))
-        if resigned is _RESIGNED_BAD:
-            # Do not drop the value to ``None``: that would revive a resigned
-            # match as active. Normalise it to a canonical out-of-range marker
-            # (an int, so it survives the DB integer column and a reload) and
-            # let ``status_of`` derive a safe terminal outcome from it.
-            already_marked = data.get("resigned") == RESIGNED_INVALID
-            if not already_marked:
-                logger.warning(
-                    "对局 %s 的 resigned 字段非法（%r），按终局安全处理",
-                    data.get("id"),
-                    data.get("resigned"),
+            _probe_module(module, len(raw_seats), state, match_id)
+        raw_log = _snapshot_rows(data.get("log"), "log", optional=True)
+        raw_chat = _snapshot_rows(data.get("chat"), "chat", optional=True)
+        raw_options = data.get("mode_options")
+        options = dict(raw_options) if isinstance(raw_options, dict) else {}
+        total = len(raw_seats)
+        match = cls(
+            id=match_id,
+            kind=kind,
+            created_at=_persisted_int(data.get("created_at", 0), "created_at"),
+            updated_at=_persisted_int(data.get("updated_at", 0), "updated_at"),
+            version=_persisted_int(data.get("version", 1), "version"),
+            seats=[
+                SeatInfo(
+                    kind=s.get("kind", "human"),
+                    name=str(s.get("name") or ""),
+                    token=str(s.get("token") or ""),
+                    joined=bool(s.get("joined")),
+                    plan=s.get("plan"),
+                    actor=str(s.get("actor") or ""),
+                    session_id=str(s.get("session_id") or ""),
+                    source=str(s.get("source") or ""),
                 )
-            resigned = RESIGNED_INVALID
-        return cls(
-            id=str(data["id"]),
-            kind=str(data["kind"]),
-            created_at=_persisted_int(data.get("created_at") or 0, "created_at"),
-            updated_at=_persisted_int(data.get("updated_at") or 0, "updated_at"),
-            version=_persisted_int(data.get("version") or 1, "version"),
-            seats=seats,
-            state=data.get("state"),
-            resigned=resigned,
-            log=log,
-            chat=chat,
-            mode_options=(
-                dict(data["mode_options"])
-                if isinstance(data.get("mode_options"), dict)
-                else {}
-            ),
+                for s in raw_seats
+            ],
+            state=state,
+            resigned=_resigned_seat(data.get("resigned"), total),
+            log=[
+                LogEntry(
+                    (_resign_log_seat(e.get("seat"), total) if str(e.get("move", "")) == "resign"
+                     else _snapshot_seat(e.get("seat", 0), total, "log")),
+                    str(e.get("move", "")),
+                    _persisted_int(e.get("t", 0), "log.t"),
+                    list(e["cards"]) if isinstance(e.get("cards"), list) else None,
+                )
+                for e in raw_log
+            ],
+            chat=[
+                MatchChat(
+                    _snapshot_seat(c.get("seat", 0), total, "chat"),
+                    str(c.get("text", "")),
+                    _persisted_int(c.get("t", 0), "chat.t"),
+                    _persisted_int(c.get("at", 0), "chat.at"),
+                    str(c.get("by") or ""),
+                )
+                for c in raw_chat
+            ],
+            mode_options=options,
+            group_session_id=str(data.get("group_session_id") or ""),
         )
+        resigned = _resignation(match)
+        if resigned == RESIGNED_INVALID and data.get("resigned") != RESIGNED_INVALID:
+            _warn_status_once(match_id, "的 resigned 座位非法")
+        if kind == "doudizhu":
+            options = _table_mode_options(options, strict=False, seats=match.seats)
+        return replace(match, resigned=resigned, mode_options=options)
+
+
+def _snapshot_rows(value: Any, field: str, *, optional: bool = False) -> list[dict]:
+    if optional and value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(row, dict) for row in value):
+        raise ValueError(f"快照 {field} 不是对象列表")
+    return value
+
+
+def _persisted_int(value: Any, field: str) -> int:
+    """Accept integers and legacy integer strings, not bools or lossy casts."""
+    if type(value) is int or (isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value.strip())):
+        return int(value)
+    raise ValueError(f"快照 {field} 不是整数")
+
+
+def _snapshot_seat(value: Any, total: int, field: str) -> int:
+    seat = _persisted_int(value, f"{field}.seat")
+    if not _seat_in_range(seat, total):
+        raise ValueError(f"快照 {field}.seat 越界")
+    return seat
+
+
+def _resigned_seat(value: Any, total: int) -> int | None:
+    if value is None:
+        return None
+    try:
+        return _snapshot_seat(value, total, "resigned")
+    except ValueError:
+        return RESIGNED_INVALID
+
+
+def _resign_log_seat(value: Any, total: int) -> int:
+    seat = _resigned_seat(value, total)
+    return RESIGNED_INVALID if seat is None else seat
+
+
+def _resignation(match: Match) -> Seat | None:
+    """Prefer the explicit seat, else the newest log entry, even if damaged."""
+    total = len(match.seats)
+    seat = _resigned_seat(match.resigned, total)
+    if _seat_in_range(seat, total):
+        return seat
+    for entry in reversed(match.log):
+        if isinstance(entry, LogEntry) and entry.move == "resign":
+            return _resign_log_seat(entry.seat, total)
+    return seat
 
 
 @dataclass
@@ -525,9 +354,10 @@ class NewMatchOptions:
     bot_name: str = ""
     # 陪练座位显示名（插件配置，默认「小白」）；多个陪练座位自动加序号。
     practice_name: str = ""
-    # ``False`` 时开局不连锁替 bot 座位走子（房间层按节奏自行调度）；
-    # 默认 ``True`` 保持引擎既有语义（纯函数/测试直接调用时的行为）。
+    # 是否在开局顺手 autoplay 规则 bot 座位（首手也走房间层节奏时传 False）。
     autoplay_bots: bool = True
+    # host-extension: copied to Match.group_session_id for nori.
+    group_session_id: str = ""
 
 
 @dataclass
@@ -634,6 +464,9 @@ def create_match(opts: NewMatchOptions) -> Match:
         )
     if any(s.kind == "bot" for s in opts.seats) and not _has_bot(mod):
         raise ValueError(f"{mod.name['zh']}没有 bot 座位。")
+    mode_options = dict(opts.mode_options or {})
+    if opts.kind == "doudizhu":
+        mode_options = _table_mode_options(mode_options, strict=True)
     seats = [
         SeatInfo(
             kind=s.kind,
@@ -664,78 +497,100 @@ def create_match(opts: NewMatchOptions) -> Match:
         version=1,
         seats=seats,
         state=state,
-        mode_options=dict(opts.mode_options or {}),
+        mode_options=mode_options,
+        group_session_id=str(opts.group_session_id or ""),
     )
     return autoplay(match, opts.now) if opts.autoplay_bots else match
 
 
+def _seat_in_range(seat: Any, total: int) -> bool:
+    """``resigned`` 座位是否落在合法区间（排除 bool / 非整数 / 越界）。"""
+    return isinstance(seat, int) and not isinstance(seat, bool) and 0 <= seat < total
+
+
+def _seats_in_range(seats: Any, total: int) -> bool:
+    """座位索引序列是否全部合法（非整数 / bool / 越界一律非法）。"""
+    if not isinstance(seats, (list, tuple)):
+        return False
+    return all(_seat_in_range(seat, total) for seat in seats)
+
+
+def _damaged_status(match: Match, reason: str, *, exc_info: bool = False) -> MatchStatus:
+    """A damaged match is terminal, without guessing a winner."""
+    _warn_status_once(match.id, reason, exc_info=exc_info)
+    return MatchStatus(
+        waiting_on=[],
+        outcome=Outcome(winners=[], text=DAMAGED_RESULT),
+        result_text=DAMAGED_RESULT,
+    )
+
+
+def _valid_outcome(outcome: Any, total: int) -> bool:
+    return (
+        isinstance(outcome, Outcome)
+        and isinstance(outcome.text, str)
+        and _seats_in_range(outcome.winners, total)
+    )
+
+
+def _resign_outcome(match: Match, mod: GameModule, seat: Seat) -> Outcome:
+    try:
+        hook = getattr(mod, "outcome_for_resign", None)
+        if not callable(hook) or getattr(hook, "__func__", None) is GameModule.outcome_for_resign:
+            if len(match.seats) == 2:
+                return Outcome(winners=[1 - seat], text="认输")
+        else:
+            outcome = hook(match.state, seat)
+            if _valid_outcome(outcome, len(match.seats)) and seat not in outcome.winners:
+                return outcome
+    except Exception:  # A failed faction hook must not award a guessed win.
+        _warn_status_once(match.id, "的认输裁决失败", exc_info=True)
+    else:
+        _warn_status_once(match.id, "的认输裁决无效")
+    return Outcome(winners=[], text="认输")
+
+
 def status_of(match: Match) -> MatchStatus:
+    """Derive status; unknown games and corrupt terminal evidence fail closed."""
     mod = _module_or_none(match.kind)
     if mod is None:
-        # Unknown/unregistered kind (removed game, legacy row): stay terminal
-        # instead of raising ``KeyError`` on every read.
-        _warn_status_once(
-            f"kind:{match.id}:{match.kind}",
-            "对局 %s 的游戏类型未知（%s），按终局处理",
-            match.id,
-            match.kind,
-        )
-        return MatchStatus(
-            waiting_on=[],
-            outcome=Outcome(winners=[], text="对局数据异常"),
-            result_text="对局数据异常（未知游戏）",
-        )
+        return _damaged_status(match, "的游戏类型未知")
     names = [s.name for s in match.seats]
-    seat, unresolvable = _resignation(match)
-    if seat is not None:
-        return MatchStatus(
-            waiting_on=[],
-            outcome=_resign_outcome(match, mod, seat),
-            result_text=f"{names[seat]} 认输",
-        )
-    if unresolvable:
-        # A row that says "resigned" but whose seat cannot be resolved must
-        # stay terminal: returning an active status here would resurrect the
-        # match and every later read would re-derive the same broken row.
-        _warn_status_once(
-            f"resigned:{match.id}:{match.resigned!r}",
-            "对局 %s 的认输座位无法解析（%r），按终局处理",
-            match.id,
-            match.resigned,
-        )
+    total = len(match.seats)
+    resigned = _resignation(match)
+    if resigned == RESIGNED_INVALID:
+        if match.resigned == RESIGNED_INVALID:
+            logger.debug("对局 %s 的 resigned 座位非法，按终局处理", match.id)
+        else:
+            _warn_status_once(match.id, "的认输座位无法解析")
         return MatchStatus(
             waiting_on=[],
             outcome=Outcome(winners=[], text="认输"),
             result_text="对局已认输（座位数据异常）",
         )
-    try:
-        outcome = mod.outcome(match.state)
-    except Exception:  # noqa: BLE001 - bad persisted state must not 500 forever
-        _warn_status_once(
-            f"outcome:{match.id}",
-            "对局 %s 的胜负无法派生，按终局处理",
-            match.id,
-        )
+    if resigned is not None:
         return MatchStatus(
             waiting_on=[],
-            outcome=Outcome(winners=[], text="对局数据异常"),
-            result_text="对局数据异常",
+            outcome=_resign_outcome(match, mod, resigned),
+            result_text=f"{names[resigned]} 认输",
         )
-    if outcome is None:
-        try:
+    try:
+        outcome = mod.outcome(match.state)
+        if outcome is None:
             waiting = mod.waiting_on(match.state)
-        except Exception:  # noqa: BLE001 - same boundary as outcome()
-            _warn_status_once(
-                f"waiting:{match.id}",
-                "对局 %s 的等待座位无法派生，按终局处理",
-                match.id,
-            )
-            return MatchStatus(
-                waiting_on=[],
-                outcome=Outcome(winners=[], text="对局数据异常"),
-                result_text="对局数据异常",
-            )
-        return MatchStatus(waiting_on=waiting, outcome=None, result_text=None)
+            if isinstance(waiting, (Mapping, str, bytes, bytearray)):
+                return _damaged_status(match, "waiting_on 席位非法")
+            waiting_on = list(waiting)
+    except Exception:  # noqa: BLE001 - 坏快照（合法 JSON 缺键）不炸读取路径
+        return _damaged_status(match, "状态派生失败（快照缺键/结构不符）", exc_info=True)
+    if outcome is None:
+        if not _seats_in_range(waiting_on, total):
+            return _damaged_status(match, "waiting_on 席位非法")
+        return MatchStatus(waiting_on=waiting_on, outcome=None, result_text=None)
+    if not _valid_outcome(outcome, total):
+        return _damaged_status(match, "胜负裁决无效")
+    if outcome.text == DAMAGED_RESULT:
+        return _damaged_status(match, "无法判定胜负")
     who = (
         f"{'、'.join(names[s] for s in outcome.winners)} 胜"
         if outcome.winners
@@ -789,6 +644,52 @@ def _log_cards(
     return list(cards) if isinstance(cards, list) else None
 
 
+def _varied_bot_move(match: Match, seat: Seat, best: str) -> str:
+    """level 难度下可复现的次优手；任何异常/坏结构都退回 ``best``。
+
+    ``ranked_moves`` 是**可选启发式钩子**（见 ``assistance.ranked_moves``），
+    其元素不保证带非空 ``move``。这里只隔离「难度排序」这一层：元素缺键、
+    返回非列表、ranked 自身抛异常，都保留规则 bot 的原最优手，不把异常漏给
+    ``autoplay``（引擎默认 ``autoplay_bots=True`` 入口没有房间层重试兜底）。
+    ``module.bot`` 与 ``apply`` 的故障不在此吞掉——它们分别在本函数之前/
+    之后由调用方（房间层有界重试 + 直接规则保底）负责。
+    """
+    try:
+        import hashlib
+
+        ranked_moves = getattr(_host_module("assistance"), "ranked_moves", None)
+        if not callable(ranked_moves):
+            return best
+        ranked = ranked_moves(match.kind, match.state, seat)
+        # 局面决定的可复现微变数：20%取次优。
+        entropy = int.from_bytes(
+            hashlib.sha256(f"{match.id}:{len(match.log)}:{seat}".encode()).digest()[:4],
+            "big",
+        )
+        if isinstance(ranked, list) and len(ranked) > 1 and entropy % 5 == 0:
+            top = ranked[0]
+            # A bounded ranking verifies variation against its own best move.
+            # Do not use that verification if the rule bot returned a different move.
+            if isinstance(top, dict) and "bound" in top and top.get("move") != best:
+                return best
+            alternatives = [
+                row for row in ranked[1:]
+                if not isinstance(row, dict)
+                or row.get("variation_ok", "bound" not in row) is True
+            ]
+            if not alternatives:
+                return best
+            pick = alternatives[entropy % min(2, len(alternatives))]
+            alt = pick.get("move") if isinstance(pick, dict) else None
+            if isinstance(alt, str) and alt:
+                return alt
+    except Exception:  # noqa: BLE001 - 只影响难度微变数，不吞规则/落子故障
+        logger.debug(
+            "对局 %s 难度扰动失败，保留规则 bot 原手", match.id, exc_info=True
+        )
+    return best
+
+
 def bot_move(match: Match, seat: Seat) -> str | None:
     """规则 bot 的一手（含 level 难度下可复现的微变数）。
 
@@ -801,26 +702,32 @@ def bot_move(match: Match, seat: Seat) -> str | None:
     move = mod.bot(match.state, seat)
     if not move:
         return None
-    if match.kind in ("gomoku", "reversi") and "level" in match.mode_options:
-        assistance = _host_module("assistance")
-        ranked_moves = getattr(assistance, "ranked_moves", None)
-        import hashlib
-
-        ranked = ranked_moves(match.kind, match.state, seat) if callable(ranked_moves) else []
-        # 局面决定的可复现微变数：20%取次优，兜底仍保留原最优bot。
-        entropy = int.from_bytes(
-            hashlib.sha256(f"{match.id}:{len(match.log)}:{seat}".encode()).digest()[:4],
-            "big",
-        )
-        if len(ranked) > 1 and entropy % 5 == 0:
-            move = ranked[1 + entropy % min(2, len(ranked) - 1)]["move"]
+    # Keep the rule bot authoritative even when a ranker overrides, fails, or
+    # omits a move. Chess's bot and ranker share one cached search result.
+    if getattr(mod, "supports_levels", False) and "level" in match.mode_options:
+        move = _varied_bot_move(match, seat, move)
     return move
+
+
+def _append_log(match: Match, entry: LogEntry) -> list[LogEntry]:
+    entries = [*match.log, entry]
+    # These games can exceed MAX_LOG. The log length is also the action index
+    # used for stale-turn checks, so it must keep increasing even in long games.
+    return entries if match.kind in ("doudizhu", "uno", "aeroplane", "chess") else entries[-MAX_LOG:]
+
+
+def _applied_log_move(mod: GameModule, move: str, log: str | None) -> str:
+    # UNO's outer log is public; only the canonical command of a successful
+    # action belongs here, never a raw submission or the card drawn from stock.
+    if mod.kind == "uno":
+        return mod.normalize_move(move)
+    return log or move
 
 
 def autoplay(match: Match, now: int) -> Match:
     """让 bot 座位连续走子，直到轮到人/AI 或终局；不 bump version。"""
-    mod = games.get(match.kind)
-    if not _has_bot(mod):
+    mod = _module_or_none(match.kind)
+    if mod is None or not _has_bot(mod):
         return match
     cur = match
     for _ in range(1000):
@@ -840,36 +747,26 @@ def autoplay(match: Match, now: int) -> Match:
             break
         entry = LogEntry(
             seat=seat,
-            move=result.log or move,
+            move=_applied_log_move(mod, move, result.log),
             t=now,
             cards=_log_cards(cur.kind, cur.state, result.state, seat, move),
         )
-        entries = [*cur.log, entry]
-        # 牌类 6 局可超过 500 个动作；授权以 len(log) 防迟到，不能饱和。
-        cur = replace(cur, state=result.state, log=entries if cur.kind == "doudizhu" else entries[-MAX_LOG:])
+        cur = replace(cur, state=result.state, log=_append_log(cur, entry))
     return cur
 
 
-def _append_chat(match: Match, seat: Seat, text: Any, now: int, at: int, by: str = "") -> Match:
+def _append_chat(match: Match, seat: Seat, text: Any, now: int, at: int, *, by: str = "") -> Match:
     """把一条聊天追加到快照（空文本忽略；超长截断；不 bump version）。"""
     clean = str(text or "").strip()[:MAX_CHAT_LENGTH]
     if not clean:
         return match
-    chat = [
-        *match.chat,
-        MatchChat(seat=seat, text=clean, t=now, at=at, by=str(by or "")[:32]),
-    ][-MAX_CHAT:]
+    chat = [*match.chat, MatchChat(seat=seat, text=clean, t=now, at=at, by=str(by or "")[:32])][-MAX_CHAT:]
     return replace(match, chat=chat)
 
 
 def apply_match_action(
-    match: Match,
-    seat: Seat,
-    action: dict[str, Any],
-    now: int,
-    *,
-    say_by: str = "",
-    autoplay_bots: bool = True,
+    match: Match, seat: Seat, action: dict[str, Any], now: int,
+    *, say_by: str = "", autoplay_bots: bool = True,
 ) -> MatchResult:
     """统一动作：move / resign / say / rename。
 
@@ -877,16 +774,18 @@ def apply_match_action(
     对局聊天（``MatchChat``），**不会产生第二次动作/版本推进**。落子失败
     时 ``say`` 绝不落库，避免「棋没下出去、话先说了」的竞态。
 
-    ``say_by`` 标记这条 say 的真实说话人（"" = 座位本人；"host" = 代下），
-    只对房间层开放的关键字参数：客户端动作 dict 里就算带上同名字段也不
-    生效，防止伪造「宿主代下」发言归属。
+    ``say_by`` is trusted room metadata for move-attached speech, never read
+    from the client action.
+
+    ``autoplay_bots=False`` 时不顺手驱动规则 bot 应手：房间层按
+    ``bot_move_delay`` 区间给规则陪练留出拟人化停顿后再自行步进。
     """
-    if not isinstance(seat, int) or seat < 0 or seat >= len(match.seats):
+    # 排除 bool（True 是 int 的子类）：与快照层 _seat_in_range 同口径，
+    # 否则 bool 座位的认输/落子会落库成快照层拒绝的形状（丢胜方归属）。
+    if not _seat_in_range(seat, len(match.seats)):
         return MatchActionErr("bad_seat", "没有这个座位")
 
     def bump(patch: dict[str, Any]) -> Match:
-        # ``dataclasses.replace`` keeps every existing field in sync: a new
-        # field can never be silently dropped from a hand-written list.
         return replace(match, updated_at=now, version=match.version + 1, **patch)
 
     kind = str(action.get("type") or "")
@@ -898,35 +797,28 @@ def apply_match_action(
         move = str(action.get("move") or "").strip()
         if not move:
             return MatchActionErr("empty_move", "没有写这步棋")
-        result = games.get(match.kind).apply(match.state, seat, move)
+        mod = games.get(match.kind)
+        result = mod.apply(match.state, seat, move)
         if isinstance(result, MoveResultErr):
             return MatchActionErr("illegal", result.error)
-        log = [
-            *match.log,
+        log = _append_log(
+            match,
             LogEntry(
                 seat=seat,
-                move=result.log or move,
+                move=_applied_log_move(mod, move, result.log),
                 t=now,
                 cards=_log_cards(match.kind, match.state, result.state, seat, move),
             ),
-        ]
-        if match.kind != "doudizhu":
-            log = log[-MAX_LOG:]
+        )
         moved = bump({"state": result.state, "log": log})
         # 原子 say：只有合法落子才追加；与落子共用同一个 version/updated_at。
         moved = _append_chat(moved, seat, action.get("say"), now, len(log), by=say_by)
-        # ``autoplay_bots=False`` 让房间层按节奏（1-2 秒）自行调度 bot 应手，
-        # 而不是在同一个请求里把 bot 的下一手瞬间补上。
         return MatchActionOk(autoplay(moved, now) if autoplay_bots else moved)
 
     if kind == "resign":
         if status.outcome is not None:
             return MatchActionErr("game_over", "对局已经结束")
-        log = [*match.log, LogEntry(seat=seat, move="resign", t=now)]
-        # Doudizhu keeps every move (authorisation relies on len(log)); the
-        # other games cap the log, same as their move path.
-        if match.kind != "doudizhu":
-            log = log[-MAX_LOG:]
+        log = _append_log(match, LogEntry(seat=seat, move="resign", t=now))
         return MatchActionOk(bump({"resigned": seat, "log": log}))
 
     if kind == "say":
@@ -942,8 +834,8 @@ def apply_match_action(
     if kind == "rename":
         target = action.get("seat")
         try:
-            target = seat if target is None else int(target)
-        except (TypeError, ValueError):
+            target = seat if target is None else _persisted_int(target, "rename seat")
+        except ValueError:
             return MatchActionErr("bad_seat", "没有这个座位")
         if not (0 <= target < len(match.seats)):
             return MatchActionErr("bad_seat", "没有这个座位")
@@ -990,39 +882,36 @@ def open_seat(match: Match, kind: SeatKind) -> Seat | None:
 def view_match(match: Match, viewer: Seat | None) -> dict[str, Any]:
     """一个座位（或观战 None）可见的视图：剥 state/token，插入 me/view/status/labels。"""
     mod = _module_or_none(match.kind)
+    if not _seat_in_range(viewer, len(match.seats)):
+        viewer = None
     status = status_of(match)
     # UI / SSE 规范模式选项（与 GET /mode 同源）；旧局按座位/kind 读时回填。
-    modes_module = _host_module("modes")
-    options_of = getattr(modes_module, "options_of", None)
-    mode_options = (
-        options_of(match)
-        if callable(options_of)
-        else dict(getattr(match, "mode_options", None) or {})
-    )
+    modes = _host_module("modes")
+    mode_options = modes.options_of(match) if modes is not None else {}
+    resigned = _resignation(match)
 
-    # Dou-dizhu's lobby summary exposes the configured hand count. Persisted
-    # state is validated minimally at deserialization, but this is still a
-    # read path: never index a missing key (a corrupt row must not 500 the view).
-    hands_options: dict[str, Any] = {}
-    if match.kind == "doudizhu" and isinstance(match.state, dict):
-        hands = match.state.get("hands")
-        if hands is not None:
-            hands_options = {"options": {"hands": str(hands)}}
     return {
         "id": match.id,
         "kind": match.kind,
+        "supports_levels": bool(getattr(mod, "supports_levels", False)),
         "created_at": match.created_at,
         "updated_at": match.updated_at,
         "version": match.version,
         "mode_options": mode_options,
-        **hands_options,
-        "seats": [s.to_public() for s in match.seats],
-        "resigned": _resignation(match)[0],
-        "log": [e.to_dict() for e in match.log],
+        **({"options": {"hands": str(match.state["hands"])}} if _doudizhu_options(match) else {}),
+        "seats": [s.to_view(own_seat=i == viewer) for i, s in enumerate(match.seats)],
+        "resigned": None if resigned == RESIGNED_INVALID else resigned,
+        "log": [
+            {**e.to_dict(), "seat": None}
+            if e.move == "resign" and not _seat_in_range(e.seat, len(match.seats))
+            else e.to_dict()
+            for e in match.log
+        ],
         "chat": [c.to_dict() for c in match.chat],
         "me": viewer,
-        # Unknown kind: no module view exists, but the read path must not 500.
-        "view": mod.view(match.state, viewer) if mod is not None else {},
+        # 引擎视图/座位标签渲染异常（如 state 缺键）时兜底为空视图；
+        # 这是读取路径的主要 500 来源，覆盖 game_state 之外的全部页面/WS 视图。
+        "view": _safe_view(mod, match, viewer) if mod is not None else {},
         "status": {
             "waitingOn": status.waiting_on,
             "outcome": (
@@ -1035,8 +924,43 @@ def view_match(match: Match, viewer: Seat | None) -> dict[str, Any]:
             ),
             "resultText": status.result_text,
         },
-        "labels": mod.seat_labels(match.state) if mod is not None else [],
+        "labels": _safe_labels(mod, match) if mod is not None else [],
     }
+
+
+def _doudizhu_options(match: Match) -> bool:
+    """斗地主对局且 state 可读时才渲染 ``hands``（坏快照不炸视图）。"""
+    return (
+        match.kind == "doudizhu"
+        and isinstance(match.state, dict)
+        and match.state.get("hands") is not None
+    )
+
+
+def _safe_view(mod: GameModule, match: Match, viewer: Seat | None) -> dict[str, Any]:
+    try:
+        return mod.view(match.state, viewer)
+    except Exception:  # noqa: BLE001 - 坏快照不炸读取路径
+        _warn_status_once(match.id, "视图渲染失败", exc_info=True)
+        return {}
+
+
+def _safe_labels(mod: GameModule, match: Match) -> list[str]:
+    try:
+        return mod.seat_labels(match.state)
+    except Exception:  # noqa: BLE001 - 坏快照不炸读取路径
+        return []
+
+
+def _safe_describe(
+    mod: GameModule, match: Match, seat: Seat, names: list[str]
+) -> str:
+    """坏快照（合法 JSON 但缺键/结构不符）时局面文本不抛，给占位说明。"""
+    try:
+        return mod.describe(match.state, seat, names)
+    except Exception:  # noqa: BLE001 - 坏快照不炸工具/恢复读取路径
+        _warn_status_once(match.id, "局面文本渲染失败（快照缺键/结构不符）", exc_info=True)
+        return "（对局快照损坏，无法渲染盘面；本局按终局处理，可重开一局。）"
 
 
 _KIND_EN: dict[str, str] = {"human": "human", "ai": "AI", "bot": "bot"}
@@ -1046,9 +970,11 @@ def describe_match(
     match: Match, seat: Seat, page_url: str | None = None
 ) -> str:
     """给 AI 的完整局面文本（英文，rain-go 原文风格）。"""
-    mod = games.get(match.kind)
-    labels = mod.seat_labels(match.state)
+    mod = _module_or_none(match.kind)
     status = status_of(match)
+    if mod is None:
+        return f"Game {match.id}\nGAME OVER: {status.result_text}."
+    labels = _safe_labels(mod, match)
     names = [s.name for s in match.seats]
     out = [
         f"Game {match.id} · {mod.name['en']} ({mod.name['zh']}) · {len(match.seats)} players"
@@ -1067,9 +993,7 @@ def describe_match(
     )
     rules = str(getattr(mod, "rules", "") or "").strip()
     if rules:
-        out.append("")
-        out.append("Rules:")
-        out.append(rules)
+        out.extend(["", "Rules:", rules])
     if status.result_text:
         out.append(f"GAME OVER: {status.result_text}.")
     elif seat in status.waiting_on:
@@ -1081,7 +1005,7 @@ def describe_match(
             f"Status: waiting for {', '.join(names[s] for s in status.waiting_on)}."
         )
     out.append("")
-    out.append(mod.describe(match.state, seat, names))
+    out.append(_safe_describe(mod, match, seat, names))
     recent = match.chat[-6:]
     if recent:
         out.append("")
@@ -1092,6 +1016,395 @@ def describe_match(
     return "\n".join(out)
 
 
+GROUP_VIEW_LIMIT = 12  # 群聊视图上限（只影响渲染，不改 Match.chat）
+GROUP_NAME_LIMIT = 40  # 外部发言人名称的渲染上限
+_GROUP_SYNTHETIC_MARKER = re.compile(
+    r"<\|[^<>|]{0,40}\|>"  # <|im_start|> 风格控制标记
+    r"|</?(?:system|user|assistant|tool|im_start|im_end|s)\b[^<>]{0,40}>"  # 伪造角色标签
+    r"|\[/?INST\]",  # Llama 风格指令标记
+    re.IGNORECASE,
+)
+
+
+def _clean_external(value: Any, limit: int) -> str:
+    """外部群聊字段归一：单行、折叠空白、中和明显的合成控制标记、有界。"""
+    text = "" if value is None else str(value)
+    text = _GROUP_SYNTHETIC_MARKER.sub("[filtered]", text)
+    # 控制字符（含换行/制表）统一折成空格，保证每条发言只占一行。
+    text = "".join(" " if (ch.isspace() or ord(ch) < 32) else ch for ch in text)
+    return " ".join(text.split())[: max(1, int(limit))]
+
+
+def _int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_mirror_of(item: dict[str, Any], chat: MatchChat) -> bool:
+    """群聊项是否为某条房间 ``MatchChat`` 的 game_agent 镜像（只认此类）。
+
+    必须同时满足：角色为 ``game_agent``、同文本；若项带 ``seat``/``at``
+    （落子序号，对应 ``MatchChat.at``）则必须一致，避免不同手的相同台词被误合并。
+    """
+    if str(item.get("role") or "") != "game_agent":
+        return False
+    seat = _int_or_none(item.get("seat"))
+    if seat is not None and seat != chat.seat:
+        return False
+    at = _int_or_none(item.get("at"))
+    if at is not None and at != chat.at:
+        return False
+    return _clean_external(item.get("text"), MAX_CHAT_LENGTH) == _clean_external(
+        chat.text, MAX_CHAT_LENGTH
+    )
+
+
+def _merged_recent_lines(
+    match: Match, names: list[str], seat: Seat, chat_limit: int, group_messages: Any
+) -> list[str]:
+    """合并「房间 chat 尾部」与「同局公开群聊」为渲染行（只读，不改 match）。
+
+    - 没有 ``group_messages`` 时只返回房间尾部（与原口径一致）；
+    - 群聊项按输入顺序（时间正序）保留；非 dict/空文本/同 ``id`` 重复直接丢弃；
+    - **只有** ``role == "game_agent"`` 的镜像项，且与房间某条 ``MatchChat``
+      同文本（并在带 ``seat``/``at`` 时同座位/同落子序号）时，才视为同一条
+      台词，只以房间行渲染一次；其它角色（玩家/主 agent 等）即使文本相同也
+      独立渲染并保留自己的发言人；
+    - 房间尾部中未被镜像覆盖的行追加在末尾，保证选中的房间行一定可见；
+    - Normalize external names/text with ``_clean_external``. Reserve room slots
+      first, then fill the remaining ``GROUP_VIEW_LIMIT`` with recent group lines.
+    """
+    if chat_limit <= 0:
+        return []
+    room_tail = list(match.chat[-chat_limit:])
+
+    def room_line(c: Any) -> str:
+        who = f"{names[c.seat]} (you)" if c.seat == seat else names[c.seat]
+        return f"- {who}: {c.text}"
+
+    if not group_messages:
+        return [room_line(c) for c in room_tail]
+
+    room_tail = room_tail[-GROUP_VIEW_LIMIT:]
+    used: set[int] = set()
+    seen_ids: set[str] = set()
+    lines: list[tuple[bool, str]] = []
+    group_count = 0
+    for item in group_messages:
+        if not isinstance(item, dict):
+            continue
+        text = _clean_external(item.get("text"), MAX_CHAT_LENGTH)
+        if not text:
+            continue
+        item_id = _clean_external(item.get("id"), 80)
+        if item_id:
+            if item_id in seen_ids:
+                continue
+            seen_ids.add(item_id)
+        if str(item.get("role") or "") == "game_agent":
+            mirrors = [i for i, c in enumerate(room_tail) if _is_mirror_of(item, c)]
+            if mirrors:
+                mirror = next((i for i in mirrors if i not in used), None)
+                if mirror is not None:
+                    used.add(mirror)
+                    lines.append((True, room_line(room_tail[mirror])))
+                continue
+        sender = _clean_external(item.get("sender"), GROUP_NAME_LIMIT) or "玩家"
+        lines.append((False, f"- {sender}: {text}"))
+        group_count += 1
+    for index, c in enumerate(room_tail):
+        if index not in used:
+            lines.append((True, room_line(c)))
+    excess = max(0, group_count + len(room_tail) - GROUP_VIEW_LIMIT)
+    rendered: list[str] = []
+    for is_room, line in lines:
+        if not is_room and excess:
+            excess -= 1
+        else:
+            rendered.append(line)
+    return rendered
+
+
+def _view_fields(view: dict, fields: str) -> dict:
+    return {key: deepcopy(view[key]) for key in fields.split()}
+
+
+def _same_view_value(a: Any, b: Any) -> bool:
+    # Ordinary Python equality accepts True as 1, including in nested fields.
+    if type(a) is not type(b):
+        return False
+    if type(a) is list:
+        return len(a) == len(b) and all(_same_view_value(x, y) for x, y in zip(a, b))
+    if type(a) is dict:
+        return a.keys() == b.keys() and all(_same_view_value(a[k], b[k]) for k in a)
+    return a == b
+
+
+def _check_view_fields(view: dict, derived: dict, fields: str) -> None:
+    if any(not _same_view_value(view[key], derived[key]) for key in fields.split()):
+        raise ValueError("inconsistent game view")
+
+
+def _card_counts(view: dict, total: int, maximum: int) -> list[int]:
+    counts = view["counts"]
+    if (type(counts) is not list or len(counts) != total
+            or any(type(n) is not int or not 0 <= n <= maximum for n in counts)):
+        raise ValueError("invalid card counts")
+    return counts
+
+
+def _uno_view_state(view: dict, seat: Seat) -> dict:
+    from .games.uno.cards import COLORS, is_card, matches
+    from .games.uno.rules import _valid_discard
+
+    state = _view_fields(view, "phase players current direction top pendingDraw winner challenge lastMove drawn")
+    players = state["players"]
+    if (type(players) is not int or not 2 <= players <= 4 or seat >= players
+            or not _seats_in_range([state["current"]], players)
+            or state["phase"] not in ("play", "challenge", "over")
+            or type(state["direction"]) is not int or state["direction"] not in (-1, 1)
+            or (players == 2 and state["direction"] != 1)
+            or type(state["pendingDraw"]) is not int or state["pendingDraw"] != 0
+            or (state["lastMove"] is not None and type(state["lastMove"]) is not str)):
+        raise ValueError("invalid UNO view")
+    counts = _card_counts(view, players, 108)
+    hand, discard = deepcopy(view["hand"]), deepcopy(view["discardTop"])
+    if (type(hand) is not list or not all(is_card(card) for card in hand)
+            or type(discard) is not list or not 1 <= len(discard) <= 8
+            or not all(_valid_discard(card) for card in discard)
+            or not _valid_discard(state["top"]) or discard[-1] != state["top"]
+            or sum(counts) + len(discard) > 108):
+        raise ValueError("invalid UNO cards")
+    drawn, challenge, winner = state["drawn"], state["challenge"], state["winner"]
+    if drawn is not None and (
+        state["phase"] != "play" or state["current"] != seat or type(drawn) is not dict
+        or not _same_view_value(drawn.get("seat"), seat) or not is_card(drawn["card"])
+        or not matches(drawn["card"], state["top"]) or drawn.keys() != {"seat", "card"}
+    ):
+        raise ValueError("invalid UNO draw")
+    if state["phase"] == "challenge":
+        if (type(challenge) is not dict or challenge.keys() != {"by", "of", "card", "prevColor"}
+                or not _seats_in_range([challenge["by"], challenge["of"]], players)
+                or challenge["by"] != state["current"]
+                or (challenge["of"] + state["direction"]) % players != challenge["by"]
+                or challenge["card"] != "WD4" or state["top"]["card"] != "WD4"
+                or challenge["prevColor"] not in COLORS or len(discard) < 2
+                or challenge["prevColor"] != discard[-2]["color"]):
+            raise ValueError("invalid UNO challenge")
+    elif challenge is not None:
+        raise ValueError("unexpected UNO challenge")
+    if (winner is not None and (state["phase"] != "over" or not _seats_in_range([winner], players)
+                                or winner != state["current"])):
+        raise ValueError("invalid UNO winner")
+    if [i for i, count in enumerate(counts) if count == 0] != ([] if winner is None else [winner]):
+        raise ValueError("invalid UNO winner counts")
+    hands = [[None] * n for n in counts]
+    hands[seat] = hand
+    state.update(_view_seat=seat, seed=None, rng=None, deck=None, discard=discard, hands=hands)
+    return state
+
+
+def _doudizhu_view_state(view: dict, seat: Seat, mod: GameModule) -> dict:
+    from .games.doudizhu import is_card
+    from .games.doudizhu.cards import combo_name, interpretations
+
+    def play(raw: dict) -> dict:
+        item = _view_fields(raw, "seat cards combo n")
+        cards, combo = item["cards"], item["combo"]
+        if cards is None and combo is None:
+            item["name"] = "不要"
+        elif (type(cards) is list and 1 <= len(cards) <= 20 and all(is_card(c) for c in cards)
+              and len(set(cards)) == len(cards)
+              and any(_same_view_value(combo, c) for c in interpretations(cards))):
+            # The authority strips the presentation name, even for the trick.
+            item["name"] = combo_name(combo)
+        else:
+            raise ValueError("invalid public play")
+        return item
+
+    state = _view_fields(view, "phase handNo hands firstBidder redeals bid bidder bids landlord bombs scores results")
+    if type(state["bids"]) is not list or type(state["results"]) is not list:
+        raise ValueError("invalid Dou Dizhu round history")
+    # Bids are rendered verbatim by describe(). Keep only the public fields.
+    state["bids"] = [_view_fields(bid, "seat bid") for bid in state["bids"]]
+    state["results"] = [
+        _view_fields(result, "hand landlord winner landlordWon bid bombs spring antiSpring score deltas")
+        for result in state["results"]
+    ]
+    counts = _card_counts(view, 3, 20)
+    hand, bottom = deepcopy(view["hand"]), deepcopy(view["bottom"])
+    recent, trick = view["recent"], view["trick"]
+    if (type(hand) is not list or len(hand) != counts[seat] or not all(is_card(c) for c in hand)
+            or len(set(hand)) != len(hand)
+            or type(recent) is not list or len(recent) > 8 or any(type(p) is not dict for p in recent)
+            or type(state["bombs"]) is not int or not 0 <= state["bombs"] <= 14):
+        raise ValueError("invalid Dou Dizhu cards/history")
+    if state["phase"] == "bid":
+        if bottom is not None or trick is not None or recent:
+            raise ValueError("unexpected Dou Dizhu play in bidding")
+    elif (type(bottom) is not list or len(bottom) != 3 or not all(is_card(c) for c in bottom)
+          or len(set(bottom)) != len(bottom)):
+        raise ValueError("invalid Dou Dizhu bottom")
+    turn = view["turn"]
+    if (state["phase"] == "over") != (turn is None):
+        raise ValueError("invalid Dou Dizhu turn")
+    plays = [play(p) for p in recent]
+    state.update(turn=turn, bottom=bottom, trick=None if trick is None else play(trick), plays=plays)
+    cards = [[None] * n for n in counts]
+    cards[seat] = hand
+    # Check the existing state vocabulary without substituting fake card IDs.
+    if mod.validate_state(dict(state, turn=0 if turn is None else turn,
+                               bottom=bottom or [], cards=[hand, [], []], rng=0,
+                               passes=0, playsBy=[0, 0, 0])):
+        raise ValueError("invalid Dou Dizhu state")
+    if (state["hands"] not in (1, 3, 6) or not 1 <= state["handNo"] <= state["hands"]
+            or any(p["n"] < 0 for p in plays)):
+        raise ValueError("invalid Dou Dizhu history")
+    for result in state["results"]:
+        if (not _seats_in_range([result["landlord"], result["winner"]], 3)
+                or any(type(result[key]) is not int for key in ("hand", "bid", "bombs", "score"))
+                or any(type(result[key]) is not bool for key in ("landlordWon", "spring", "antiSpring"))
+                or type(result["deltas"]) is not list or len(result["deltas"]) != 3
+                or any(type(delta) is not int for delta in result["deltas"])):
+            raise ValueError("invalid Dou Dizhu result")
+    state.update(cards=cards, rng=None, _view_seat=seat)
+    return state
+
+
+def _chess_view_state(view: dict, mod: GameModule) -> dict:
+    from .games.chess.rules import chess_from_fen, fen_of, legal_moves, rep_key, to_pos
+
+    board = view["board"]
+    if type(board) is not str:
+        raise ValueError("invalid chess board")
+    state = _view_fields(view, "turn castling ep halfmove plies captured")
+    state.update(fullmove=view["moveNumber"], history=[""])
+    if len(board) == 64 and "/" not in board:
+        # The current authority's board field is the flat 64-square board;
+        # a FEN-valued board is also accepted when its metadata agrees.
+        state["board"] = board
+    else:
+        fen_state = chess_from_fen(board)
+        state["board"] = fen_state["board"]
+        if board != fen_of(state):
+            raise ValueError("inconsistent FEN")
+    for key in ("last", "result"):
+        # An explicit null is the same as an omitted key: only a dict can be
+        # projected. Some projections send `last: null` on the opening position.
+        if view.get(key) is not None:
+            state[key] = _view_fields(view[key], "uci san from to" if key == "last" else "winner text")
+    if (not _same_view_value(view["over"], "result" in state)
+            or (state["plies"] > 0 and "last" not in state)
+            or mod.validate_state(state)):
+        raise ValueError("invalid chess position")
+    if "fen" in view and not _same_view_value(view["fen"], fen_of(state)):
+        raise ValueError("inconsistent FEN")
+    pos = to_pos(state)
+    # Prior repetitions are never sent; retain the authoritative result if
+    # already over, and only the current repetition key for move validation.
+    state["history"] = [rep_key(pos, legal_moves(pos))]
+    return state
+
+
+def state_from_public_view(kind_or_module: str | GameModule, view: dict, seat: int) -> Any | None:
+    """Rebuild a detached, seat-scoped position from an authoritative game view.
+
+    This is not a resumable match snapshot. UNO and Dou Dizhu reserve ``None``
+    slots for unknown cards and validate (but do not enact) moves. Aeroplane
+    likewise accepts a legal roll without rolling unknown RNG. Chess has no
+    historical repetition keys. Callers must submit moves to the authority.
+    """
+    try:
+        kind = kind_or_module if isinstance(kind_or_module, str) else kind_or_module.kind
+        mod = games.get(kind)
+        if (type(view) is not dict or view.get("kind", kind) != kind
+                or type(seat) is not int or not 0 <= seat < mod.players.max):
+            return None
+        you = seat + 1 if kind in ("gomoku", "reversi") else ("wb"[seat] if kind == "chess" else seat)
+        if not _same_view_value(view["you"], you):
+            return None
+        if kind in ("gomoku", "reversi"):
+            state = _view_fields(view, "size cells toPlay moves")
+            if "last" in view and view["last"] is not None:
+                state["last"] = view["last"]
+            if state["moves"] and "last" not in state:
+                return None
+            if kind == "gomoku":
+                if view.get("winLine") is not None:
+                    state["winLine"] = deepcopy(view["winLine"])
+                if "full" in view:
+                    state["full"] = view["full"]
+                checks = ""
+            else:
+                state.update(_view_fields(view, "flipped over"))
+                if "passed" in view:
+                    state["passed"] = view["passed"]
+                if any(type(n) is not int or not 0 <= n < 64 for n in state["flipped"]):
+                    return None
+                checks = "legal" if seat in mod.waiting_on(state) or not _same_view_value(view["legal"], {}) else ""
+            if mod.validate_state(state):
+                return None
+            if kind == "gomoku":
+                from .games.gomoku import _five_through
+
+                last = state.get("last")
+                cells = state["cells"]
+                if last is not None and cells[last] != 3 - state["toPlay"]:
+                    return None
+                line = _five_through(cells, state["size"], last, cells[last]) if last is not None else None
+                if line != state.get("winLine") or bool(state.get("full")) != (line is None and all(cells)):
+                    return None
+        elif kind == "chess":
+            state = _chess_view_state(view, mod)
+            checks = "check checkSquare material legal"
+        elif kind == "aeroplane":
+            state = _view_fields(view, "takeoff colours toMove phase roll rollBy sixes turn winner events prev last")
+            state["planes"] = [[p["progress"] for p in player["planes"]] for player in view["players"]]
+            if seat >= len(state["colours"]) or mod.validate_state(dict(state, rng=0)):
+                return None
+            state["rng"] = None
+            checks = "players"
+            if ((state["phase"] == "choose" and seat == state["toMove"])
+                    or not _same_view_value(view["choices"], [])):
+                checks += " choices"
+        elif kind == "doudizhu":
+            state = _doudizhu_view_state(view, seat, mod)
+            checks = "counts legalBids canPass myTurn multiplier"
+            # Compare projected plays without their engine-only presentation names.
+            derived = mod.view(state, seat)
+            if type(view["latest"]) is not list or len(view["latest"]) != 3:
+                return None
+            for supplied, expected in zip(view["latest"], derived["latest"]):
+                if supplied is not None:
+                    supplied = _view_fields(supplied, "seat cards combo n")
+                if expected is not None:
+                    expected = _view_fields(expected, "seat cards combo n")
+                if not _same_view_value(supplied, expected):
+                    return None
+            if type(view["hints"]) is not list or len(view["hints"]) != len(derived["hints"]):
+                return None
+            for supplied, expected in zip(view["hints"], derived["hints"]):
+                fields = "move cards combo"
+                if not _same_view_value(_view_fields(supplied, fields), _view_fields(expected, fields)):
+                    return None
+            _check_view_fields(view, derived, checks)
+            return state
+        elif kind == "uno":
+            state = _uno_view_state(view, seat)
+            checks = "counts legal myTurn"
+        else:
+            return None
+        if checks:
+            _check_view_fields(view, mod.view(state, seat), checks)
+        return state
+    except Exception:  # Untrusted/malformed payloads use the caller's fallback.
+        return None
+
+
 def agent_view_text(
     match: Match,
     seat: Seat,
@@ -1100,40 +1413,33 @@ def agent_view_text(
     plan_review: bool = False,
     chat_limit: int = 3,
     threat_analysis: bool = True,
+    group_messages: Any = None,
     include_rules: bool = True,
     include_move_syntax: bool = True,
     include_instructions: bool = True,
 ) -> str:
     """``game_agent`` 的整盘 user prompt（不含旧 ``MOVE:`` 文本协议）。
 
-    输出结构固定为：规则 → 当前局面/最近聊天 → 计划/游戏策略 → 威胁分析
-    → Bot 前三候选（``assistance.recommendation_text``，仅高级档/代打座位）。
+    输出结构固定为：规则 → 当前局面/最近聊天 → 计划/游戏策略 → 威胁分析。
     规则来自 ``mod.rules``，坐标说明来自 ``mod.move_help``；棋盘只在
     「当前局面」块由 ``mod.describe`` 输出一次，身份/座位/状态行保持原有
     口径，不会出现两套规则文本漂移。计划块内先注入有效 ``plan_text``，
     再注入游戏模块的 ``plan_prompt`` 动态策略；没有 plan 时不伪造
     ``Current plan``，只显示动态策略（若模块提供）。
 
-    ``threat_analysis=False`` 时完全不调用游戏模块的威胁摘要（也不调用
-    assistance 等级判定）；模块没有 ``threat_summary`` 时同样直接跳过，
-    因此未来没有该能力的游戏不会报错。``threat_analysis=True`` 时棋类
-    仍受该局等级约束（beginner 关闭、代打人类座位强制开启）。
+    ``threat_analysis=False`` 时完全不调用游戏模块的威胁摘要；模块没有
+    ``threat_summary`` 时也直接跳过，因此未来没有该能力的游戏不会报错。
 
-    Default output stays complete (rules / move format / seat identity and
-    turn instructions), so existing callers keep their behaviour.
-    ``game_agent`` moves the stable items into the per-match prefix and passes
-    the matching flags as ``False`` explicitly, leaving the dynamic snapshot
-    with the current position, public chat, plan and threat only. This avoids
-    repeating rule/format/identity/speech instructions within one request.
-    ``include_instructions=False`` also drops the seat identity line, the
-    ``YOUR TURN`` play/speech instruction and the doudizhu table-talk block;
-    only ``Status: YOUR TURN.`` remains as the action-right fact. Seat labels
-    (landlord/farmer) are dynamic sides and remain in the current snapshot's
-    Seats/position block.
+    The include flags let callers move stable rules, move syntax and player
+    instructions into a reusable prefix while keeping dynamic seat labels,
+    turn status, the position and public chat in the snapshot.
+    A non-positive ``chat_limit`` omits both room and group chat.
     """
-    mod = games.get(match.kind)
-    labels = mod.seat_labels(match.state)
+    mod = _module_or_none(match.kind)
     status = status_of(match)
+    if mod is None:
+        return f"Game {match.id}\nCurrent position:\nGAME OVER: {status.result_text}."
+    labels = _safe_labels(mod, match)
     names = [s.name for s in match.seats]
     out = [
         f"Game {match.id} · {mod.name['en']} ({mod.name['zh']}) · "
@@ -1153,6 +1459,40 @@ def agent_view_text(
             for i, s in enumerate(match.seats)
         )
     )
+    assistance = None
+
+    def analysis_allowed() -> bool:
+        nonlocal assistance
+        assistance = _host_module("assistance")
+        analysis_enabled = getattr(assistance, "analysis_enabled", None)
+        return threat_analysis and (not getattr(mod, "supports_levels", False)
+                                    or not callable(analysis_enabled) or analysis_enabled(match, seat))
+
+    def recommendation() -> str:
+        recommendation_text = getattr(assistance, "recommendation_text", None)
+        if seat in status.waiting_on and callable(recommendation_text):
+            try:
+                return recommendation_text(match, seat)
+            except Exception:  # Optional assistance must not prevent rendering a position.
+                logger.debug("对局 %s 候选招法渲染失败", match.id, exc_info=True)
+        return ""
+
+    return _render_agent_view(
+        out, mod, match.state, seat, names, status, kind=match.kind,
+        describe=lambda: _safe_describe(mod, match, seat, names),
+        recent=lambda: _merged_recent_lines(match, names, seat, chat_limit, group_messages),
+        plan_text=plan_text, plan_review=plan_review,
+        analysis_allowed=analysis_allowed, recommendation=recommendation,
+        include_rules=include_rules, include_move_syntax=include_move_syntax,
+        include_instructions=include_instructions,
+    )
+
+
+def _render_agent_view(
+    out, mod, state, seat, names, status, *, kind: str, describe, recent, plan_text, plan_review,
+    analysis_allowed, recommendation, include_rules, include_move_syntax, include_instructions,
+    status_text=None,
+) -> str:
     rules = str(getattr(mod, "rules", "") or "").strip()
     if rules and include_rules:
         out.append("")
@@ -1163,7 +1503,10 @@ def agent_view_text(
         out.append(f"Move syntax: {move_help}.")
     out.append("")
     out.append("Current position:")
-    if status.result_text:
+    if status_text is not None:
+        if status_text:
+            out.append(status_text)
+    elif status.result_text:
         out.append(f"GAME OVER: {status.result_text}.")
     elif seat in status.waiting_on:
         if include_instructions:
@@ -1173,23 +1516,16 @@ def agent_view_text(
                 "reply; do not reply with text only."
             )
         else:
-            # Action right only: speech/play instructions live in the stable
-            # prefix, never in the per-turn snapshot.
             out.append("Status: YOUR TURN.")
     else:
         out.append(
             f"Status: waiting for {', '.join(names[s] for s in status.waiting_on)}."
         )
-    description = mod.describe(match.state, seat, names)
+    description = describe()
     if not include_instructions:
-        # The snapshot must carry the position only. Some modules embed a
-        # speech constraint in their private-hand label; the stable prefix
-        # already owns that boundary, so drop the parenthetical here.
-        description = description.replace(
-            " (do not repeat in table speech)", ""
-        )
+        description = description.replace(" (do not repeat in table speech)", "")
     out.append(description)
-    if match.kind == "doudizhu" and include_instructions:
+    if include_instructions and games.hides_private_hand(kind):
         # 牌类有隐藏信息：规则里“只能聊公开动作/张数”容易被读成“不要
         # 说话”。这里给一条正向许可，配合系统 prompt 的同轮短话要求，
         # 让模型知道可以聊公开信息与气氛，只是不能报私牌。
@@ -1199,13 +1535,11 @@ def agent_view_text(
             "the mood in one or two short lines; never reveal your private "
             "hand or strategy."
         )
-    recent = match.chat[-chat_limit:] if chat_limit > 0 else []
-    if recent:
+    recent_lines = recent()
+    if recent_lines:
         out.append("")
         out.append("Recent messages:")
-        for c in recent:
-            who = f"{names[c.seat]} (you)" if c.seat == seat else names[c.seat]
-            out.append(f"- {who}: {c.text}")
+        out.extend(recent_lines)
     plan_lines: list[str] = []
     if plan_text:
         review = "（局面可能已变化，必要时可调整，但仍优先执行计划）" if plan_review else ""
@@ -1217,7 +1551,7 @@ def agent_view_text(
     plan_fn = getattr(mod, "plan_prompt", None)
     if callable(plan_fn):
         try:
-            strategy = str(plan_fn(match.state, seat) or "").strip()
+            strategy = str(plan_fn(state, seat) or "").strip()
         except Exception:
             strategy = ""
         if strategy:
@@ -1225,19 +1559,12 @@ def agent_view_text(
     if plan_lines:
         out.append("")
         out.extend(plan_lines)
-    assistance = _host_module("assistance")
-    analysis_enabled = getattr(assistance, "analysis_enabled", None)
-    recommendation_text = getattr(assistance, "recommendation_text", None)
-    if match.kind in ("gomoku", "reversi") and callable(analysis_enabled):
-        # ``threat_analysis=False`` is a hard opt-out: the level only *adds*
-        # analysis, it can never override an explicit request to skip it.
-        threat_analysis = threat_analysis and bool(analysis_enabled(match, seat))
-    if threat_analysis:
+    if analysis_allowed():
         summary_fn = getattr(mod, "threat_summary", None)
         threat_text = ""
         if callable(summary_fn):
             try:
-                threat_text = str(summary_fn(match.state, seat) or "").strip()
+                threat_text = str(summary_fn(state, seat) or "").strip()
             except Exception:
                 threat_text = ""
         if threat_text:
@@ -1247,9 +1574,123 @@ def agent_view_text(
                 "informational, it cannot override the plan):"
             )
             out.append(threat_text)
-    recommendation = (
-        recommendation_text(match, seat) if callable(recommendation_text) else ""
-    )
-    if recommendation:
-        out.extend(["", recommendation])
+    candidate_text = recommendation()
+    if candidate_text:
+        out.extend(["", candidate_text])
     return "\n".join(out)
+
+
+def _describe_closed_projection(mod: GameModule, state: Any, names: list[str]) -> str:
+    """Show a final position when the game state itself has no result."""
+    if mod.kind == "chess":
+        from .games.chess import _board_text
+        from .games.chess.rules import fen_of
+
+        return f"FEN: {fen_of(state)}\n\n{_board_text(state['board'])}"
+    if mod.kind == "gomoku":
+        from .games.gomoku import board_text
+
+        return board_text(state)
+    if mod.kind == "reversi":
+        from .games.reversi import board_text
+
+        return board_text(state)
+    return mod.describe(state, None, names)
+
+
+def agent_view_text_from_view(
+    kind_or_module: str | GameModule,
+    view: dict,
+    seat: int,
+    *,
+    names: list[str],
+    labels: list[str] | None = None,
+    status_text: str | None = None,
+    plan_text: str = "",
+    chat_lines: Sequence[str] | None = None,
+    chat_limit: int = 3,
+    assistance_text: str | None = None,
+    threat_analysis: bool = True,
+    include_rules: bool = True,
+    include_move_syntax: bool = True,
+    include_instructions: bool = True,
+) -> str | None:
+    """Render a trusted seat projection; malformed inputs return ``None``.
+
+    ``names`` and optional ``labels`` are in seat order. ``chat_lines`` are
+    already formatted, public, oldest first; default is no chat. A non-None
+    ``status_text`` replaces the derived status line verbatim. For out-of-band
+    results such as resignation, pass a line starting with ``GAME OVER:``.
+    ``assistance_text=None`` computes the same top-three candidates as local
+    delegation for this seat; ``""`` disables candidates. Candidates are only
+    shown on this seat's active turn. No reconstructed state is persisted.
+    """
+    try:
+        state = state_from_public_view(kind_or_module, view, seat)
+        if state is None:
+            return None
+        kind = kind_or_module if isinstance(kind_or_module, str) else kind_or_module.kind
+        mod = games.get(kind)
+        game_labels = mod.seat_labels(state)
+        total = len(game_labels)
+        if len(names) != total or not all(type(name) is str for name in names):
+            return None
+        if labels is None:
+            labels = game_labels
+        if len(labels) != total or not all(type(label) is str for label in labels):
+            return None
+        waiting, result = mod.waiting_on(state), mod.outcome(state)
+        result_text = None
+        if result is not None:
+            who = f"{'、'.join(names[i] for i in result.winners)} 胜" if result.winners else "和局"
+            result_text = f"{who} · {result.text}"
+        terminal = result is not None or (status_text is not None and status_text.startswith("GAME OVER:"))
+        status = MatchStatus(waiting_on=[] if terminal else waiting, outcome=result, result_text=result_text)
+
+        def recommendation() -> str:
+            if seat not in status.waiting_on:
+                return ""
+            if assistance_text is not None:
+                return assistance_text
+            if not mod.supports_levels:
+                return ""
+            # Feed the existing policy a minimal in-memory match interface. The
+            # human is the delegate's seat, not necessarily seat zero.
+            try:
+                assistance = _host_module("assistance")
+                recommend = getattr(assistance, "recommendation_text", None)
+                if callable(recommend):
+                    delegated = SimpleNamespace(
+                        kind=kind, state=state,
+                        seats=[SimpleNamespace(kind="human" if i == seat else "bot") for i in range(total)],
+                        mode_options={"mode": "bot", "delegation": True},
+                    )
+                    return recommend(delegated, seat)
+            except Exception:
+                pass  # Optional advice must not block the position or log private payloads.
+            return ""
+
+        out = [f"Game online · {mod.name['en']} ({mod.name['zh']}) · {total} players"]
+        if include_instructions:
+            out.append(f"You are {names[seat]} in seat {seat} ({labels[seat]}).")
+        out.append("Seats: " + " · ".join(
+            f"{i} {name}" + (f" ({labels[i]})" if labels[i] else "") for i, name in enumerate(names)
+        ))
+
+        def describe() -> str:
+            if terminal and result is None:
+                return _describe_closed_projection(mod, state, names)
+            return mod.describe(state, seat, names)
+
+        return _render_agent_view(
+            out, mod, state, seat, names, status, kind=kind,
+            describe=describe,
+            recent=lambda: chat_lines[-chat_limit:] if chat_lines is not None and chat_limit > 0 else (),
+            plan_text=plan_text, plan_review=False,
+            analysis_allowed=lambda: threat_analysis and not terminal,
+            recommendation=recommendation, status_text=status_text,
+            include_rules=include_rules, include_move_syntax=include_move_syntax,
+            include_instructions=include_instructions,
+        )
+    except Exception:  # No payload logging: the view may hold private cards.
+        return None

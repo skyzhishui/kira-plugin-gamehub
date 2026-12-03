@@ -1,0 +1,107 @@
+{
+  "kind": "reversi",
+  "seed": 7,
+  "options": {},
+  "initial_digest": "26fca92ec833126e82f71a2e57a567d4abefc9c1b9e6f8123f0627c37c156e47",
+  "steps": [
+    [0, "D6", "6ba284ab952989c7707945ce3aa9675e44852f0ad422df55d9590a53a122e0d9"],
+    [1, "C4", "55e614d0c3e8090c0d57c8ef82df59dfb0a1e1c3d613ac7e7c31027b88c9ae50"],
+    [0, "D3", "fdbd48cbcc01bb82467c45e29616db3c3a7469746269468fbf7e4640a4d5c174"],
+    [1, "E2", "ceefea5b3b9a384f63b4c66e14eef440c778fe088504b9454ade8cff4cf24f11"],
+    [0, "E3", "e57974d01d622b7a8fafabca0123501567990472b30848da31831a3027449935"],
+    [1, "D7", "f26bcbc3c5b5b0e5164604ac7a7d02ca1d645abae849e6eeaacbc889bccd7898"],
+    [0, "C7", "e10d23b3f417c224475518e263166ab0e9a784af9b1e466bfc5ac3e9c59afc16"],
+    [1, "F3", "517c806daa6008cf7db59a7a6103a1328d25e1709ab0e3bf75776e82f45ea656"],
+    [0, "D2", "3ab02815d38491c3e340f81510b79d763b1d1491a21c9a367ae56d2cb4633f26"],
+    [1, "C5", "8f855bd867287c9c4a1df6fe2ea6af975da574a2e2221fd1744d7c9d7afbb823"],
+    [0, "E7", "eb417302049adce22e681ed6b686344bb65b3c0650d117255aa4b1f710ff496e"],
+    [1, "F8", "8b8eb17a2c110ad38a65c7bd4deae9cbc0a8173fb720e75ad28ccefe3337ec60"],
+    [0, "F1", "33fbe1b9a2d34736dbc3ec556407d8f06474f131889df8837ab4dae55658b037"],
+    [1, "E1", "bdfa4c9e2b73c0527958bb104fbf5b2f2c2ae9123db50243337e8918e04b54b3"],
+    [0, "B3", "ed8f0f705cd443a140c8b0b889cb7935f4331fba5fe70c2ffdb7e564460e74a8"],
+    [1, "C3", "89620c592d5bac1dcecb8abca019aa7721c480b858e2bc3534bf0ea855f5692b"],
+    [0, "B2", "ca0f3468daf2d3e1cac7421a8916a86a4b77aab0cb1327ca34d6c4fef3af2309"],
+    [1, "G1", "fa1a9eaf5024f2fd516dc3f903c7000ece6fc1679e55e64817bffa5aaef5ca9c"],
+    [0, "F4", "941477b518c5203561ce0d400ee64c649a4007a997d8b12fad77809de8796933"],
+    [1, "C2", "37dad8db84784180b4050b0beb3f0925c118a8ee6e78818f9062c48444b2708d"],
+    [0, "F7", "34cac09cc9d5f8200ccb2d4780a58a5e932f43e3073ca124fddfedfcddd16e34"],
+    [1, "C6", "0449f974d1b4bf1b1c22ba3788342bc8797551d959ebb42245d8326f504bd405"],
+    [0, "C1", "cdecab4cf2a9547eb9a9ff1a4d3b1a296a9f15497ba9a31b914f6b571a1b5c57"],
+    [1, "E6", "eb4a08d27880c6743882d31138ab60fde665fe4c67f0636a621e95f921aa5f97"],
+    [0, "F2", "139a0fd4c192347c86022948fb2355ed679df8bc02fa3140aee0d6c13a9eb127"],
+    [1, "F5", "23bb87af9da21533f83840a6af2ac54a3dcc79560ee58b12ac18493a9b499533"],
+    [0, "G4", "7b0f06cdff65d83d6264d9acb413e173874e7a1c69b7cf9b41a4c3b91d72f8eb"],
+    [1, "B5", "3cad0bdf54c8f2136151666d62694b95440c554b9f995b5e2e3c259506792f5d"],
+    [0, "A6", "60089e3e92a87c4307ffad119c92401ddd3b337600afef0ca103163f3c42af16"],
+    [1, "B6", "c3a3dd72ef2b0edce12a470ef470975c659d8501a954a1751371bb36e16181e7"],
+    [0, "A5", "55eb2470732ef94f829a9375a824c10f7db4987a47206ec510aa274b67aca627"],
+    [1, "F6", "be4624a59eeb1242d6d787f4f48b44a75c521475435c0d4f816ab957ddc141a8"],
+    [0, "G5", "0e17b97381dfe79ee43fa5912e32a5d38cb4458b7a87f43a17cdfd6676d4d4d3"],
+    [1, "C8", "df8877eae972425c4cde8479730f7092666972b4a2ec4ef2356ff5b3cf5cf21c"],
+    [0, "G2", "6fb77cd9126ef914bc86c6b5aec877dc34312c7c5cccfbaafd5ee79a66d5572d"],
+    [1, "A4", "dfe00524a883f30824fe6ef8bbd9267da8bd640aaf76edeaf13073877e06a5cd"],
+    [0, "G8", "01e783affad93859b248419ba68567cda171f539b6f3f34bdb017b29433ec1ce"],
+    [1, "G3", "c1277a246105a9cab8adaa65be35246a046eccf1c7bd2384a46446683cdaca37"],
+    [0, "H2", "5dd4e6ab6f7d989e7380109fc43fe0a12a5f87ed25904ddbda919c22f352aa7c"],
+    [1, "H5", "e97b60494ae14f2c47f51b958ed1e874c276ae2fb7d14a068df783e790bc1a40"],
+    [0, "E8", "131ffb26c9fa8db6d9ad3849f341fe44bd0728b55e93c453895ce11b76ab8eb2"],
+    [1, "A1", "0c7456ce66d604f855ea9da009bd9913efee6d2328a9d105391c1b8b90236203"],
+    [0, "H3", "11a7b357c7b6540c1242d52308d0f33d8c78b207776b2e29848a03cce04849f4"],
+    [1, "A3", "b8c71964d5591138d4c597e3a374479c514a7ad50ff242fac5f5fddb43718baa"],
+    [0, "D8", "60ae6626f96a841d20ad7a688ed27af1f10a18e10526d5e911920b39af0d4bec"],
+    [1, "H8", "bc07b790dc5a5302b83dfbf9c5c071e0ef465a3c01c33810b102396069ca5889"],
+    [0, "B4", "136215444036bd0f6129aca375d282ef81b02affc400e78874d62f272371a1d8"],
+    [1, "A7", "061d39be3775b469746244874c06b5c8c741d13ab9dc32dc12f31459509923af"],
+    [0, "G6", "8b48722d6c9f84e660645f203459a8198fb7d40b164d87fd16b404450bdb5345"],
+    [1, "G7", "fbe14a4398f389a1562952f5647a734ae948bb0f091969ab2355d4e7a8d19eab"],
+    [0, "B1", "c809725f83aad0f0bb94e0888b8817bd45c7e1619c2034c0d57b764a2c1b2809"],
+    [1, "B8", "5a05849c88de5d7e7041cf085f7fcbc3f8eca6a2be9c2f585045e1682016bbfb"],
+    [0, "H1", "5b6eb508351a43706b47a174a44c7f53de9812d2828e6e5563ce8f1c12c854e0"],
+    [1, "A2", "ac18163e6f221bc1512e9a230d3a2d72114738f5841ed0b107d8353c346432e8"],
+    [0, "D1", "b145dc17c7770b58355f8c9ca123b3bc3b25fa5af41a1a364a9b87ea48045f53"],
+    [0, "H7", "345b43c355e38760703034a25ad2cad76bb6e0b2586b6b811cef4d5ae0a1aaed"],
+    [1, "H6", "15283654f7188fb20d2eb4b2651263205fe5e09cf32d360a940c9a457d7eb2f5"],
+    [0, "H4", "6742f7c4c44b2f1c0c0ecc74fa5c5bab057e2a8e0338f00e5c69858e21022f84"],
+    [0, "B7", "f7f4b1412777902d786c84b9cc528d32bda31ceee39f26f99d1303d5d5f4efcb"]
+  ],
+  "expect": {
+    "waiting_on": [],
+    "outcome": {
+      "winners": [
+        0
+      ],
+      "text": "黑 37 : 白 26"
+    },
+    "state": {
+      "over": true,
+      "moves": 59
+    },
+    "cells": {
+      "1": 37,
+      "2": 26,
+      "0": 1
+    }
+  },
+  "checkpoints": {
+    "55": {
+      "state": {
+        "passed": 2,
+        "toPlay": 1,
+        "over": false
+      },
+      "waiting_on": [
+        0
+      ]
+    },
+    "58": {
+      "state": {
+        "passed": 2,
+        "toPlay": 1,
+        "over": false
+      },
+      "waiting_on": [
+        0
+      ]
+    }
+  }
+}

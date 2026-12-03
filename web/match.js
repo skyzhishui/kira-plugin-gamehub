@@ -50,9 +50,12 @@ import {
   restartPayload,
   restartLabel,
   seatDisplay,
+  seatLabelOf,
+  seatColorName,
   seatKindLabel,
   levelOf,
   levelVisible,
+  supportsLevels,
   LEVEL_VALUES,
   LEVEL_LABELS,
   LEVEL_HINTS,
@@ -64,7 +67,7 @@ import {
   setHostAvatar,
   getAgentAvatar,
   getHostAvatar,
-} from "./shared/mode.js";
+} from "./shared/mode.js?v=k19";
 import {
   moveText as doudizhuMoveText,
   parseCard as doudizhuParseCard,
@@ -181,10 +184,10 @@ function statusInfo(match) {
     if (isCardGame(match)) {
       const verb = String(match.view && match.view.phase) === "bid" ? "叫分中…" : "出牌中…";
       if (identity === "nori") return { kind: "thinking", text: `${getHostAgentName()}${verb}` };
-      return { kind: "thinking", text: `${seatDisplay(seat, index, practice)} ${verb}` };
+      return { kind: "thinking", text: `${seatDisplay(seat, index, practice, match.labels)} ${verb}` };
     }
     if (identity === "nori") return { kind: "thinking", text: `${getHostAgentName()}思考中…` };
-    return { kind: "thinking", text: `${seatDisplay(seat, index, practice)} 思考中…` };
+    return { kind: "thinking", text: `${seatDisplay(seat, index, practice, match.labels)} 思考中…` };
   }
   return { kind: "wait", text: "等待开局…" };
 }
@@ -354,7 +357,7 @@ function renderSeats(match) {
     if (three) tile.classList.add("seat-compact");
 
     const identity = seatIdentity(match, seat, i);
-    const name = seatDisplay(seat, i, seatPractice(i));
+    const name = seatDisplay(seat, i, seatPractice(i), match.labels);
     const thinking = !over && !!(w && w.index === i);
     const isMine = typeof match.me === "number" && match.me === i;
     tile.dataset.seat = String(i);
@@ -472,7 +475,7 @@ function renderSeats(match) {
   // 2 座位旧局保持原虚位补位；三人桌座位由服务端下发，不补。
   if (!three) {
     for (let i = seats.length; i < 2; i++) {
-      box.appendChild(el("div", "seat ghost-seat", i === 0 ? "黑方虚位以待" : "白方虚位以待"));
+      box.appendChild(el("div", "seat ghost-seat", `${seatColorName(seatLabelOf(match.labels, i))}虚位以待`));
     }
   }
 }
@@ -594,7 +597,7 @@ function showResultSticker(match) {
   // 胜方以 status.outcome.winners 为准（各棋种座位语义一致）；缺字段时回落
   // 结果文案里的「你执的一方 + 胜」判断，兼容旧视图。
   const winners = outcomeWinners(match);
-  const mine = match.me === 0 ? "黑方" : "白方";
+  const mine = seatLabelOf(match.labels, match.me);
   const won = winners.length ? winners.includes(match.me) : rt.includes(mine) && rt.includes("胜");
   const glass = el("div", "result-glass");
   const img = document.createElement("img");
@@ -647,13 +650,7 @@ function renderLog(match) {
       el(
         "span",
         "log-who",
-        seat
-          ? seatDisplay(seat, si, practice)
-          : si != null
-            ? si === 0
-              ? "黑方"
-              : "白方"
-            : "—"
+        si != null ? seatDisplay(seat, si, practice, match.labels) : "—"
       )
     );
     const rawMove = entry.move != null ? String(entry.move) : "?";
@@ -714,14 +711,12 @@ function restoreActionFocus(key) {
 /** 三档等级（初级/中级/高级）：对人设本人 / 进阶对手显示；陪练没有
  * 威胁分析，不摆三档。服务端 POST /matches/{id}/mode 是唯一真相，
  * 失败不乐观更新（按钮态由下一次服务端视图纠正）。 */
-const LEVEL_KINDS = new Set(["gomoku", "reversi"]);
-
 function renderLevelRow(match) {
   const row = $("level-row");
   if (!row) return;
   row.textContent = "";
   const mine = typeof match.me === "number" && match.me >= 0;
-  const show = !!mine && !isOver(match) && LEVEL_KINDS.has(String(match.kind || "")) && levelVisible(match);
+  const show = !!mine && !isOver(match) && supportsLevels(match) && levelVisible(match);
   row.classList.toggle("hidden", !show);
   if (!show) return;
   const current = levelOf(match);

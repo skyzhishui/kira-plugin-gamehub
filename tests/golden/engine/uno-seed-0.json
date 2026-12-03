@@ -1,0 +1,125 @@
+{
+  "kind": "uno",
+  "seed": 0,
+  "players": 2,
+  "options": {},
+  "initial_digest": "4edf99433a705ea1dba8ba82e2c7e123958889100b0c84a5ba48297d13b43173",
+  "steps": [
+    [
+      0,
+      "play G6",
+      "f7b040a27c3727742f17b4d7a2a1b6ac607bf0228c8ed1520bc8a04e7248a071"
+    ],
+    [
+      1,
+      "draw",
+      "3a3211d07e5e25b534107fdc5cb955083de0fe16e3681829122625e216316561"
+    ],
+    [
+      1,
+      "end",
+      "57189fde1d65c00e83bdd15b26452c3e55523696b486946364589cec1188abb0"
+    ],
+    [
+      0,
+      "play B6",
+      "dcc82656d5de85326e1296a4cdfbf4b29283b3d2cd2cb1d00ba0e94162204141"
+    ],
+    [
+      1,
+      "play G6",
+      "bf60de6ae933987b66a3fd943a6b8052121d5c105bef3bd2d35288bd1cae49d8"
+    ],
+    [
+      0,
+      "draw",
+      "ef0678619f4a64639399c49f489ef96311dac4cadfd02d3a6ccee2b9402b896d"
+    ],
+    [
+      0,
+      "play GD2",
+      "98fdcba0b52a66c5c91d17fb850d15b09b3f887847b0f57ff6b9a9d271ae4137"
+    ],
+    [
+      0,
+      "play RD2",
+      "d83e420beb76bcdb03634c0ed813e10a895166011c40a58d7e8e59eaf45976d4"
+    ],
+    [
+      0,
+      "play RD2",
+      "a4eb9bdfbcb23163eaba8b6fa9276999058b8112f5c574a306885a3dfd9d0d7a"
+    ],
+    [
+      0,
+      "play YD2",
+      "6acdd6b573ccd2a02f196e8d6550c34997ebdf93805a65a1686e5e4fc4f4469c"
+    ],
+    [
+      0,
+      "play Y2",
+      "9a8704614ad5f02dd6c1cc8c82fc2f6942fef0bee423fa788e9bdc06d6080a71"
+    ],
+    [
+      1,
+      "play Y1",
+      "d4c19c3dfd8f24935bea7c46e9cbda3856d3858768af583dc01dbc7dbd01a757"
+    ],
+    [
+      0,
+      "play YS",
+      "45e1895be48a8141eaf7f8adfc9fcb5c7313bdd97959c70bf4c40306f7fbc2a5"
+    ]
+  ],
+  "checkpoints": {
+    "2": {
+      "state": {
+        "current": 1,
+        "direction": 1,
+        "phase": "play",
+        "top": {
+          "card": "G6",
+          "color": "G"
+        },
+        "challenge": null
+      },
+      "log": {
+        "move": "draw"
+      },
+      "waiting_on": [
+        1
+      ]
+    },
+    "3": {
+      "state": {
+        "current": 0,
+        "direction": 1,
+        "phase": "play",
+        "top": {
+          "card": "G6",
+          "color": "G"
+        },
+        "challenge": null
+      },
+      "log": {
+        "move": "end"
+      },
+      "waiting_on": [
+        0
+      ]
+    }
+  },
+  "expect": {
+    "outcome": {
+      "winners": [
+        0
+      ],
+      "text": "1号位出完手牌"
+    },
+    "waiting_on": [],
+    "state": {
+      "phase": "over",
+      "winner": 0
+    }
+  }
+}
