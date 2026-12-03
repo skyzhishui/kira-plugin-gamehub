@@ -10,7 +10,7 @@
   聊天历史窗口，也不另建窗口配置。
 - 服务/宿主不可用显式报错（HTTP 503）；不直读 ORM，也不把未加载的
   ContextManager 空缓存当空历史。
-- 行字段 ``id/msg_id/role/sender/uid/text/quote/media/ts/mine``；行级
+- 行字段 ``id/msg_id/role/sender/uid/text/mentions/quote/media/ts/mine``；行级
   ``ts`` 统一 epoch 毫秒整数。引用只在返回窗口内解析，未命中
   ``{"msg_id": ..., "missing": true}``。
 """
@@ -54,6 +54,7 @@ _PAGE_MAX = HISTORY_PAGE_MAX
 _SCAN_MAX_PAGES = 20
 _ROOM = re.compile(r"[a-z2-7]{16}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_UID = re.compile(r"id_[A-Za-z0-9_-]{22}")
 
 
 class HistoryUnavailable(Exception):
@@ -149,10 +150,23 @@ def _local_display(plugin) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def _line_text(chain: Iterable) -> str:
-    return "".join(str(getattr(element, "text", "") or "") for element in chain
-                   if getattr(element, "type", None) is not None
-                   and getattr(element.type, "value", None) == "text").strip()
+def _mention(uid: object, display: object) -> dict | None:
+    if isinstance(uid, str) and _UID.fullmatch(uid):
+        return {"identity_id": uid, "display": display if isinstance(display, str) else ""}
+    return None
+
+
+def _line_text_and_mentions(chain: Iterable) -> tuple[str, list[dict]]:
+    parts, mentions = [], []
+    for element in chain:
+        kind = getattr(getattr(element, "type", None), "value", None)
+        if kind == "text":
+            parts.append(str(getattr(element, "text", "") or ""))
+        elif kind == "at" and len(mentions) < 8:
+            mention = _mention(element.pid, element.nickname)
+            if mention is not None:
+                mentions.append(mention)
+    return "".join(parts).strip(), mentions
 
 
 def _media_of(chain: Iterable, archives: dict | None = None) -> dict | None:
@@ -223,7 +237,7 @@ def _project_row(row, index: dict[str, dict], *, local_human: str | None,
     # carry the page placeholder ("Admin"), so project them under the same name.
     if mine and role == "player" and local_display:
         sender = local_display
-    text = _line_text(chain)
+    text, mentions = _line_text_and_mentions(chain)
     line: dict = {
         # 非权威行用稳定本地行键，绝不用正文匹配身份。
         "id": msg_id or row.platform_message_id or row.id,
@@ -241,6 +255,8 @@ def _project_row(row, index: dict[str, dict], *, local_human: str | None,
     quote = _quote_of(chain, index)
     if quote is not None:
         line["quote"] = quote
+    if mentions:
+        line["mentions"] = mentions
     return line
 
 
@@ -411,6 +427,12 @@ def line_from_event(event: dict, *, self_uid: str | None = None) -> dict:
     quote = event.get("quote")
     if isinstance(quote, dict) and isinstance(quote.get("msg_id"), str):
         line["quote"] = {"msg_id": quote["msg_id"]}
+    raw_mentions = event.get("mentions")
+    if isinstance(raw_mentions, list):
+        mentions = [mention for item in raw_mentions[:8] if isinstance(item, dict)
+                    and (mention := _mention(item.get("identity_id"), item.get("display"))) is not None]
+        if mentions:
+            line["mentions"] = mentions
     media = event.get("media")
     if isinstance(media, dict) and media.get("kind") in ("image", "voice") \
             and isinstance(media.get("media_id"), str) and _DIGEST.fullmatch(media["media_id"]):

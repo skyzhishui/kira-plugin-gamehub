@@ -44,7 +44,7 @@ const state = {
 };
 
 const chatLines = Array.from({ length: 24 }, (_, i) => ({
-  id: `m-${i + 1}`, msg_id: `m-${i + 1}`, role: "player",
+  id: `m-${i + 1}`, msg_id: `m-${i + 1}`, role: i % 3 === 0 ? "agent" : "player",
   sender: i % 3 === 0 ? AGENT.display : HUMAN.display,
   uid: i % 3 === 0 ? AGENT.identity_id : HUMAN.identity_id,
   text: `大厅消息 ${i + 1}：用来撑出内部滚动`,

@@ -114,6 +114,10 @@ class OnlineError(Exception):
         self.code, self.status, self.room_id = code, status, room_id
 
 
+class _SocketSendFenced(Exception):
+    """The local guard declined the write before any WS frame was sent."""
+
+
 @dataclass
 class LobbyMediaWrite:
     """Keep the staged ref and RID stable if an explicit retry follows an ambiguous ACK.
@@ -1484,7 +1488,10 @@ class OnlineLink:
                 self._cache_attachment(media, media_id)
                 payload = {**payload, "media": {"kind": media.kind, "media_id": media_id}}
                 rid = write.rid
-            result = await self._socket_command(role, "lobby.chat", payload, None, rid, may_send=live)
+            try:
+                result = await self._socket_command(role, "lobby.chat", payload, None, rid, may_send=live)
+            except _SocketSendFenced:
+                return {"applied": False}
             msg_id, seq = result.get("msg_id"), result.get("seq")
             if (result.get("applied") is not True or not _matches(_LOBBY_MSG_ID, msg_id)
                     or type(seq) is not int or not 0 < seq < (1 << 63)):
@@ -1628,9 +1635,10 @@ class OnlineLink:
             frame["room"] = room
         if rid is not None:
             frame["rid"] = rid
+
         async def send() -> None:
             if may_send is not None and not may_send():
-                raise OnlineError("not_connected", 503)
+                raise _SocketSendFenced
             await ws.send_json(frame)
 
         await asyncio.wait_for(ws.send_json(frame) if may_send is None else send(), 3)

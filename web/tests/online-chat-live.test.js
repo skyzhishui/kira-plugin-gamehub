@@ -141,11 +141,47 @@ test("超过 keepMax 的实时行同步报告被淘汰的 key", () => {
   assert.equal(store.byId(mid(1)), null, "淘汰行不再能被引用");
 });
 
-test("「你」只属于当前人类玩家，历史投影误标的本机 AI 行不会带 mine", () => {
+test("「你」按本机人类身份判定，不按 player 角色：观战发言也属于本人，agent 永不算", () => {
+  // 产品口径：mine = 当前人类玩家本人；观战者就是这位人类，agent 行永远不是「你」。
   assert.equal(normalizeChatLine({ role: "agent", mine: true, text: "AI 发言", uid: "u1" }).mine, false);
-  assert.equal(normalizeChatLine({ role: "spectator", mine: true, text: "观战发言" }).mine, false);
+  assert.equal(normalizeChatLine({ role: "spectator", mine: true, text: "观战发言", uid: "u1" }).mine, true);
+  assert.equal(normalizeChatLine({ role: "spectator", text: "按 uid 认", uid: "u1" }, { mineId: "u1" }).mine, true);
+  assert.equal(normalizeChatLine({ role: "spectator", text: "别人观战", uid: "u2" }).mine, false);
   assert.equal(normalizeChatLine({ role: "player", mine: true, text: "本人" }).mine, true);
   assert.equal(normalizeChatLine({ role: "player", text: "按 uid 认", uid: "u1" }, { mineId: "u1" }).mine, true);
+});
+
+test("本机人类观战的历史/实时行都保留 mine；agent 行始终不是「你」", () => {
+  const store = createChatStore({ scope: "room" });
+  store.setHistory([
+    line(1, { role: "spectator", mine: true, sender: "我", uid: "u1" }),
+    line(2, { role: "agent", mine: true, sender: "AI", uid: "u1" }),
+  ]);
+  assert.equal(store.byId(mid(1)).mine, true, "历史里本机人类的观战发言是「你」");
+  assert.equal(store.byId(mid(2)).mine, false, "历史里 agent 发言永远不是「你」");
+  store.appendLive(line(3, { role: "spectator", mine: true, sender: "我", uid: "u1" }));
+  store.appendLive(line(4, { role: "agent", mine: true, sender: "AI", uid: "u1" }));
+  assert.equal(store.byId(mid(3)).mine, true, "实时里本机人类的观战发言是「你」");
+  assert.equal(store.byId(mid(4)).mine, false, "实时里 agent 发言永远不是「你」");
+});
+
+test("历史/实时行保留规范 mentions：去重、上限 8、缺 identity_id 丢弃", () => {
+  const store = createChatStore();
+  const crowded = Array.from({ length: 10 }, (_, i) => ({ identity_id: `id_${i}`, display: `人${i}` }));
+  store.setHistory([line(1, { text: "@人0 在吗", mentions: [
+    { identity_id: "id_ai", display: "Nori" },
+    { identity_id: "id_ai", display: "重复" },
+    { display: "没有身份" },
+    ...crowded,
+  ] })]);
+  const history = store.byId(mid(1));
+  assert.deepEqual(history.mentions[0], { identity_id: "id_ai", display: "Nori" });
+  assert.equal(history.mentions.length, 8, "上限 8");
+  assert.equal(new Set(history.mentions.map((m) => m.identity_id)).size, 8, "按 identity_id 去重");
+  assert.ok(history.mentions.every((m) => m.identity_id), "缺身份的直接丢弃");
+  store.appendLive(line(2, { text: "@Nori 实时", mentions: [{ identity_id: "id_ai", display: "Nori" }] }));
+  assert.deepEqual(store.byId(mid(2)).mentions, [{ identity_id: "id_ai", display: "Nori" }]);
+  assert.equal("mentions" in normalizeChatLine(line(3)), false, "没有 mentions 的旧行形状不变");
 });
 
 /* ---------------- 引用 ---------------- */

@@ -154,6 +154,9 @@ async def test_explicit_limit_is_capped_at_host_page_max():
 
 @pytest.mark.asyncio
 async def test_projection_role_mine_quote_only_in_window_and_media():
+    from core.chat.message_elements import At
+
+    target_uid = "id_" + "h" * 22
     rows = [
         _row(3, text="new", direction="incoming", sender="gh-agent:id_" + "b" * 22),
         _row(2, text="assistant", direction="outgoing", sender="id_" + "a" * 22),
@@ -161,7 +164,8 @@ async def test_projection_role_mine_quote_only_in_window_and_media():
     ]
     # Include a quote for a target outside the returned window (row 9).
     rows[0].chain = [_text("new"), _reply(_mid(9))]
-    rows.insert(0, _row(4, text="quoted", chain=[_text("quoted"), _reply(_mid(1))]))
+    rows.insert(0, _row(4, text="quoted", chain=[_text("quoted"), _reply(_mid(1)),
+                                               At(target_uid, "Peer"), At("all")]))
     plugin = _plugin(_History(rows))
     data = await history_payload(plugin, scope="lobby", limit_raw=4)
     by_msg = {line["msg_id"]: line for line in data["lines"]}
@@ -171,6 +175,9 @@ async def test_projection_role_mine_quote_only_in_window_and_media():
     assert by_msg[_mid(1)].get("quote") is None
     quoted = by_msg[_mid(4)]
     assert quoted["quote"] == {"msg_id": _mid(1), "sender": "Peer", "text": "target"}
+    mentions = [{"identity_id": target_uid, "display": "Peer"}]
+    live = line_from_event({"msg_id": _mid(4), "text": "quoted", "mentions": mentions})
+    assert quoted["mentions"] == live["mentions"] == mentions
     assert by_msg[_mid(3)]["quote"] == {"msg_id": _mid(9), "missing": True}
 
 
@@ -253,21 +260,29 @@ async def test_legacy_sticker_history_seeds_only_verified_host_archive(scope, tm
     outside.write_bytes(data)
     (root / outside.name).symlink_to(outside)
     (root / ("b" * 64)).write_bytes(data)
+    unknown = b"not a recognized media type"
+    unknown_digest = hashlib.sha256(unknown).hexdigest()
+    (root / unknown_digest).write_bytes(unknown)
     monkeypatch.setattr(chat_history, "host_data_root", lambda: tmp_path)
     monkeypatch.setattr(host_history, "get_data_path", lambda: tmp_path)
-    restored = host_history._deserialize_message_chain([{
-        "type": "sticker", "file_type": "archive", "file": f"{host_history.MEDIA_ROOT_NAME}/archive/{digest}",
-    }])
+    def restore(key):
+        return host_history._deserialize_message_chain([{
+            "type": "sticker", "file_type": "archive", "file": f"{host_history.MEDIA_ROOT_NAME}/archive/{key}",
+        }])
 
     def spoof(path):
         return [SimpleNamespace(type=SimpleNamespace(value="sticker"), file=str(path), file_type="path")]
 
-    history = _History([_row(4, chain=restored), _row(3, chain=spoof(root / outside.name)),
+    history = _History([_row(5, chain=[_text("bad media"), *restore(unknown_digest)]),
+                         _row(4, chain=restore(digest)), _row(3, chain=spoof(root / outside.name)),
                         _row(2, chain=spoof(root / ("b" * 64))), _row(1, chain=spoof(outside))])
     plugin = _plugin(history)
     plugin.online_media = store = OnlineMediaStore(tmp_path / "online")
-    response = await history_payload(plugin, scope=scope)
-    media = response["lines"][-1]["media"]
+    response = (await GamehubApi(plugin).online_chat_history(scope))["data"]
+    bad_line = response["lines"][-1]
+    assert bad_line["text"] == "bad media" and bad_line["media"]["media_id"] == unknown_digest
+    assert store.locate("image", unknown_digest) is None
+    media = response["lines"][-2]["media"]
     assert media["media_id"] == digest and media["url"].endswith(f"/image/{digest}")
     assert store.locate(media["kind"], media["media_id"]).read_bytes() == data
     assert store.content_type("image", digest) == "image/gif"

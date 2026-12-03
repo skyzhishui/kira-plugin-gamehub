@@ -132,6 +132,37 @@ async def test_agent_reply_rechecks_scope_after_auth_refresh_before_rest(tmp_pat
     rest.assert_awaited_once()
 
 
+async def test_lobby_reply_fence_lost_at_socket_handoff_is_not_an_error(tmp_path):
+    link = _live_link(tmp_path, None)
+    agent = link._roles["agent"]
+    agent.lobby_generation = "agent-generation"
+    agent.socket.send_json = AsyncMock()
+    # Pass admission, but lose the scope at the last check before the WS write.
+    live = iter((True, False))
+    result = await link.reply_in_lobby(link.lobby_agent_scope(), set(), {"text": "hello"},
+                                      current=lambda: next(live, False))
+    assert result == {"applied": False}
+    agent.socket.send_json.assert_not_awaited()
+    assert not agent.pending
+
+
+@pytest.mark.parametrize("ack", [{"applied": False}, {}, {"applied": 0},
+                                 {"applied": False, "seq": 1}, {"applied": True},
+                                 {"applied": True, "seq": True, "msg_id": "m-0000000000001-00000001-abcd"}])
+async def test_lobby_reply_rejects_malformed_authority_ack(tmp_path, ack):
+    link = _live_link(tmp_path, None)
+    agent = link._roles["agent"]
+    agent.lobby_generation = "agent-generation"
+
+    async def send(frame):
+        await link._on_frame(agent, {"type": "ack", "rid": frame["rid"], "payload": ack})
+
+    agent.socket.send_json = send
+    with pytest.raises(OnlineError, match="^remote_protocol$"):
+        await link.reply_in_lobby(link.lobby_agent_scope(), set(), {"text": "hello"})
+    assert not link._own_lobby
+
+
 async def test_text_reply_retry_reuses_write_rid_after_ambiguous_ack(tmp_path):
     rest = AsyncMock(side_effect=[OnlineError("remote_unavailable", 502),
                                   {"applied": True, "chat_seq": 1,

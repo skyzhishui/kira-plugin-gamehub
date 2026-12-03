@@ -2,7 +2,7 @@
  *
  * 数据口径（与插件后端 `/online/chat/history`、`/online/chat/ws` 一致）：
  * - 历史行与实时行是同一个形状：
- *   `{id, msg_id, role, sender, uid, text, quote, media, ts, mine}`；
+ *   `{id, msg_id, role, sender, uid, text, mentions, quote, media, ts, mine}`；
  *   `ts` 是 epoch 毫秒整数；`quote` 只认 `msg_id`（命中时可带本地摘录
  *   `sender/text`，未命中带 `missing:true`）；`media` 是
  *   `{kind:"image"|"voice", media_id:<hex>, url?}`。
@@ -20,6 +20,7 @@ export const GAP_RETRY_LIMIT = 3;
 const MEDIA_ID_RE = /^[0-9a-f]{64}$/;
 const MEDIA_KINDS = new Set(["image", "voice"]);
 const ROLES = new Set(["player", "agent", "spectator"]);
+const CHAT_MENTION_MAX = 8; // 与后端 MAX_CHAT_MENTIONS 同口径
 
 /** 秒级/毫秒级时间戳统一成毫秒；非法值返回 0。 */
 export function chatTs(value) {
@@ -60,6 +61,24 @@ export function normalizeChatQuote(raw) {
 }
 
 /**
+ * @ 目标：只认 `{identity_id, display}`；缺身份就当没有（不按昵称兜底），
+ * 按 identity_id 去重并封顶 8 个。保留规范化后的 mentions，渲染层才能画出胶囊。
+ */
+export function normalizeChatMentions(raw) {
+  const out = [];
+  const seen = new Set();
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const identityId = String(item.identity_id == null ? "" : item.identity_id).trim();
+    if (!identityId || seen.has(identityId)) continue;
+    seen.add(identityId);
+    out.push({ identity_id: identityId, display: String(item.display == null ? "" : item.display).trim() });
+    if (out.length >= CHAT_MENTION_MAX) break;
+  }
+  return out;
+}
+
+/**
  * 一条历史/实时行 → 页面行。空正文且无附件才丢弃。
  * `key` 是 DOM 稳定键：有权威 ID 用 `msg:<id>`，旧行用确定性本地键。
  */
@@ -76,9 +95,10 @@ export function normalizeChatLine(raw, { scope = "lobby", mineId = "" } = {}) {
   const role = ROLES.has(raw.role) ? raw.role : "player";
   const ts = chatTs(raw.ts);
   const quote = normalizeChatQuote(raw.quote);
-  // 「你」只属于当前人类玩家；历史投影曾把本机 AI 的发言也标成 mine，
-  // 前端这里收口，避免同一句刷新前后身份样式不一致。
-  const mine = role === "player" && (raw.mine === true || (!!mineId && !!uid && uid === mineId));
+  const mentions = normalizeChatMentions(raw.mentions);
+  // 「你」只属于当前人类玩家本人，不按 player/spectator 角色判定：观战发言也是
+  // 这位人类本人；agent 行永远不是「你」（历史投影误标的 mine 也不采信）。
+  const mine = role !== "agent" && (raw.mine === true || (!!mineId && !!uid && uid === mineId));
   const localKey = localId || `local|${scope}|${ts}|${uid}|${sender}|${text.slice(0, 24)}`;
   const line = {
     key: msgId ? `msg:${msgId}` : `local:${localKey}`,
@@ -93,6 +113,7 @@ export function normalizeChatLine(raw, { scope = "lobby", mineId = "" } = {}) {
   };
   if (quote) line.quote = quote;
   if (media) line.media = media;
+  if (mentions.length) line.mentions = mentions;
   return line;
 }
 

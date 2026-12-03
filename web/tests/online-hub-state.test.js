@@ -616,10 +616,12 @@ test("GAME ROOM merges local history with a bounded live tail without appending 
   assert.equal(messages().at(-1), "draft 8");
   sockets[1].frame({ type: "chat", line: row(8, "echo 8") });
   const fetchesBeforeAck = fetch.mock.calls.length;
-  finishSend(reply({ rid: sentRid, applied: true, msg_id: row(8).msg_id }));
+  // 真实后端的聊天 ACK 只带 `{applied, msg_id, chat_seq}`，不带 rid；它仍然是
+  // 一次完整结果，不能再触发一次 GET /online。
+  finishSend(reply({ applied: true, msg_id: row(8).msg_id }));
   await flush();
   assert.deepEqual(messages().slice(-2), ["7", "echo 8"], "late ACK removes optimistic row without overriding the echo");
-  assert.equal(fetch.mock.calls.length, fetchesBeforeAck, "ACK 已带完整结果，不再额外 GET /online");
+  assert.equal(fetch.mock.calls.length, fetchesBeforeAck, "ACK（无 rid）已带完整结果，不再额外 GET /online");
 });
 
 test("a restart that rewinds the room version is accepted when the durable seq moves forward", async (t) => {

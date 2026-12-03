@@ -516,6 +516,61 @@ test("实时窗口淘汰时同步删掉 DOM 节点与节点索引", () => {
   assert.equal(view.store.byId("m-1"), null);
 });
 
+test("历史/实时行保留 mentions 并渲染成 @ 胶囊", () => {
+  const h = harness();
+  h.ONLINE.data = { connected: true, writable: true, profiles: {}, lobby: { roster: [], rooms: [] } };
+  const view = h.ensureLobbyChatView();
+  view.store.setHistory([{
+    ...line(1, noon(0)),
+    text: "@Nori 在大厅",
+    mentions: [{ identity_id: "id_ai", display: "Nori" }],
+  }]);
+  h.renderLobbyChatHistory(view);
+  let rows = chatRows(view);
+  let chip = byClass(rows[0], "chat-mention");
+  assert.ok(chip, "历史行的 @ 目标渲染成胶囊");
+  assert.equal(chip.textContent, "@Nori");
+  assert.equal(chip.dataset.uid, "id_ai");
+
+  h.applyLobbyChatDelta(view, view.store.appendLive({
+    ...line(2, noon(0)),
+    text: "@Nori 实时",
+    mentions: [{ identity_id: "id_ai", display: "Nori" }],
+  }));
+  rows = chatRows(view);
+  chip = byClass(rows[1], "chat-mention");
+  assert.ok(chip, "实时行的 @ 目标也渲染成胶囊");
+  assert.equal(chip.dataset.uid, "id_ai");
+});
+
+test("本机人类观战的历史/实时行渲染成「你」；agent 行永远不是", () => {
+  const h = harness();
+  h.ONLINE.data = {
+    connected: true, writable: true, profiles: { human: { identity_id: "u1", display: "我" }, agent: null },
+    lobby: { roster: [], rooms: [] },
+  };
+  const view = h.ensureLobbyChatView();
+  view.store.setHistory([
+    { ...line(1, noon(0)), role: "spectator", mine: true, uid: "u1", sender: "我" },
+    { ...line(2, noon(0)), role: "agent", mine: true, uid: "id_ai", sender: "AI" },
+  ]);
+  h.renderLobbyChatHistory(view);
+  let rows = chatRows(view);
+  assert.equal(rows[0].classList.contains("is-me"), true, "历史观战行是「你」");
+  assert.equal(rows[0].dataset.kind, "human");
+  assert.equal(Boolean(byClass(rows[0], "line-you")), true, "历史观战行挂「你」标");
+  assert.equal(rows[1].classList.contains("is-me"), false, "历史 agent 行不是「你」");
+  assert.equal(rows[1].dataset.kind, "agent");
+
+  h.applyLobbyChatDelta(view, view.store.appendLive(
+    { ...line(3, noon(0)), role: "spectator", mine: true, uid: "u1", sender: "我" }));
+  h.applyLobbyChatDelta(view, view.store.appendLive(
+    { ...line(4, noon(0)), role: "agent", mine: true, uid: "id_ai", sender: "AI" }));
+  rows = chatRows(view);
+  assert.equal(rows[2].classList.contains("is-me"), true, "实时观战行是「你」");
+  assert.equal(rows[3].classList.contains("is-me"), false, "实时 agent 行不是「你」");
+});
+
 test("历史同步成功后清掉旧的 gap 提示", () => {
   let callbacks = null;
   const h = harness({

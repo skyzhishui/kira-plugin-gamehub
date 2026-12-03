@@ -82,7 +82,7 @@ import {
   chatSocketUrl,
   createChatLink,
   createChatStore,
-} from "./chat-live.js?v=k3";
+} from "./chat-live.js?v=k4";
 
 const $ = (id) => document.getElementById(id);
 
@@ -171,7 +171,6 @@ const ONLINE = {
   lobbyChatWindow: 0,
   lobbyChatGap: null,
   roomChat: null,        // { id, panel, store, link… }
-  chatSeen: new Set(),   // 已经展示过的权威 msg_id（只给新行做入场动画）
   roomError: "",     // 房间级错误（入席/开局/落子被拒等），随重渲染保留
   timers: [],        // 短轮询定时器
   noticeTimer: 0,    // 回合提醒倒计时
@@ -277,7 +276,6 @@ function resetOnlineChatState() {
   clearTimeout(ONLINE.resignTimer);
   ONLINE.resignTimer = 0;
   ONLINE.avatarPublish = { confirm: false, busy: false, error: "" };
-  ONLINE.chatSeen = new Set();
   stopLobbyChatLink();
   if (typeof revokeCachedOnlineMedia === "function") revokeCachedOnlineMedia();
   ONLINE.lobbyChat = null;
@@ -1257,7 +1255,6 @@ function appendLobbyChatLine(view, line, { fresh = false, before = null } = {}) 
   view.nodes.set(line.key, row);
   if (atEnd && !line.pending) {
     view.last = line;
-    if (line.msgId) ONLINE.chatSeen.add(line.msgId);
   }
   return row;
 }
@@ -4768,7 +4765,9 @@ async function onlineCommand(type, { room = "", payload, rid = "" } = {}) {
     // must not trigger an extra GET /online.
     const looksLikeState = data && typeof data === "object"
       && ["configured", "connected", "lobby", "profiles", "room"].some((key) => key in data);
-    const ackShaped = data && typeof data === "object" && "msg_id" in data && "rid" in data;
+    // 真实聊天 ACK 是 `{applied, msg_id, seq/chat_seq}`，不带 rid；用 applied+msg_id
+    // 认它，别因缺 rid 把一次完整回执当成未知结果再 GET。
+    const ackShaped = data && typeof data === "object" && "applied" in data && "msg_id" in data;
     if (looksLikeState) {
       const next = adoptOnline(data);
       ONLINE.lastApplied = next && next.room
