@@ -1038,50 +1038,6 @@ class GameRoom:
         self._spawn_drive(seats)
         self._spawn_bot_steps(bots)
 
-    async def rebind_actor(
-        self,
-        actor: str,
-        *,
-        new_actor: str | None = None,
-        name: str | None = None,
-        session_id: str | None = None,
-        source: str | None = None,
-    ) -> bool:
-        """改页面玩家在座位上的归属/显示名（身份设置或旧 ``webui`` 迁移）。
-
-        只改匹配该 actor 的人端座位；不改口令、不终止对局。成功变更会
-        bump version 并广播，页面上的座位条即时更新。``source`` 仅用于把
-        历史未标注来源的页面局显式标成 ``webui``，聊天局不会被改。
-        """
-        async with self.lock:
-            seats = list(self.match.seats)
-            changed = False
-            for i, seat in enumerate(seats):
-                if not seat.actor or seat.actor != actor:
-                    continue
-                new_seat = replace(
-                    seat,
-                    actor=(new_actor if new_actor is not None else seat.actor),
-                    name=name or seat.name,
-                    session_id=session_id or seat.session_id,
-                    source=(source or seat.source),
-                )
-
-                if new_seat != seat:
-                    seats[i] = new_seat
-                    changed = True
-            if not changed:
-                return False
-            self.match = replace(
-                self.match,
-                seats=seats,
-                version=self.match.version + 1,
-                updated_at=self.now_fn(),
-            )
-            await self._persist_locked(force=True)
-            self._broadcast_locked()
-            return True
-
     async def flush(self) -> None:
         """Force a persist (called by ``runtime.stop``'s ``flush_all`` path).
 
@@ -1150,10 +1106,10 @@ class GameRoom:
     def _bot_delay(self) -> float:
         """Human-like delay (seconds) before this bot move.
 
-        The value comes from the injected ``bot_delay_fn`` (parsing lives in
-        ``RoomManager._bot_delay``, sampling the plugin config range); when
-        not injected or on injection errors it falls back to
-        ``DEFAULT_BOT_DELAY_S`` (1-2s).
+        The value comes from the injected ``bot_delay_fn``. The room manager
+        normally samples the config range parsed by :func:`bot_delay_range_s`.
+        Without an injection or on injection errors, use ``DEFAULT_BOT_DELAY_S``
+        (1-2s).
         """
         fallback = random.uniform(*DEFAULT_BOT_DELAY_S)
         fn = self.bot_delay_fn

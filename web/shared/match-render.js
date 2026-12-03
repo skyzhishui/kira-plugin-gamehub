@@ -97,6 +97,25 @@ export function isOver(match) {
   return !!(v && (v.winLine || v.full || v.over || v.phase === "over"));
 }
 
+/** Draw detection for result presentation.
+ * Structured `status.outcome.winners` wins over result text. The text fallback
+ * only accepts explicit draw phrases, so a player named 和平 in "和平 胜" is not
+ * mistaken for a draw. */
+const DRAW_TEXT_RE = /(?:^|[：:，,。；;！!\s])(?:和棋|平局|和局)(?=$|[，,。；;！!\s])/;
+
+export function isDrawResult(match) {
+  if (!match) return false;
+  const st = match.status || {};
+  const outcome = st.outcome;
+  if (outcome && typeof outcome === "object") {
+    if (Array.isArray(outcome.winners)) {
+      return outcome.winners.filter((seat) => Number.isInteger(seat)).length === 0;
+    }
+    return true;
+  }
+  return DRAW_TEXT_RE.test(String(st.resultText || ""));
+}
+
 /* Current-turn seat: single source is turnSeatOf in shared/mode.js (the lobby and
  * the match page share one three-seat rule), so this module keeps no second copy. */
 export function waitingOnSeat(match) {
@@ -720,8 +739,7 @@ export function createMatchRender({
     // 观战仍保留「观战中 · …」，终局仍沿用原有结果行逻辑（含和棋文字）。
     const aeroDuplicate = aeroplane && participant && !isOver(match);
     // 终局时结果已由玻璃胶囊（贴纸+结果词）呈现，状态行不再重复同一句
-    const rt = String((match.status && match.status.resultText) || "");
-    const draw = rt.includes("和") || rt.includes("平");
+    const draw = isDrawResult(match);
     line.classList.toggle("hidden", aeroDuplicate || (isOver(match) && participant && !draw));
   }
 
