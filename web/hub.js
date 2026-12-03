@@ -9,10 +9,11 @@
  * 人设名可配置：/games 的 agent_name 决定 game_agent 渲染成什么名字（默认配置标识 nori）。
  */
 
-import { api, readSessionToken, writeSessionToken, PLUGIN_ID } from "./shared/api.js";
+import { api, readSessionToken, writeSessionToken, PLUGIN_ID } from "./shared/api.js?v=k18";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
-import { fetchIdentity, saveIdentity } from "./shared/chat.js";
+import { fetchIdentity, saveIdentity } from "./shared/chat.js?v=k18";
+import { initOnlineHub } from "./online-hub.js?v=k70";
 import {
   parseActiveMatches,
   isControllable,
@@ -25,7 +26,7 @@ import {
   matchHref,
   enterControl,
   GAME_NAMES,
-} from "./shared/matches.js";
+} from "./shared/matches.js?v=k18";
 import {
   supportsModes,
   createMatchPayload,
@@ -42,16 +43,21 @@ import {
   LEVEL_HINTS,
   normalizeLevel,
   isPractice,
+  isThreeSeatMatch,
   lineupOf,
   lineupsOf,
   lineupHint,
+  seatPresetsOf,
   normalizeLineup,
   noriSeatOf,
   turnSeatOf,
   seatDisplay,
+  seatMarkClass,
+  supportsLevels,
+  modeHint,
   AGENT_AVATAR_URL,
-} from "./shared/mode.js";
-import { cardCoverCandidates } from "./games/registry.js";
+} from "./shared/mode.js?v=k19";
+import { cardCoverCandidates } from "./games/registry.js?v=k18";
 import { onRadioKey, applyRadioState } from "./shared/radiogroup.js";
 import "./shared/atmo.js";
 
@@ -236,7 +242,7 @@ function renderContinue(current) {
   info.appendChild(el("h2", null, gameName(current)));
 
   const meta = el("p", "continue-meta");
-  const pairLabel = lineupOf(current) ? "同桌" : "对手";
+  const pairLabel = multiSeat(current) ? "同桌" : "对手";
   meta.appendChild(document.createTextNode(`${pairLabel}：${opponentName(current)} · ${turnText(current)}`));
   const log = Array.isArray(current.log) ? current.log : [];
   const lastT = log.length ? log[log.length - 1].t : null;
@@ -254,22 +260,28 @@ function renderContinue(current) {
   slot.appendChild(card);
 }
 
+/** 同桌文案判定：声明了阵容或座位数 > 2 的对局都按「同桌」展示名单；
+ * 两座位旧局保持原「对手」单名口径。 */
+function multiSeat(match) {
+  if (!match) return false;
+  return isThreeSeatMatch(match);
+}
+
 function opponentName(match) {
   const seats = Array.isArray(match.seats) ? match.seats : [];
   const practice = isPractice(match);
-  const lineup = lineupOf(match);
-  if (lineup) {
-    // 三人桌：同桌名单（名字已由服务端下发）
+  if (multiSeat(match)) {
+    // 三人桌/预设局：同桌名单（名字已由服务端下发）
     const others = seats.filter((s, i) => s && i !== match.me);
-    const names = others.map((s) => seatDisplay(s, seats.indexOf(s), practice));
+    const names = others.map((s) => seatDisplay(s, seats.indexOf(s), practice, match.labels));
     return names.length ? names.join("、") : "同桌玩家";
   }
   if (typeof match.me === "number" && seats[1 - match.me]) {
-    return seatDisplay(seats[1 - match.me], 1 - match.me, practice);
+    return seatDisplay(seats[1 - match.me], 1 - match.me, practice, match.labels);
   }
   const other = seats.find((s) => s && (s.kind === "ai" || s.kind === "bot"));
-  if (other) return seatDisplay(other, seats.indexOf(other), practice);
-  return seats[0] ? seatDisplay(seats[0], 0, practice) : "对手";
+  if (other) return seatDisplay(other, seats.indexOf(other), practice, match.labels);
+  return seats[0] ? seatDisplay(seats[0], 0, practice, match.labels) : "对手";
 }
 
 /* ---------------- 进行中的棋局（M8 统一操作台） ---------------- */
@@ -307,7 +319,7 @@ function renderActiveMatches(rawActive, current) {
 /** 操作台座位身份小片：三人桌按驱动方（turn=人设本人、agent/bot=陪练），
  * 两座位棋类沿用原 kindLabel 语义（逐字段不变）。 */
 function activeSeatLabel(p, m) {
-  if (m && m.lineup) {
+  if (m && (m.lineup || m.coach || m.players.length > 2)) {
     if (p.human) return "";
     if (p.driver === "turn") return getHostAgentName();
     if (p.driver === "agent") return "对手";
@@ -337,9 +349,10 @@ function activeMatchCard(m, { mine = false } = {}) {
   m.players.forEach((p) => {
     const chip = el("span", "am-player");
     chip.dataset.key = playerKey(m.id, p); // 对局 ID + 座位号
-    // 三人桌用座位序号（没有黑白子语义）；两座位棋类保持原棋子色标
-    if (m.lineup) chip.appendChild(el("i", "am-seat-ord", String((p.seat ?? 0) + 1)));
-    else chip.appendChild(el("i", `stone-ic sm s${(p.seat ?? 0) + 1}`));
+    // 三人桌/预设局用座位序号（没有黑白子语义）；两座位棋类保持原棋子色标，
+    // 牌类（UNO 两人局）改用牌形小标，绝不回落成五子棋黑白子。
+    if (m.lineup || m.players.length > 2) chip.appendChild(el("i", "am-seat-ord", String((p.seat ?? 0) + 1)));
+    else chip.appendChild(el("i", `${seatMarkClass(m, p.seat, `s${p.seat + 1}`)} sm`));
     chip.appendChild(el("span", "am-pname", p.name));
     const kl = activeSeatLabel(p, m);
     if (kl && kl !== p.name) chip.appendChild(el("span", "pill", kl));
@@ -437,24 +450,49 @@ function turnText(match) {
   }
   const practice = isPractice(match);
   // Current-turn seat shares turnSeatOf from shared/mode.js with the match page,
-  // so the three-seat rule exists exactly once.
-  const w = turnSeatOf(match);
+  // so the three-seat rule exists exactly once (UNO's view.current included there).
+  const w = turnSeatOf(match) || unoSeatOf(match);
   const v = match.view;
   const wo = w ? w.index : null;
   const seat = w ? w.seat : null;
-  if (match.me === wo) return isCardGame(match) ? (String(v && v.phase) === "bid" ? "轮到你叫分" : "轮到你出牌") : "轮到你";
+  if (match.me === wo) {
+    if (isDoudizhu(match)) return String(v && v.phase) === "bid" ? "轮到你叫分" : "轮到你出牌";
+    if (isCardGame(match)) return "轮到你出牌";
+    return "轮到你";
+  }
   if (seat) {
-    const verb = isCardGame(match) ? (String(v && v.phase) === "bid" ? "叫分中…" : "出牌中…") : "思考中…";
+    const verb = isCardGame(match) ? cardThinkingVerb(match) : "思考中…";
     // 陪练局/教练阵容的座位不是宿主主 agent 本人（advanced 的 ai 座位也一样）
     const noriSeat = noriSeatOf(match);
     if (noriSeat != null && wo === noriSeat) return `${getHostAgentName()}${verb}`;
-    return `${seatDisplay(seat, wo, practice)} ${verb}`;
+    return `${seatDisplay(seat, wo, practice, match.labels)} ${verb}`;
   }
   return "等待中";
 }
 
+/* 牌类棋种：大厅与对局页同一口径；叫分/地主农民仍只属于斗地主。 */
+const CARD_KINDS = new Set(["doudizhu", "uno"]);
+
 function isCardGame(match) {
+  return CARD_KINDS.has(String((match && match.kind) || ""));
+}
+
+/** UNO 用 view.current 而不是 view.turn；等待席位缺失时用它兜底。 */
+function unoSeatOf(match) {
+  const v = match && match.view;
+  const seats = Array.isArray(match && match.seats) ? match.seats : [];
+  const cur = v && v.current != null ? Number(v.current) : NaN;
+  return Number.isInteger(cur) && cur >= 0 && seats[cur] ? { index: cur, seat: seats[cur] } : null;
+}
+
+function isDoudizhu(match) {
   return String((match && match.kind) || "") === "doudizhu";
+}
+
+function cardThinkingVerb(match) {
+  const phase = String((match && match.view && match.view.phase) || "");
+  if (isDoudizhu(match)) return phase === "bid" ? "叫分中…" : "出牌中…";
+  return phase === "challenge" ? "应手中…" : "出牌中…";
 }
 
 function gameCard(g, i, active) {
@@ -513,6 +551,14 @@ function gameCard(g, i, active) {
     locked.disabled = true;
     actions.appendChild(locked);
     card.appendChild(actions);
+    return card;
+  }
+
+  // 座位预设（飞行棋等 2–4 人棋种）：目录声明 seat_presets → 人数/同桌阵容
+  // 选择器 + 棋种公开选项（如起飞点数）；载荷只写 preset + players + options。
+  // 预设本身就是开局入口，不依赖 supports_turn 的对手三选一。
+  if (ready && hasSeatPresets(g)) {
+    card.appendChild(presetBlock(g));
     return card;
   }
 
@@ -616,7 +662,9 @@ function modeBlock(g) {
   }
   block.appendChild(modeSeg);
 
-  // 三档等级：只对人设本人 / 进阶对手显示；陪练是按规则走子的，不摆三档。
+  // 三档等级：目录声明 supports_levels 的棋种才摆（国际象棋自动纳入）；
+  // 再按对手类型收敛：陪练按规则走子，不显示。
+  const levelOk = supportsLevels(g);
   const levelSeg = el("div", "seg level-seg");
   levelSeg.setAttribute("role", "group");
   levelSeg.setAttribute("aria-label", "对手等级");
@@ -634,7 +682,7 @@ function modeBlock(g) {
     levelBtns[lv] = b;
     levelSeg.appendChild(b);
   }
-  block.appendChild(levelSeg);
+  if (levelOk) block.appendChild(levelSeg);
 
   const hint = el("p", "mode-hint");
   block.appendChild(hint);
@@ -644,9 +692,12 @@ function modeBlock(g) {
   start.type = "button";
   start.addEventListener("click", () => {
     if (choice.opponent === "nori") {
-      createMatch({ kind, mode: "nori", level: choice.level }, start);
+      createMatch({ kind, mode: "nori", ...(levelOk ? { level: choice.level } : {}) }, start);
     } else if (choice.opponent === "agent") {
-      createMatch({ kind, mode: "practice", difficulty: "advanced", level: choice.level }, start);
+      createMatch(
+        { kind, mode: "practice", difficulty: "advanced", ...(levelOk ? { level: choice.level } : {}) },
+        start,
+      );
     } else {
       createMatch({ kind, mode: "practice", difficulty: "easy" }, start);
     }
@@ -660,16 +711,18 @@ function modeBlock(g) {
       modeBtns[m].classList.toggle("on", on);
       modeBtns[m].setAttribute("aria-pressed", String(on));
     }
-    const showLevel = choice.opponent !== "bot";
+    const showLevel = levelOk && choice.opponent !== "bot";
     levelSeg.classList.toggle("hidden", !showLevel);
     for (const lv of LEVEL_VALUES) {
       const on = showLevel && choice.level === lv;
       levelBtns[lv].classList.toggle("on", on);
       levelBtns[lv].setAttribute("aria-pressed", String(on));
     }
-    hint.textContent = showLevel
-      ? levelHint(choice.level, choice.opponent === "nori" ? getHostAgentName() : agentName)
-      : levelHint("beginner", practiceName);
+    hint.textContent = !levelOk
+      ? modeHint(choice.opponent, null, practiceName)
+      : showLevel
+        ? levelHint(choice.level, choice.opponent === "nori" ? getHostAgentName() : agentName)
+        : levelHint("beginner", practiceName);
   }
   sync();
   return block;
@@ -678,6 +731,119 @@ function modeBlock(g) {
 /** 目录项是否声明了阵容（三人桌）：lineups 非空数组才算；两座位棋类不会写该字段。 */
 function hasLineups(g) {
   return Array.isArray(g && g.lineups) && g.lineups.length > 0;
+}
+
+/** 目录项是否声明了座位预设（飞行棋等 2–4 人棋种）。旧目录不写该字段。 */
+function hasSeatPresets(g) {
+  return seatPresetsOf(g).length > 0;
+}
+
+/** 目录选项 → [{value,label}]：只认后端声明，脏值/重复丢弃；不在这里补默认值
+ * （局数 hands 的旧回落仍由 handsChoices 负责）。 */
+function optionChoices(opt) {
+  const raw = Array.isArray(opt && opt.choices) ? opt.choices : [];
+  const out = [];
+  for (const item of raw) {
+    const rawValue = item && typeof item === "object" ? item.value : item;
+    if (typeof rawValue !== "string" && typeof rawValue !== "number") continue;
+    const value = String(rawValue).trim();
+    if (!value || out.some((x) => x.value === value)) continue;
+    const label = String((item && typeof item === "object" && item.label) || "").trim() || value;
+    out.push({ value, label });
+  }
+  return out;
+}
+
+/** 座位预设开局（飞行棋）：人数/同桌阵容单选 + 棋种公开选项（起飞点数）。
+ * 载荷只写 { players, mode_options:{preset}, options }——座位驱动与角色由服务端
+ * 按预设派生，前端不重复推导；旧目录没有 seat_presets，自然不会调用这里。 */
+function presetBlock(g) {
+  const kind = g.kind;
+  const agentName = personaNameText(g && g.agent_name);
+  const presets = seatPresetsOf(g, agentName);
+  let selected = presets.find((p) => p.default)
+    ?? presets.find((p) => p.preset.players === (g.players && g.players.default))
+    ?? presets[0];
+  const names = {
+    human: "你",
+    turn: getHostAgentName(),
+    agent: personaNameText(g && g.agent_name),
+    bot: practiceNameText(g && g.practice_name),
+  };
+  const roster = (entry) => (entry.preset.seat_drivers || []).map((d) => names[d] || d).join(" + ");
+
+  const block = el("div", "mode-block lineup-block preset-block");
+
+  const list = el("div", "lineup-list");
+  list.setAttribute("role", "radiogroup");
+  list.setAttribute("aria-label", "人数与同桌阵容");
+  const options = presets.map((p) => ({ value: p.preset.id }));
+  const btns = {};
+  presets.forEach((entry) => {
+    const b = el("button", "lineup-opt");
+    b.type = "button";
+    b.dataset.preset = entry.preset.id;
+    b.setAttribute("role", "radio");
+    b.tabIndex = -1;
+    const label = entry.label && entry.label !== entry.preset.id ? entry.label : roster(entry);
+    b.appendChild(el("span", "lineup-label", `${entry.preset.players} 人 · ${label}`));
+    b.appendChild(el("span", "lineup-dot"));
+    b.addEventListener("click", () => {
+      selected = entry;
+      sync();
+    });
+    b.addEventListener("keydown", (ev) => onRadioKey(ev, options, selected.preset.id, (next) => {
+      selected = presets.find((p) => p.preset.id === next) || selected;
+      sync();
+      btns[next]?.focus({ preventScroll: true });
+    }));
+    btns[entry.preset.id] = b;
+    list.appendChild(b);
+  });
+  block.appendChild(list);
+
+  // 棋种公开选项：默认值以目录声明为准，缺席取第一项。
+  const chosen = {};
+  for (const opt of Array.isArray(g.options) ? g.options : []) {
+    if (!opt || typeof opt.key !== "string") continue;
+    const choices = optionChoices(opt);
+    if (!choices.length) continue;
+    chosen[opt.key] = String(opt.default ?? choices[0].value);
+    if (!choices.some((c) => c.value === chosen[opt.key])) chosen[opt.key] = choices[0].value;
+    const row = el("div", "hands-row");
+    row.appendChild(el("span", "hands-label", opt.label || opt.key));
+    const select = el("select", "option-select");
+    select.dataset.option = opt.key;
+    select.setAttribute("aria-label", opt.label || opt.key);
+    for (const choice of choices) {
+      const option = el("option", "", choice.label);
+      option.value = choice.value;
+      select.appendChild(option);
+    }
+    select.value = chosen[opt.key];
+    select.addEventListener("change", () => {
+      chosen[opt.key] = select.value;
+    });
+    row.appendChild(select);
+    block.appendChild(row);
+  }
+
+  const hint = el("p", "mode-hint");
+  block.appendChild(hint);
+
+  const actions = el("div", "card-actions");
+  const start = el("button", "btn primary mode-start", "开始对局");
+  start.type = "button";
+  start.addEventListener("click", () => createMatch({ kind, preset: selected.preset, options: chosen }, start));
+  actions.appendChild(start);
+  block.appendChild(actions);
+
+  function sync() {
+    applyRadioState(options.map((o) => o.value), selected.preset.id, btns);
+    hint.textContent = `${selected.preset.players} 人同桌：${roster(selected)}`;
+  }
+  sync();
+  return block;
 }
 
 const LINEUP_STORE_KEY = "gamehub_hub_lineup";
@@ -837,12 +1003,12 @@ function activeNote(active) {
 
 /* ---------------- 开局 ---------------- */
 
-async function createMatch({ kind, mode, difficulty, level, opponent = "ai", lineup, hands }, btn) {
+async function createMatch({ kind, mode, difficulty, level, opponent = "ai", lineup, hands, preset, options }, btn) {
   const prev = btn.textContent;
   btn.disabled = true;
   btn.textContent = "开局中…";
   try {
-    const body = createMatchPayload(kind, { mode, difficulty, level, opponent, lineup, hands });
+    const body = createMatchPayload(kind, { mode, difficulty, level, opponent, lineup, hands, preset, options });
     const data = await api("/matches", { method: "POST", body });
     const m = data && data.match;
     if (!m || !m.id) throw new Error("开局响应缺少对局信息");
@@ -1000,6 +1166,7 @@ renderSkeleton();
 init();
 bindIdentity();
 bindAvatar();
+initOnlineHub();
 loadIdentity();
 
 /* ---------------- 玩家身份（hero 右侧折叠卡 · 只有显示名） ----------------

@@ -25,12 +25,12 @@
  * 本模块零浏览器全局依赖（Node --test 直测）；IO 一律由调用方注入。
  */
 
-import { normalizeMode, driverOf, getHostAgentName } from "./mode.js";
+import { normalizeMode, driverOf, getHostAgentName } from "./mode.js?v=k19";
 
 /** Kind -> Chinese display name. The lobby (cards/title) and the match page share one
  * copy so the previously triplicated literals cannot drift; a server-provided
  * game_name wins when present (see normalizeActiveMatch). */
-export const GAME_NAMES = { gomoku: "五子棋", reversi: "黑白棋", doudizhu: "斗地主", chess: "国际象棋" };
+export const GAME_NAMES = { gomoku: "五子棋", reversi: "黑白棋", doudizhu: "斗地主", chess: "国际象棋", aeroplane: "飞行棋", uno: "UNO" };
 
 const SEAT_NAMES = ["黑方", "白方"];
 
@@ -80,6 +80,8 @@ export function normalizeActiveMatch(raw) {
   // 与后端 modes.normalize_mode_options 的推断一致。
   const fallbackDriver = practice ? driverOf(raw) : "";
   const lineup = txt(mo && mo.lineup).toLowerCase();
+  // 教练/队友阵容（preset 的 coach 角色）：座位身份按驱动判定，不按名字猜。
+  const coach = txt(mo && mo.nori_role).toLowerCase() === "coach";
   const shownPlayers = players.map((p) => {
     if (p.human || p.named) return p;
     const driver = p.driver || fallbackDriver;
@@ -92,9 +94,11 @@ export function normalizeActiveMatch(raw) {
     id,
     kind,
     gameName: txt(raw.game_name) || GAME_NAMES[kind] || kind || "对局",
+    labels: Array.isArray(raw.labels) ? raw.labels.map(txt) : [],
     mode,
     practice,
     lineup,
+    coach,
     players: shownPlayers,
     source: normalizeSource(raw.source),
     status: normalizeStatus(raw.status),

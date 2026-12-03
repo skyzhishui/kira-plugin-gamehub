@@ -4,8 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>游戏中心</title>
+  <meta name="referrer" content="no-referrer">
   <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20100%20100'%3E%3Ctext%20y='.9em'%20font-size='90'%3E%E2%99%9F%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="./app.css?v=k2">
+  <link rel="stylesheet" href="./app.css?v=k37">
   <script>
     /* 主题跟随 KiraAI WebUI（本页不提供独立切换），与宿主 stores/app.ts 同一口径：
        localStorage["theme"]（"light"|"dark"）→ documentElement 上的 dark 类；
@@ -47,7 +48,7 @@
             <p class="hero-sub">与<span id="hero-agent">AI</span>对坐一局，或让陪练陪你练手</p>
           </div>
         </div>
-        <!-- 横幅下方一条细导航：连接状态 / 玩家身份 -->
+        <!-- 横幅下方一条细导航：连接状态 / 玩家身份 / 在线大厅 / 视图切换，桌面同一行放完 -->
         <div class="hero-bar">
           <span id="hub-conn" class="conn-chip loading"><i class="dot"></i><span id="hub-conn-label">加载中</span></span>
           <details id="identity" class="identity">
@@ -82,8 +83,84 @@
               </div>
             </div>
           </details>
+          <!-- 在线大厅：Kira 宿主鉴权后的服务端登录入口。固定令牌只提交一次
+               （不落浏览器存储、不进链接），本机棋桌与对局完全不受影响；
+               读不到在线接口时整张卡隐藏。 -->
+          <details id="online" class="identity online" data-state="idle">
+            <summary>
+              <i class="id-dot" aria-hidden="true"></i>
+              <span>在线大厅<span id="online-state" class="online-state" aria-live="polite">· 未连接</span></span>
+            </summary>
+            <div class="identity-body">
+              <p id="online-meta" class="identity-meta">连上后可以和别的机器的人同坐一桌；本机棋桌不用登录。</p>
+
+              <!-- Startup preference: only decides whether the saved login is used
+                   the next time the game hub service starts. Off by default;
+                   temporary offline keeps it, forget-login keeps it too. -->
+              <div class="online-pref">
+                <label class="online-toggle" for="online-auto-login">
+                  <input id="online-auto-login" type="checkbox" aria-describedby="online-pref-note">
+                  启动时自动登录
+                </label>
+                <p id="online-pref-note" class="identity-note">勾选后，下次启动游戏中心服务时会用已保存的登录自动上线；不勾选就不会。临时离线不影响这一项。</p>
+              </div>
+              <p id="online-link-err" class="id-err hidden" role="alert"></p>
+              <!-- Read-only note lives outside the form / saved-login body so it
+                   stays visible in both states. -->
+              <p id="online-readonly-note" class="identity-note online-warn hidden">当前 WebUI 是只读部署，不能在这里登录或操作大厅。</p>
+
+              <form id="online-form" class="hidden" novalidate>
+                <p id="online-server-note" class="identity-note online-fixed hidden">服务器地址已由插件配置固定，只需填写令牌。</p>
+                <label class="id-field" for="online-url">服务器地址</label>
+                <input id="online-url" type="url" inputmode="url" autocomplete="off" spellcheck="false"
+                       placeholder="https://lobby.example.com 或 127.0.0.1:8081"
+                       aria-describedby="online-url-err">
+                <p id="online-url-err" class="id-err hidden" role="alert"></p>
+
+                <div class="id-field"><label for="online-token">登录令牌</label></div>
+                <div class="online-token-row">
+                  <input id="online-token" type="password" autocomplete="new-password" spellcheck="false"
+                         autocapitalize="off" autocorrect="off" placeholder="服务端配置的固定令牌"
+                         aria-describedby="online-token-note online-token-err">
+                  <button id="online-token-eye" class="online-eye" type="button"
+                          aria-pressed="false" aria-controls="online-token">显示</button>
+                </div>
+                <p id="online-token-err" class="id-err hidden" role="alert"></p>
+                <p id="online-login-err" class="id-err hidden" role="alert"></p>
+                <p id="online-token-note" class="identity-note">令牌只用于登录这一次，不会保存在浏览器或链接里。</p>
+                <button id="online-connect" class="btn primary sm" type="submit">登录大厅</button>
+              </form>
+
+              <div id="online-body" class="hidden">
+                <p id="online-offline-note" class="identity-note online-warn hidden">登录已经保存，当前不在线。点「上线」用已保存的登录重新连接；本机的棋桌照常可用。</p>
+                <div id="online-profiles" class="online-profiles"></div>
+                <div id="online-agent-room" class="online-agent hidden" aria-label="AI 队友的房间"></div>
+                <p id="online-summary" class="identity-meta"></p>
+                <div class="online-actions">
+                  <button id="online-connect-now" class="btn primary sm hidden" type="button">上线</button>
+                  <button id="online-disconnect" class="btn ghost sm hidden" type="button">离线</button>
+                  <button id="online-refresh" class="btn ghost sm" type="button">刷新</button>
+                  <button id="online-forget" class="btn ghost sm" type="button" title="清除这台机器保存的登录；启动时自动登录的勾选会保留">忘记登录</button>
+                </div>
+                <p class="identity-note">「离线」只是暂时断开，凭据和启动设置都保留；「忘记登录」会清掉这台机器保存的凭据（启动设置按勾选保留），服务器上的登记还在。</p>
+              </div>
+            </div>
+          </details>
+          <!-- 视图切换：本地棋桌 / 在线大厅。两个面板互斥，各自占满页面宽度。
+               并入 hero-bar 同一行，省掉单独一条 tab 导航带来的整行高度。 -->
+          <nav class="hub-tabs" role="tablist" aria-label="游戏中心视图">
+            <button id="tab-local" class="hub-tab is-active" type="button" role="tab"
+                    aria-selected="true" aria-controls="panel-local">本地棋桌</button>
+            <button id="tab-online" class="hub-tab" type="button" role="tab"
+                    aria-selected="false" aria-controls="panel-online" tabindex="-1">
+              在线大厅<span id="tab-online-count" class="chip tab-count hidden"></span>
+            </button>
+          </nav>
         </div>
       </header>
+
+      <div id="panel-local" class="hub-panel" role="tabpanel" aria-labelledby="tab-local">
+
 
       <section id="continue-slot" class="hidden" aria-label="进行中的对局"></section>
 
@@ -103,8 +180,81 @@
       <footer class="hub-foot">
         <p class="hub-note">对局记录保存在插件数据目录里；座位口令只用于本页对局请求，不会上传到其它服务。</p>
       </footer>
+      </div><!-- /panel-local -->
+
+      <div id="panel-online" class="hub-panel hidden" role="tabpanel" aria-labelledby="tab-online">
+
+        <!-- 在线大厅（连接后才出现）：在线名单 / 房间目录 / 大厅聊天；进了房间就换成房间视图。
+             放独立一整行而不是塞进 hero 折叠卡，避免展开后把棋桌列表挤到屏幕外。 -->
+        <section id="online-hall" class="online-hall hidden" aria-label="在线大厅">
+          <div class="hall-head">
+            <div class="hall-title-wrap">
+              <p class="hall-eyebrow"><i class="live-dot"></i><span id="hall-title">在线大厅</span></p>
+              <p id="hall-sub" class="hall-sub">在线成员、房间目录与大厅聊天</p>
+            </div>
+            <span id="hall-count" class="chip"></span>
+            <div class="hall-actions">
+              <button id="online-create-open" class="btn primary sm" type="button">创建房间</button>
+              <button id="online-agent-create-open" class="btn ghost sm" type="button">AI 开一桌</button>
+              <button id="online-hall-refresh" class="btn ghost sm" type="button">刷新</button>
+            </div>
+          </div>
+          <div id="online-lobby" class="hall-grid"></div>
+          <div id="online-room" class="online-room hidden"></div>
+        </section>
+
+        <!-- 未连接时的落地卡：令牌只在顶部抽屉提交一次 -->
+        <section id="online-connect-prompt" class="online-connect hidden" aria-label="连接在线大厅">
+          <p class="connect-eyebrow"><i class="id-dot" aria-hidden="true"></i>在线大厅</p>
+          <h2 id="online-connect-title">连上别人的机器，一起下棋打牌</h2>
+          <p id="online-connect-note" class="connect-note">在线大厅用一台独立服务器做裁判。填写服务器地址和登录令牌后就能看到在线玩家、
+            开房和聊天；本机的棋桌不用登录。</p>
+          <button id="online-connect-open" class="btn primary" type="button">打开连接设置</button>
+        </section>
+      </div><!-- /panel-online -->
     </div>
   </main>
-  <script type="module" src="./hub.js?v=k2"></script>
+  <!-- 建房弹窗：不常驻占卡片空间；取消不发任何请求。 -->
+  <dialog id="room-dialog" class="hub-dialog" aria-labelledby="room-dialog-title">
+    <form method="dialog" class="dialog-form">
+      <header class="dialog-head">
+        <h2 id="room-dialog-title">创建房间</h2>
+        <button class="dialog-x" value="cancel" type="submit" aria-label="关闭">×</button>
+      </header>
+      <p class="dialog-note">选一个棋种开一间公开房，等对手进来就能开局。</p>
+      <label class="dialog-field">棋种
+        <select id="online-create-kind" aria-label="新房间的棋种"></select>
+      </label>
+      <p id="room-dialog-err" class="id-err hidden" role="alert"></p>
+      <footer class="dialog-actions">
+        <button id="online-create" class="btn primary" type="button">创建房间</button>
+        <button class="btn ghost" value="cancel" type="submit">取消</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- AI 开桌弹窗（同样只在点击后出现） -->
+  <dialog id="agent-dialog" class="hub-dialog" aria-labelledby="agent-dialog-title">
+    <form method="dialog" class="dialog-form">
+      <header class="dialog-head">
+        <h2 id="agent-dialog-title">让本机 AI 开一桌</h2>
+        <button class="dialog-x" value="cancel" type="submit" aria-label="关闭">×</button>
+      </header>
+      <p class="dialog-note">AI 用自己在大厅的身份开桌；公开房会出现在列表里，非公开房只能靠房间号加入。</p>
+      <label class="dialog-field">棋种
+        <select id="online-agent-kind" aria-label="AI 新房间的棋种"></select>
+      </label>
+      <label class="dialog-field">可见性
+        <select id="online-agent-visibility" aria-label="AI 的桌是否公开"></select>
+      </label>
+      <p id="agent-dialog-err" class="id-err hidden" role="alert"></p>
+      <footer class="dialog-actions">
+        <button id="online-agent-create" class="btn primary" type="button">AI 开一桌</button>
+        <button class="btn ghost" value="cancel" type="submit">取消</button>
+      </footer>
+    </form>
+  </dialog>
+
+<script type="module" src="./hub.js?v=k70"></script>
 </body>
 </html>
