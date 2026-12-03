@@ -248,6 +248,37 @@ function lineupPlanOf(lineup) {
   return plan ? { lineup: key, ...plan } : null;
 }
 
+/* ---------------- 座位预设（飞行棋等 2–4 人棋种，目录 seat_presets） ----------------
+ * 目录项 seat_presets（engine 目录下发）是开局入口，服务端按预设 id 派生座位
+ * 驱动与角色；载荷只写 { players, mode_options:{preset}, options:{…} }，不再
+ * 重复前台推导 lineup/seat_drivers。计划只用于渲染按钮文案与人数校验，
+ * 任何脏项（缺 id、人数与驱动不符、人类不在首座）一律丢弃，旧目录（无该
+ * 字段）返回空数组，大厅自然回落到两座位/三人桌旧入口。 */
+
+export function presetPlanOf(preset) {
+  if (!preset || typeof preset !== "object") return null;
+  const { id, players, seat_drivers: drivers, nori_seat, nori_role } = preset;
+  if (typeof id !== "string" || !id.trim() || !Array.isArray(drivers)
+      || !Number.isInteger(players) || players < 2 || drivers.length !== players
+      || drivers[0] !== "human" || !drivers.slice(1).every((d) => ["turn", "agent", "bot"].includes(d))) return null;
+  return { id, players, drivers, noriSeat: nori_seat, noriRole: nori_role };
+}
+
+/** 目录项 → 预设选项 [{preset,label,default}]。label 走与阵容同一套称呼收敛，
+ * 并把目录可能残留的 {host} 占位换成宿主名（后端通常已渲染，这里兜底）。 */
+export function seatPresetsOf(game, agentName) {
+  if (!Array.isArray(game && game.seat_presets)) return [];
+  return game.seat_presets.flatMap((preset) => {
+    const plan = presetPlanOf(preset);
+    if (!plan) return [];
+    return [{
+      preset,
+      label: friendlyLineupLabel(preset.label, plan.id, agentName).replaceAll("{host}", getHostAgentName()),
+      default: preset.default === true,
+    }];
+  });
+}
+
 export function lineupHint(lineup, agentName) {
   const key = normalizeLineup(lineup) || "nori_agent";
   const raw = LINEUP_HINTS[key];
@@ -282,7 +313,7 @@ export function isThreeSeatMatch(match) {
  * the three-seat condition must exist only once, otherwise the two-seat/three-seat
  * boundary drifts between the two call sites again.
  * Source priority: status.waitingOn (number or single-element array) -> view.toPlay
- * (two-seat games) -> view.turn (three-seat games or a seat index >= 2).
+ * (two-seat games) -> view.turn (chess color, three-seat games or a seat index >= 2).
  * At match end view.turn is null and ``+null === 0`` with ``Number.isInteger(0)``
  * true, so null has to be excluded explicitly; otherwise "nobody is waiting" is
  * misread as "waiting on seat 0". */
@@ -294,6 +325,10 @@ export function turnSeatOf(match) {
     wo = st.waitingOn[0];
   }
   const v = match.view;
+  if (wo == null && v && match.kind === "chess") {
+    if (v.turn === "w") wo = 0;
+    else if (v.turn === "b") wo = 1;
+  }
   if (wo == null && v && (+v.toPlay === 1 || +v.toPlay === 2)) wo = +v.toPlay - 1;
   if (wo == null && v && v.turn != null && Number.isInteger(+v.turn) && +v.turn >= 0 && (+v.turn >= 2 || isThreeSeatMatch(match))) {
     wo = +v.turn;
@@ -313,7 +348,10 @@ export function seatDriverOf(match, seatIndex) {
   const mo = match.mode_options && typeof match.mode_options === "object" ? match.mode_options : null;
   const drivers = mo && Array.isArray(mo.seat_drivers) ? mo.seat_drivers : null;
   if (drivers && drivers.length) {
-    const full = drivers.length >= 3;
+    // 全席对齐（含人类座位 0）：schema >= 2 或首项就是 human；2 席新局也写全
+    // ["human","turn"]。旧格式只列座位 1..n-1（如 ["turn","agent"]），仍按
+    // 下标 -1 读取，旧对局语义不变。
+    const full = mo.schema >= 2 || drivers[0] === "human";
     const rawValue = full ? drivers[idx] : idx >= 1 ? drivers[idx - 1] : "";
     const raw = String(rawValue == null ? "" : rawValue).trim().toLowerCase();
     if (raw === "turn" || raw === "agent" || raw === "bot" || (raw === "human" && idx === 0)) return raw;
@@ -368,11 +406,13 @@ export function seatIdentity(match, seat, index) {
   return seat.kind === "bot" ? "bot" : "";
 }
 
-/** 身份小片（3 座位紧凑版）：驱动方决定归属，不误挂人设名。 */
-export function seatIdentityLabel(match, seat, index) {
+/** 身份小片（3 座位紧凑版）：驱动方决定归属，不误挂人设名。
+ * `name` 可覆盖「人设名」这一格：在线房间的 AI 座位用的是在线昵称，
+ * 不是本机人设；缺省仍是宿主主 agent 名。 */
+export function seatIdentityLabel(match, seat, index, name = null) {
   if (!seat || seat.kind === "human") return "";
   const identity = seatIdentity(match, seat, index);
-  if (identity === "nori") return getHostAgentName();
+  if (identity === "nori") return name != null ? String(name) : getHostAgentName();
   if (identity === "agent") return "对手";
   if (identity === "bot") return "陪练";
   return "";
@@ -447,7 +487,9 @@ function normalizeKind(v) {
   return String(v == null ? "" : v).trim().toLowerCase();
 }
 
-/** Prefer the match capability flag; older snapshots fall back to known kinds. */
+/** 三档等级是否对该局开放：优先 MatchView.supports_levels（后端能力声明，
+ * 国际象棋因此自动出现）；旧后端/旧快照缺字段时按 LEGACY_TURN_KINDS 保守回落。
+ * 陪练局/终局是否展示由调用方叠加 levelVisible / 对局状态。 */
 export function supportsLevels(match) {
   if (!match || typeof match !== "object") return false;
   if (typeof match.supports_levels === "boolean") return match.supports_levels;
@@ -624,11 +666,49 @@ export function canDelegate(match) {
 
 const SEAT_FALLBACK_NAMES = ["黑方", "白方"];
 
-/** Prefer match-provided seat labels over the traditional black-first order. */
+/** 座位执色标签：优先本局 labels（棋盘类 seat_labels，如国际象棋 seat 0=白方），
+ * 缺席再按传统棋色（seat 0=黑方）。返回短标签，直接用于座位名兜底与日志。 */
 export function seatLabelOf(labels, index) {
   const list = Array.isArray(labels) ? labels : [];
   const label = list[index] == null ? "" : String(list[index]).trim();
-  return label || SEAT_FALLBACK_NAMES[index] || `座位 ${(index || 0) + 1}`;
+  if (label) return label;
+  return SEAT_FALLBACK_NAMES[index] || `座位 ${(index || 0) + 1}`;
+}
+
+/** Board stone color is label-driven; old frames retain black-first seat order. */
+const STONE_COLOUR_CLASSES = ["c-pink", "c-blue", "c-gold", "c-violet"];
+const STONE_COLOURS = { 粉: STONE_COLOUR_CLASSES[0], 蓝: STONE_COLOUR_CLASSES[1], 金: STONE_COLOUR_CLASSES[2], 紫: STONE_COLOUR_CLASSES[3] };
+
+/** 非黑白棋色（飞行棋 粉/蓝/金/紫）按本局 labels 的色名取专用色标，绝不按 seat 序号；
+ * 色值与 games/aeroplane/logic.js 的 COLOUR_THEME 同源，样式在 app.css 的 c-* 上。
+ * 未知色名仍走调用方 fallback，黑白棋色（国际象棋）逻辑不变。 */
+export function stoneClass(labels, index, fallback = index === 0 ? "s1" : "s2") {
+  const label = seatLabelOf(labels, index);
+  if (label.includes("白")) return "s2";
+  if (label.includes("黑")) return "s1";
+  return STONE_COLOURS[label.replace(/方$/, "")] || fallback;
+}
+
+/** 座位色标的统一入口：飞行棋直接读 view.players[].colour（label 可能缺失、是旧文案
+ * 或非颜色别名，不能作为取色依据）；其它棋种仍按 labels 的黑白判定。 */
+export function seatStoneClass(match, index, fallback) {
+  const colour = match?.view?.players?.[index]?.colour;
+  if (String(match?.kind || "") === "aeroplane" && Number.isInteger(colour) && STONE_COLOUR_CLASSES[colour]) {
+    return STONE_COLOUR_CLASSES[colour];
+  }
+  return stoneClass(match?.labels, index, fallback);
+}
+
+const CARD_MARK_KINDS = new Set(["doudizhu", "uno"]);
+
+/** 玩家名旁的身份小标：牌类用牌形小标，其余棋种沿用棋色/色标（五子棋、
+ * 黑白棋、国际象棋的黑白子，飞行棋的粉/蓝/金/紫）。
+ *
+ * UNO 两人局走的是「非三席」渲染分支，若直接套 `seatStoneClass` 会回落成
+ * 五子棋的黑白子——牌桌没有黑白方语义。三席牌局由头像分支承载，不受影响。 */
+export function seatMarkClass(match, index, fallback) {
+  if (CARD_MARK_KINDS.has(String(match?.kind || ""))) return "card-ic";
+  return `stone-ic ${seatStoneClass(match, index, fallback)}`;
 }
 
 export function seatColorName(label) {
@@ -636,7 +716,8 @@ export function seatColorName(label) {
 }
 
 /** 座位展示名：服务端下发的真实名字优先，绝不再按模式强行改写；名字缺席时，
- * 陪练局进阶对手座位兜底「对手」、规则陪练座位兜底「陪练」，其余按棋色兜底。
+ * 陪练局进阶对手座位兜底「对手」、规则陪练座位兜底「陪练」，其余先按本局
+ * seat_labels（国际象棋 seat 0=白方，与通用棋色相反），再按棋色兜底。
  * 人设本人局（含 legacy ai 座位局）同样保持服务端名字。防冒充由头像归属保证：
  * 陪练局人设头像只进队友区，绝不挂对手位。 */
 export function seatDisplay(seat, index, practice, labels) {
@@ -648,11 +729,12 @@ export function seatDisplay(seat, index, practice, labels) {
 }
 
 /** 座位上的身份小片：人设本人局 ai 座位=人设名；陪练局进阶对手座位=「对手」、
- * 陪练座位=「陪练」（名字本身已展示，不写死任何人设名）。 */
-export function seatKindLabel(seat, practice) {
+ * 陪练座位=「陪练」（名字本身已展示，不写死任何人设名）。
+ * `name` 可覆盖人设名（在线房间 = 在线 AI 昵称），缺省仍是宿主主 agent 名。 */
+export function seatKindLabel(seat, practice, name = null) {
   const kind = seat && seat.kind;
   // turn-driven ai seat = the host AI itself, not the plugin persona.
-  if (kind === "ai") return practice ? "对手" : getHostAgentName();
+  if (kind === "ai") return practice ? "对手" : name != null ? String(name) : getHostAgentName();
   if (kind === "bot") return "陪练";
   return "";
 }
@@ -661,12 +743,13 @@ export function seatKindLabel(seat, practice) {
 
 /** 代下时的状态行文案：本方回合 = 代下中；对方回合 = 已开启等待接手。
  * 不可代下（非本人/未开启）返回 null，由调用方走原状态逻辑。
- * act 可选「代打」（牌类用词），默认「代下」保持棋类文案不变。 */
-export function delegatedTurnStatus({ mine, delegated, myTurn, act } = {}) {
+ * act 可选「代打」（牌类用词），默认「代下」保持棋类文案不变。
+ * name 可覆盖执行代下的名字（在线房间 = 在线 AI 昵称），缺省沿用宿主主 agent 名。 */
+export function delegatedTurnStatus({ mine, delegated, myTurn, act, name = null } = {}) {
   if (!mine || !delegated) return null;
   const word = String(act || "") === "代打" ? "代打" : "代下";
   // Delegation is done by the host agent (it drives the notice turn).
-  const who = getHostAgentName();
+  const who = name != null ? String(name) : getHostAgentName();
   return myTurn
     ? { kind: "delegated", text: `${who}${word}中…` }
     : { kind: "wait", text: `${word}已开启：轮到你时${who}接手` };
@@ -677,12 +760,26 @@ export function delegatedTurnStatus({ mine, delegated, myTurn, act } = {}) {
 /** 开局载荷（后端 room.create(mode_options=…) 规范形态）。mode 缺失（旧入口/
  * 旧后端）→ 旧契约 { kind, opponent }。practice 缺 difficulty → 默认 easy。
  * 三人桌阵容（lineup）：写入 lineup + 座位驱动派生值，2 座位调用方不会传。
+ * 座位预设（preset，飞行棋等）：只写人数 + preset id + 棋种公开选项，服务端
+ * 按预设派生驱动/角色；players 可由预设计划补全，options 原样透传。
  * level 只在显式给出时写入：nori / agent 局带三档，陪练局不带。 */
-export function createMatchPayload(kind, { mode, difficulty, opponent, lineup, hands, level } = {}) {
+export function createMatchPayload(kind, { mode, difficulty, opponent, lineup, hands, level, preset, players, options } = {}) {
+  const setup = {};
+  const presetPlan = presetPlanOf(preset);
+  const count = players ?? presetPlan?.players;
+  if (Number.isInteger(count) && count >= 2) setup.players = count;
+  if (options && typeof options === "object" && !Array.isArray(options) && Object.keys(options).length) {
+    setup.options = { ...options };
+  }
+  const presetId = presetPlan?.id ?? (typeof preset === "string" ? preset.trim() : "");
+  if (presetId) {
+    return { kind, ...setup, mode_options: { preset: presetId } };
+  }
   const plan = lineupPlanOf(lineup);
   if (plan) {
     const payload = {
       kind,
+      ...setup,
       mode_options: {
         lineup: plan.lineup,
         seat_drivers: [...plan.drivers],
@@ -691,14 +788,14 @@ export function createMatchPayload(kind, { mode, difficulty, opponent, lineup, h
         delegation: false,
       },
     };
-    if (hands != null && String(hands).trim() !== "") payload.options = { hands: String(hands).trim() };
+    if (hands != null && String(hands).trim() !== "") payload.options = { ...setup.options, hands: String(hands).trim() };
     return payload;
   }
   const lvl = normalizeLevel(level) || "intermediate";
   const withLevel = level != null && String(level).trim() !== "";
   const m = normalizeMode(mode);
   if (m === "nori") {
-    return { kind, mode_options: { mode: "nori", ...(withLevel ? { level: lvl } : {}) } };
+    return { kind, ...setup, mode_options: { mode: "nori", ...(withLevel ? { level: lvl } : {}) } };
   }
   if (m === "practice") {
     const diff = normalizeDifficulty(difficulty) || "easy";
@@ -706,6 +803,7 @@ export function createMatchPayload(kind, { mode, difficulty, opponent, lineup, h
     // 陪练局不写 level（后端也会忽略）。
     return {
       kind,
+      ...setup,
       mode_options: {
         mode: "bot",
         difficulty: diff,
@@ -713,7 +811,7 @@ export function createMatchPayload(kind, { mode, difficulty, opponent, lineup, h
       },
     };
   }
-  return { kind, opponent: opponent === "bot" ? "bot" : "ai" };
+  return { kind, ...setup, opponent: opponent === "bot" ? "bot" : "ai" };
 }
 
 /** 代下开关动作体（client_version 由调用方按现有 act() 约定附加）。 */
@@ -724,10 +822,20 @@ export function delegateAction(enabled) {
 /** 重开/我也来一局的载荷：优先沿用当前对局的模式、难度与三档等级；mode 全缺时
  * 按座位构成推断（bot 座位局 → 陪练局规范载荷，与后端 legacy 回填一致；
  * 其余回落旧推断——对手座位 kinds：无 ai/bot 时按 bot，与原 deriveOpponent 同语义）。
- * 三人桌：阵容与局数（view.options.hands）一并沿用。 */
+ * 三人桌：阵容与局数（view.options.hands）一并沿用。
+ * 座位预设局：preset id + 人数沿用；公开规则选项（飞行棋 takeoff）从对局视图
+ * 恢复——服务端把 takeoff 放在 view.view.takeoff（观战同样可见），不在
+ * view.options 里，所以这里以视图为准。 */
 export function restartPayload(view) {
   const rawKind = String((view && view.kind) || "");
   const kind = /^[a-z][a-z0-9_]*$/.test(rawKind) ? rawKind : "gomoku";
+  const mo = view?.mode_options;
+  if (typeof mo?.preset === "string" && mo.preset.trim()) {
+    const players = view?.seats?.length || view?.view?.players?.length || mo.seat_drivers?.length;
+    const options = { ...view.options };
+    if (Array.isArray(view.view?.takeoff)) options.takeoff = view.view.takeoff.includes(5) ? "56" : "6";
+    return createMatchPayload(kind, { preset: mo.preset, players, options });
+  }
   const lineup = lineupOf(view);
   if (lineup) {
     const hands = view && view.options && view.options.hands != null ? view.options.hands : undefined;

@@ -181,7 +181,7 @@ function installFetch(handler) {
   globalThis.fetch = async (url, opts = {}) => {
     const call = { url: String(url), method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null };
     calls.push(call);
-    const out = handler(call);
+    const out = await handler(call);
     const status = out.status || 200;
     return {
       ok: status >= 200 && status < 300,
@@ -237,7 +237,7 @@ test("mergeMessages：POST 回包与 WS 同 id 撞车只保留一条（无重复
 });
 
 test("mergeMessages：WS 合成 id 与库回填 id 不同、同文本 2s 内 → 只留一条；超过窗口各留一条", () => {
-  const ws = { id: "", ts: 1_700_000_000_000, role: "agent", sender: "汐祈", text: "这手走天元" };
+  const ws = msg("ws:legacy:1700000000000", 1_700_000_000_000, "agent", "汐祈", "这手走天元");
   const withWs = mergeMessages([], [ws]);
   assert.equal(withWs.list.length, 1);
   const backfill = mergeMessages(withWs.list, [
@@ -555,6 +555,38 @@ test("面板：POST 成功 → 乐观追加服务端回包（含发送者/时间
   }
 });
 
+test("spectator panel aligns only its own rows and deduplicates POST, live and replay by id", async () => {
+  const host = new FakeEl("div");
+  const player = { ...msg("1", 1_700_000_000_000, "player", "Host", "hi"), mine: false };
+  const other = { ...msg("2", 1_700_000_001_000, "spectator", "Guest", "hello"), mine: false };
+  const own = { ...msg("3", 1_700_000_002_000, "spectator", "Guest", "hello"), mine: true };
+  const env = mountPanel({
+    panelHost: host,
+    handler: (call) => call.method === "POST"
+      ? ok({ message: own })
+      : ok({ enabled: true, messages: [player, other, own] }),
+  });
+  try {
+    globalThis.document.body = { dataset: { spectator: "true" } };
+    assert.equal(env.panel.onAgentMessage({ type: "chat_message", ...own }), true);
+    const input = byClass(host, "chat-win-text")[0];
+    input.value = own.text;
+    input.dispatch("input");
+    byClass(host, "chat-win-input")[0].dispatch("submit");
+    await flush();
+    assert.equal(env.net.calls.at(-1).method, "POST");
+    assert.equal(byClass(host, "chat-win-msg").length, 1);
+    await env.panel.refresh();
+    const rows = byClass(host, "chat-win-msg");
+    assert.deepEqual(rows.map((row) => row.classList.contains("mine")), [false, false, true]);
+    assert.deepEqual(rows.map((row) => byClass(row, "chat-win-who")[0].textContent), ["Host", "Guest", "Guest"]);
+    assert.equal(env.panel.onAgentMessage({ type: "chat_message", ...own }), false);
+    assert.equal(byClass(host, "chat-win-msg").length, 3);
+  } finally {
+    env.restore();
+  }
+});
+
 test("面板：WS agent_message → agent 行，sender 用宿主主 agent 名，同文 2s 内去重", async () => {
   const host = new FakeEl("div");
   const env = mountPanel({
@@ -615,6 +647,57 @@ test("面板：WS 帧带库内 id/ts（权威身份）→ 按 id 归并；refres
   }
 });
 
+test("refresh returns normalized persisted rows and the server clock even when already rendered, without an extra request", async () => {
+  const host = new FakeEl("div");
+  const text = "Same reply";
+  const row = { ...msg(42, 1_700_000_008, "agent", "Host", ` ${text} `), speech_source: "coach_reply" };
+  const mirror = { ...row, id: 41, ts: 1_700_000_007_900, speech_source: "match_say" };
+  const serverNowMs = 1_700_000_008_100;
+  const env = mountPanel({
+    panelHost: host,
+    handler: () => ok({ enabled: true, messages: [row, mirror], server_now_ms: serverNowMs }),
+  });
+  try {
+    assert.equal(await env.panel.load(), undefined, "initial history is not passed to the feed");
+    assert.deepEqual(await env.panel.refresh(), {
+      rows: [
+        { ...mirror, id: "41", text },
+        { ...row, id: "42", ts: 1_700_000_008_000, text },
+      ],
+      serverNowMs,
+    });
+    assert.equal(env.net.calls.length, 2, "one initial fetch and one reconnect fetch");
+    assert.equal(byClass(host, "chat-win-msg").length, 2);
+
+    const frame = { type: "agent_message", ts: row.ts, text, speech_source: row.speech_source };
+    assert.equal(env.panel.onAgentMessage({ ...frame, id: row.id }), false);
+    assert.equal(env.panel.onAgentMessage(frame), true);
+    assert.equal(env.panel.onAgentMessage(frame), true);
+  } finally {
+    env.restore();
+  }
+});
+
+test("an in-flight chat refresh is inert after navigation disposes the panel", async () => {
+  const host = new FakeEl("div");
+  let complete;
+  const response = new Promise((resolve) => { complete = resolve; });
+  const env = mountPanel({ panelHost: host, handler: () => response });
+  try {
+    const initial = env.panel.load();
+    const refill = env.panel.refresh();
+    env.panel.destroy();
+    complete(ok({ enabled: true, messages: [{ ...msg(42, 1_700_000_008_000, "agent", "Host", "Late"), speech_source: "coach_reply" }] }));
+    assert.equal(await refill, undefined);
+    await initial;
+    assert.deepEqual(env.panel.state().list, []);
+    assert.equal(env.panel.isLoaded(), false);
+    assert.equal(byClass(host, "chat-win-msg").length, 0);
+  } finally {
+    env.restore();
+  }
+});
+
 test("面板：refresh 无新行不重绘；请求失败静默（不打扰用户，hintError 不变）", async () => {
   const host = new FakeEl("div");
   let messages = [msg("7", 1_700_000_001_000, "agent", "汐祈", "先看你想怎么输")];
@@ -629,7 +712,7 @@ test("面板：refresh 无新行不重绘；请求失败静默（不打扰用户
   try {
     await env.panel.load();
     const rowsBefore = byClass(host, "chat-win-msg").length;
-    await env.panel.refresh();
+    assert.equal((await env.panel.refresh()).serverNowMs, undefined, "old backends provide no replay clock");
     assert.equal(byClass(host, "chat-win-msg").length, rowsBefore, "无新行不重绘");
     messages = [...messages, msg("8", 1_700_000_002_000, "agent", "汐祈", "下一手 B6")];
     await env.panel.refresh();
@@ -887,6 +970,33 @@ test("MatchConnection：agent_message 帧交给 onAgentMessage（默认 no-op，
   plain._onFrame({ data: JSON.stringify({ type: "agent_message", text: "x" }) });
 });
 
+test("MatchConnection applies the bootstrap snapshot before opening WS and drops a disposed snapshot", async () => {
+  const { MatchConnection } = await import("../shared/api.js");
+  const seen = [];
+  let resolveSnapshot;
+  const pending = new Promise((resolve) => { resolveSnapshot = resolve; });
+  const net = installFetch(() => pending);
+  const dom = installDom();
+  document.removeEventListener = () => {};
+  try {
+    const conn = new MatchConnection({ matchId: "m1", onMatch: (match) => seen.push(match.id) });
+    conn._openWs = () => seen.push("WS");
+    const startup = conn._bootstrap();
+    assert.deepEqual(seen, []);
+    resolveSnapshot(ok({ match: { id: "m1" } }));
+    await startup;
+    assert.deepEqual(seen, ["m1", "WS"]);
+
+    const retry = conn._bootstrap();
+    conn.destroy();
+    await retry;
+    assert.deepEqual(seen, ["m1", "WS"]);
+  } finally {
+    dom.restore();
+    net.restore();
+  }
+});
+
 /* ---------------- 源码接线断言 ---------------- */
 
 import fs from "node:fs";
@@ -900,7 +1010,7 @@ const readSrc = (name) => fs.readFileSync(path.resolve(here, "..", name), "utf8"
 
 test("match.js：只做接线（构造面板 / 喂 ui-config / 分发 agent_message），不内联聊天逻辑", () => {
   const src = readSrc("match.js");
-  assert.match(src, /import \{ createChatPanel \} from "\.\/chat-panel\.js"/, "引入独立模块");
+  assert.match(src, /import \{ createChatPanel \} from "\.\/chat-panel\.js(?:\?v=[^\"]+)?"/, "引入独立模块");
   assert.match(src, /createChatPanel\(\{/, "构造面板");
   assert.match(src, /chatWin\.applyUiConfig\(cfg\)/, "ui-config 喂给面板");
   assert.match(src, /onAgentMessage: \(frame\) =>/, "WS agent_message 分发");

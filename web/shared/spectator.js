@@ -19,26 +19,19 @@ export function spectatorCredential() {
   }
 }
 
-/** Validate the spectator-join response envelope: only { ok:true, data:{ credential, uid } }
- * with both fields non-empty strings is accepted. Server error envelopes, truncated
- * data and non-JSON bodies all throw, so undefined is never written into
- * sessionStorage (which would later send the literal "undefined" as a Bearer token).
- *
- * The server contract (host/spectator.py join) always emits `uid` as
- * `<match_id>:<hex digest>` and `credential` as a token_urlsafe string, so a numeric
- * uid is a shape violation, not an older format: it is rejected, never coerced. */
+/** Validate a successful join before storing its non-empty bearer credential. */
 export function parseSpectatorJoin(payload) {
   const data = payload && typeof payload === "object" ? payload.data : null;
   const credential = data && typeof data.credential === "string" ? data.credential.trim() : "";
-  const uid = data && typeof data.uid === "string" ? data.uid.trim() : "";
-  if (!payload || payload.ok !== true || !credential || !uid) {
+  if (!payload || payload.ok !== true || !credential) {
     const reason = payload && typeof payload.error === "string" ? payload.error.trim() : "";
     throw new Error(reason || text("观战邀请被拒绝", "Invitation rejected"));
   }
-  return { credential, uid };
+  return { credential };
 }
 
 export async function enterSpectator(matchId) {
+  sessionStorage.removeItem(`gamehub_spectator_uid_${matchId}`);
   const fragment = new URLSearchParams(location.hash.slice(1));
   const token = fragment.get("invite") || sessionStorage.getItem(`gamehub_invite_${matchId}`) || "";
   if (!token) throw new Error(text("请使用有效的观战邀请链接。", "Open a valid spectator invitation."));
@@ -67,7 +60,6 @@ export async function enterSpectator(matchId) {
     const reason = payload && typeof payload.error === "string" ? payload.error : "";
     throw new Error(reason || text("观战邀请被拒绝", "Invitation rejected"));
   }
-  const { credential, uid } = parseSpectatorJoin(payload);
+  const { credential } = parseSpectatorJoin(payload);
   sessionStorage.setItem(`gamehub_spectator_${matchId}`, credential);
-  sessionStorage.setItem(`gamehub_spectator_uid_${matchId}`, uid);
 }
