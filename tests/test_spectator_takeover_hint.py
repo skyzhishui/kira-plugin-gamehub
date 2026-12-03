@@ -37,7 +37,7 @@ async def test_hint_matches_live_agent_even_when_spectator_update_arrives_first(
         state = link.state()
         watched = state["spectator_room"]
         assert watched["takeover_available"] is True
-        assert "takeover" not in watched and watched["chat"]["events"] == [] and "hand" not in watched["view"]
+        assert "takeover" not in watched and "chat" not in watched and "hand" not in watched["view"]
         assert "takeover_available" not in state["agent_room"]
     link._request.assert_not_awaited()
 

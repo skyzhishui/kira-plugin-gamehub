@@ -315,6 +315,19 @@ class GamehubApi:
     def _display_name(self) -> str:
         return self._read_identity()["name"]
 
+    async def online_chat_history(self, scope: str, room: str | None = None, limit: str | None = None) -> dict[str, Any]:
+        """Public archived-message history for the fixed lobby/room sessions."""
+        try:
+            from ..chat_history import HistoryRequestInvalid, HistoryUnavailable, history_payload
+        except ImportError:  # standalone tests import plugin-root modules
+            from chat_history import HistoryRequestInvalid, HistoryUnavailable, history_payload
+        try:
+            return envelope(await history_payload(self._plugin, scope=scope or "", room=room, limit_raw=limit))
+        except HistoryRequestInvalid as exc:
+            raise ApiError(400, str(exc), "invalid_request") from None
+        except HistoryUnavailable as exc:
+            raise ApiError(503, str(exc), "history_unavailable") from None
+
     async def online_local_display(self, kind: str) -> str:
         if kind == "human":
             name = self._display_name()

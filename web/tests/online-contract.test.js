@@ -18,6 +18,7 @@ test("房间投影：AI 房只暴露安全标量，观战去掉私有状态", ()
     connected: true,
     agent_room: {
       id: ROOM, kind: "uno", status: "playing", owned: true, ready: true, can_start: false,
+      agent_driving: true,
       seat: 0, chair_epoch: 2, chairs: [{ seat: 0 }], token: "private-token",
     },
   });
@@ -26,7 +27,7 @@ test("房间投影：AI 房只暴露安全标量，观战去掉私有状态", ()
     view: { discard: "R1", hand: ["G5"], legal: ["play G5"], you: 0 },
   });
   assert.deepEqual(agentRoom, {
-    id: ROOM, kind: "uno", status: "playing", owned: true, ready: true, canStart: false, agentDriving: false, seated: false,
+    id: ROOM, kind: "uno", status: "playing", owned: true, ready: true, canStart: false, agentDriving: true, seated: false,
   });
   assert.equal(spectatorRoom.viewerRole, "spectator");
   assert.equal(spectatorRoom.seat, null);

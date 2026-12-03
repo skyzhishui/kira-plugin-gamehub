@@ -5518,3 +5518,33 @@ html.dark {
 /* 房间聊天底部的回填入口（只在活跃房间出现）。 */
 .online-room .chat-foot { display: flex; padding-top: 2px; }
 .online-room .chat-foot .chat-more { width: 100%; min-height: 28px; }
+
+/* ---------------- 在线聊天：本地历史 + 实时增量 ----------------
+ * 乐观行只做轻微提示；连接/缺口状态是一行文字 + 重试按钮，不遮挡消息。 */
+.online-line.is-pending { opacity: .72; }
+.online-line.is-pending .line-body::after {
+  content: "发送中…";
+  margin-left: 6px;
+  font-size: 11px;
+  color: var(--muted, #6b7280);
+}
+.chat-status,
+.chat-gap {
+  margin: 0 8px 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted, #6b7280);
+}
+.chat-gap { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.chat-gap-retry { margin-left: auto; }
+.chat-win-quote {
+  margin: 2px 0 4px;
+  padding: 4px 8px;
+  border-left: 3px solid var(--line, rgba(120, 140, 170, .45));
+  border-radius: 6px;
+  background: var(--chip-bg, rgba(120, 140, 170, .12));
+  font-size: 12px;
+  line-height: 1.45;
+}
+.chat-win-quote.is-orphan { font-style: italic; opacity: .8; }
+.chat-win-quote-name { display: block; font-weight: 600; }

@@ -150,7 +150,7 @@ async function setup(t, handler) {
 
   // 每个用例一份全新模块实例（data URL 相同会被 ESM 缓存，用注释区分）。
   harnessSeq += 1;
-  const code = `${source}\nexport { ONLINE, renderRoom, renderHall, loadMoveHistory, roomContext, capability, pollMoveLog };\n// case-${harnessSeq}`;
+  const code = `${source}\nstartRoomChatLink = () => {}; startLobbyChatLink = () => {};\nexport { ONLINE, renderRoom, renderHall, loadMoveHistory, roomContext, capability, pollMoveLog };\n// case-${harnessSeq}`;
   const hub = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
 
   const moveCalls = () => calls.filter((call) => call.body?.type === "room.move.history")

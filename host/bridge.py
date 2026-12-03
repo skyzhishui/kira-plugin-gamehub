@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Awaitable, Callable
 
-OutboundSink = Callable[[str, Any], Awaitable[None]]
+OutboundSink = Callable[[str, Any], Awaitable[str | None]]
 
 _outbound_sink: OutboundSink | None = None
 
@@ -16,12 +16,16 @@ def set_outbound_sink(sink: OutboundSink | None) -> None:
     _outbound_sink = sink
 
 
-async def emit_outbound(sid: str, chain: Any) -> None:
-    """Forward one outbound chain to the runtime; silently drop when unwired."""
+async def emit_outbound(sid: str, chain: Any) -> str | None:
+    """Forward one outbound chain to the runtime; silently drop when unwired.
+
+    Returns the platform id reported by the sink (the authority ``msg_id`` for
+    adapters that relay), so the caller can stamp the same outgoing history row.
+    """
     sink = _outbound_sink
     if sink is None:
-        return
-    await sink(sid, chain)
+        return None
+    return await sink(sid, chain)
 
 
 def project_chat_line(line: dict[str, Any], *, spectator_uid: str | None = None) -> dict[str, Any]:

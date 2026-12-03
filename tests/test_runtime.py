@@ -93,7 +93,7 @@ async def test_outbound_sink_forwards_only_lobby_sticker_chains():
     from core.chat.message_utils import MessageChain
 
     module = _load_runtime()
-    direct = AsyncMock()
+    direct = AsyncMock(return_value="gh-online-m-1796000000000-00000001-abcd")
     runtime = module.GamehubRuntime(types.SimpleNamespace(_online_chat=types.SimpleNamespace(delivered_direct=direct)))
     inline = base64.b64encode(b"test attachment").decode()
     sticker = MessageChain([Text("caption"), Sticker(sticker=inline)])
@@ -102,7 +102,9 @@ async def test_outbound_sink_forwards_only_lobby_sticker_chains():
         await runtime._on_outbound(module.LOBBY_SID, MessageChain([element]))
     direct.assert_not_awaited()
 
-    await runtime._on_outbound(module.LOBBY_SID, sticker)
+    # The authority id comes back so the adapter result can stamp the same
+    # outgoing history row (otherwise the live echo has no shared dedup key).
+    assert await runtime._on_outbound(module.LOBBY_SID, sticker) == "gh-online-m-1796000000000-00000001-abcd"
     direct.assert_awaited_once_with(sticker)
     del runtime.plugin._online_chat
     await runtime._on_outbound(module.LOBBY_SID, sticker)

@@ -127,7 +127,7 @@ async def test_transfer_reprojects_the_committed_owner_without_allocating_a_chai
     else:
         assert events[1:] == [("agent", "room.subscribe")] + ([] if watching else [("human", "spectate.subscribe")])
         assert human.room is None and human.spectator_id == ROOM and agent.room["seat"] is None
-        assert human.spectator["chat"]["events"] == []
+        assert "chat" not in human.spectator
         assert link.agent_room()["owned"] is True
 
 
@@ -176,7 +176,7 @@ async def test_spectator_filters_foreign_and_malformed_waiting_data(tmp_path, pr
     await snapshot(link, human, rows, watching=True, preview=preview, view={"hand": ["secret"]},
                    chat={"seq": 0, "events": []})
     watched = link.state()["spectator_room"]
-    assert watched["view"] is None and watched["chat"]["events"] == [] and "seat_transfer" not in watched
+    assert watched["view"] is None and "chat" not in watched and "seat_transfer" not in watched
     row, = watched["occupants"]
     assert set(row) == {"identity_id", "seat", "ready", "profile"}
     assert row["seat"] == 2 and row["ready"] is True and "private" not in row["profile"]

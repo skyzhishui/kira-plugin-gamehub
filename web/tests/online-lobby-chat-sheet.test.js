@@ -17,6 +17,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as online from "../shared/online-core.js";
+import * as chatLive from "../chat-live.js";
 
 const source = readFileSync(new URL("../online-hub.js", import.meta.url), "utf8");
 const css = readFileSync(new URL("../app.css", import.meta.url), "utf8");
@@ -50,12 +51,12 @@ function makeNode(tag = "div", doc = null) {
   const node = {
     tagName: String(tag).toUpperCase(),
     id: "",
-    textContent: "",
     value: "",
     dataset: {},
     children: [],
     attrs: {},
     handlers: new Map(),
+    _text: "",
     isConnected: true,
     visible: true,
     scrollTop: 0,
@@ -68,6 +69,13 @@ function makeNode(tag = "div", doc = null) {
       getPropertyValue(name) { return props.get(name) ?? ""; },
     },
     appendChild(child) { child.parentNode = node; node.children.push(child); return child; },
+    insertBefore(child, ref) {
+      const at = ref ? node.children.indexOf(ref) : -1;
+      child.parentNode = node;
+      if (at < 0) node.children.push(child);
+      else node.children.splice(at, 0, child);
+      return child;
+    },
     setAttribute(name, value) { node.attrs[name] = String(value); },
     getAttribute(name) { return node.attrs[name] ?? null; },
     removeAttribute(name) { delete node.attrs[name]; },
@@ -120,6 +128,15 @@ function makeNode(tag = "div", doc = null) {
       return out;
     },
   };
+  // 浏览器语义：textContent = "" 会清空子节点（重建聊天列表依赖这一点）。
+  Object.defineProperty(node, "textContent", {
+    configurable: true,
+    get: () => node._text + node.children.map((child) => (child && child.textContent) || "").join(""),
+    set: (value) => {
+      node._text = String(value == null ? "" : value);
+      if (node._text === "") node.children = [];
+    },
+  });
   node.classList = classListOf(names);
   Object.defineProperty(node, "className", {
     get: () => [...names].join(" "),
@@ -185,7 +202,7 @@ function collectChildren(root, parts, out) {
   }
 }
 
-function harness({ narrow = true, vvHeight = 640 } = {}) {
+function harness({ narrow = true, vvHeight = 640, createChatLink = null } = {}) {
   const byIdMap = new Map();
   let column = null;
   let narrowMode = narrow;
@@ -278,10 +295,12 @@ function harness({ narrow = true, vvHeight = 640 } = {}) {
   byIdMap.set("online-hall", hall);
 
   const context = runInNewContext(`${hub}\n
-    ({ ONLINE, lobbyChatColumn, chatDayInfo, applyLobbyChatSheet, toggleLobbyChatSheet,
+    ({ ONLINE, lobbyChatColumn, ensureLobbyChatView, renderLobbyChatHistory,
+       chatDayInfo, applyLobbyChatSheet, toggleLobbyChatSheet,
+       applyLobbyChatDelta, startLobbyChatLink, setLobbyChatGap,
        openLobbyChatSheet, closeLobbyChatSheet, lobbyChatSheetOn, lobbyChatSheetNarrow,
        syncLobbyChatSheetSize, bindLobbyChatSheet, resetOnlineChatState, showHubTab });`, {
-    ...online, window, document, navigator: { onLine: true },
+    ...online, ...chatLive, ...(createChatLink ? { createChatLink } : {}), window, document, navigator: { onLine: true },
     location: { origin: "https://test.invalid" },
     addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
     setTimeout: (fn) => { void fn; return 0; },
@@ -310,12 +329,14 @@ function harness({ narrow = true, vvHeight = 640 } = {}) {
     /* 每次重建都把「已见序号」清零，否则第二批行会带 is-new 动画类干扰断言。
      * 事件先过一遍真实的 normalizeLobbyEvents：页面拿到的就是这一层归一化后的行。 */
     build(raw) {
-      context.ONLINE.lobbySeenSeq = 0;
       context.ONLINE.lobbyNewCount = 0;
       context.ONLINE.lobbyScroll = { top: 0, atBottom: true };
-      const next = context.lobbyChatColumn(online.normalizeLobbyEvents(raw));
-      column = next;
-      return next;
+      // 面板常驻：重新灌一次本地历史等同于首载/重连，节点本身不重建。
+      const view = context.ensureLobbyChatView();
+      view.store.setHistory(raw);
+      context.renderLobbyChatHistory(view);
+      column = view.col;
+      return column;
     },
     scroller(node) { return byId(node, "lobby-chat"); },
     button(node) { return byId(node, "lobby-chat-expand"); },
@@ -358,9 +379,11 @@ function at(daysFromToday, hours, minutes, seconds = 0) {
   d.setDate(d.getDate() + daysFromToday);
   return Math.floor(d.getTime() / 1000);
 }
+/** 行形状与插件 `/online/chat/history` 一致（ts 是 epoch 毫秒）。 */
 const line = (seq, ts, { uid = "u1", display = "阿空", kind = "" } = {}) => ({
-  msg_id: `m-${seq}`, seq, ts, text: `第 ${seq} 句`,
-  sender: { identity_id: uid, display, kind },
+  id: `m-${seq}`, msg_id: `m-${seq}`, ts: ts ? ts * 1000 : 0,
+  text: `第 ${seq} 句`, uid, sender: display,
+  role: kind === "agent" ? "agent" : "player",
 });
 
 /* ---------------- 1. 天分隔 ---------------- */
@@ -427,13 +450,110 @@ test("同一天只有一条日期分隔；缺少时间戳的行不插分隔也�
 
   // 两条都没有 ts：不分隔（也没有「今天」冒充），行照常渲染。
   const noTs = h.build([
-    { msg_id: "a-1", seq: 1, text: "没有时间" },
-    { msg_id: "a-2", seq: 2, text: "也没有" },
+    { id: "a-1", msg_id: "a-1", text: "没有时间" },
+    { id: "a-2", msg_id: "a-2", text: "也没有" },
   ]);
   const rows = h.scroller(noTs).children;
   assert.equal(rows.length, 2);
   assert.equal(rows.filter((n) => n.classList.contains("chat-day")).length, 0);
   assert.deepEqual(rows.map((n) => n.dataset.msgId), ["a-1", "a-2"]);
+});
+
+/* ---------------- 1b. 增量顺序、乐观行与淘汰 ---------------- */
+
+const chatRows = (view) => view.scroller.children
+  .filter((node) => node.classList.contains("lobby-line"));
+
+test("ACK 晚于历史刷新：历史已有权威行时只删乐观节点，不出现两条", () => {
+  const h = harness();
+  h.build([line(9, noon(0), { uid: "u1", display: "我" })]);
+  const view = h.ensureLobbyChatView();
+  const pending = view.store.send({ rid: "review-r1", text: "同一句", sender: "我", uid: "u1" });
+  h.applyLobbyChatDelta(view, { added: [pending] });
+  assert.equal(chatRows(view).length, 2, "ACK 前短暂并存");
+  h.applyLobbyChatDelta(view, view.store.ack("review-r1", "m-9"));
+  assert.deepEqual(chatRows(view).map((node) => node.dataset.msgId), ["m-9"]);
+  assert.equal(view.nodes.has(pending.key), false);
+  assert.equal(view.store.byId("m-9").key, "msg:m-9");
+});
+
+test("实时迟到行按权威顺序插入，DOM 顺序始终等于 store.lines()", () => {
+  const h = harness();
+  h.build([line(3, noon(0)), line(4, noon(0))]);
+  const view = h.ensureLobbyChatView();
+  h.applyLobbyChatDelta(view, view.store.appendLive(line(7, noon(0))));
+  h.applyLobbyChatDelta(view, view.store.appendLive(line(6, noon(0))));
+  h.applyLobbyChatDelta(view, view.store.appendLive(line(5, noon(0))));
+  assert.deepEqual(chatRows(view).map((node) => node.dataset.msgId), ["m-3", "m-4", "m-5", "m-6", "m-7"]);
+  assert.deepEqual(view.store.lines().map((row) => row.msgId), ["m-3", "m-4", "m-5", "m-6", "m-7"]);
+});
+
+test("两条未 ACK 的乐观行按发送顺序排列，后发的不插到先发的前面", () => {
+  const h = harness();
+  h.build([]);
+  const view = h.ensureLobbyChatView();
+  const a = view.store.send({ rid: "a", text: "先发", sender: "我", uid: "u1" });
+  h.applyLobbyChatDelta(view, { added: [a] });
+  const b = view.store.send({ rid: "b", text: "后发", sender: "我", uid: "u1" });
+  h.applyLobbyChatDelta(view, { added: [b] });
+  const rows = chatRows(view);
+  assert.equal(rows[0], view.nodes.get(a.key));
+  assert.equal(rows[1], view.nodes.get(b.key));
+  assert.deepEqual(view.store.lines().map((row) => row.text), ["先发", "后发"]);
+});
+
+test("实时窗口淘汰时同步删掉 DOM 节点与节点索引", () => {
+  const h = harness();
+  h.build([]);
+  const view = h.ensureLobbyChatView();
+  view.store = chatLive.createChatStore({ scope: "lobby", keepMax: 2 });
+  h.renderLobbyChatHistory(view);
+  h.applyLobbyChatDelta(view, view.store.appendLive(line(1, noon(0))));
+  h.applyLobbyChatDelta(view, view.store.appendLive(line(2, noon(0))));
+  h.applyLobbyChatDelta(view, view.store.appendLive(line(3, noon(0))));
+  assert.deepEqual(chatRows(view).map((node) => node.dataset.msgId), ["m-2", "m-3"]);
+  assert.equal(view.nodes.has("msg:m-1"), false);
+  assert.equal(view.store.byId("m-1"), null);
+});
+
+test("历史同步成功后清掉旧的 gap 提示", () => {
+  let callbacks = null;
+  const h = harness({
+    createChatLink: (opts) => {
+      callbacks = opts;
+      return { start() {}, stop() {} };
+    },
+  });
+  const view = h.ensureLobbyChatView();
+  h.ONLINE.data = { connected: true, writable: true, profiles: {}, lobby: { roster: [], rooms: [] } };
+  h.startLobbyChatLink();
+  assert.ok(callbacks, "链接已建立");
+  h.setLobbyChatGap(view, { gap: true, attempt: 1, remaining: 1, exhausted: true });
+  assert.equal(view.gap.classList.contains("hidden"), false, "缺口提示先可见");
+  callbacks.onHistory({ lines: [line(1, noon(0))], window: 10, cursor: { epoch: "e", offset: 1 } });
+  assert.equal(view.gap.classList.contains("hidden"), true, "成功同步后提示消失");
+  assert.equal(h.ONLINE.lobbyChatGap, null);
+});
+
+test("大厅聊天链接报错时给出可见状态，恢复 live 后收起", () => {
+  let callbacks = null;
+  const h = harness({
+    createChatLink: (opts) => {
+      callbacks = opts;
+      return { start() {}, stop() {} };
+    },
+  });
+  const view = h.ensureLobbyChatView();
+  h.ONLINE.data = { connected: true, writable: true, profiles: {}, lobby: { roster: [], rooms: [] } };
+  h.startLobbyChatLink();
+  assert.ok(callbacks, "链接已建立");
+
+  callbacks.onStatus("error");
+  assert.equal(view.status.classList.contains("hidden"), false, "WS error 不能被静默吞掉");
+  assert.match(view.status.textContent, /聊天连接出错/);
+
+  callbacks.onStatus("live");
+  assert.equal(view.status.classList.contains("hidden"), true, "恢复后收起旧错误");
 });
 
 /* ---------------- 2. 整屏面板状态 ---------------- */
@@ -967,13 +1087,14 @@ test("放大按钮只挂在大厅聊天列，且带 aria 关联", () => {
   assert.equal(h.scroller(column).id, "lobby-chat");
 });
 
-test("renderLobbyBlocks 每次重建都把状态写回，天分隔真的插在消息循环里", () => {
-  // DOM 单测只能替它调一次 apply；这里钉住页面侧那一行，删掉就会红。
+test("renderLobbyBlocks 挂回常驻聊天列并写回状态；天分隔插在增量里", () => {
   const render = source.slice(source.indexOf("function renderLobbyBlocks"));
+  assert.match(render.slice(0, 700), /appendChild\(lobbyChatColumn\(\)\)/, "聊天列是常驻节点，不能被每轮重建");
   assert.match(render.slice(0, 700), /applyLobbyChatSheet\(\);/, "重建结尾必须写回放大状态");
-  const column = source.slice(source.indexOf("function lobbyChatColumn"), source.indexOf("function updateChatJump"));
-  assert.match(column, /el\("div", "chat-day", day\.label\)/, "天分隔要插在消息循环里");
-  assert.match(column, /prev = null;/, "跨天要断开分组");
+  assert.match(render.slice(0, 700), /startLobbyChatLink\(\);/, "大厅可见时才建立聊天链接");
+  const column = source.slice(source.indexOf("function appendLobbyChatLine"), source.indexOf("function updateLobbyChatLine"));
+  assert.match(column, /el\("div", "chat-day", day\.label\)/, "天分隔要插在增量里");
+  assert.match(column, /view\.last = null;/, "跨天要断开分组");
 });
 
 /* 房间/观战接管这一条只能读源码钉住：renderHall 要建整个大厅外壳（几十个 $ 节点），

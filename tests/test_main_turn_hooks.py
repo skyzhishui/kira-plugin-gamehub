@@ -168,11 +168,14 @@ def test_kira_registered_online_route_and_tool_sets():
     components = registry._plugin_components[MAIN.PLUGIN_ID]
     online = {(r["method"], r["path"]): r["auth"] for r in components.api_routes
               if r["func"].__module__ == MAIN.__name__ and r["path"].startswith("/online")}
-    assert online == {("GET", "/online"): True, **{
-        ("POST", f"/online/{op}"): True for op in (
+    assert online == {
+        ("GET", "/online"): True,
+        ("GET", "/online/chat/history"): True,
+        ("GET", "/online/chat/media/{kind}/{media_id}"): True,
+        **{("POST", f"/online/{op}"): True for op in (
             "login", "logout", "preferences", "connect", "disconnect", "profile", "command", "agent/join", "agent/control",
-        )
-    }}
+        )},
+    }
     assert set(components.tools) == {
         "game_list", "game_new", "game_state", "game_resign", "game_room_create", "game_room_join", "game_room_leave",
     }
@@ -301,6 +304,28 @@ async def test_online_preference_routes_delegate_to_existing_write_facade():
         assert await method(plugin, request) is write.return_value
         write.assert_awaited_once_with(request, op)
         write.reset_mock()
+
+
+@pytest.mark.asyncio
+async def test_online_message_sent_backfills_the_single_host_row():
+    from unittest.mock import AsyncMock
+
+    platform_id = "gh-online-m-0000000000001-00000001-abcd"
+    finish = AsyncMock()
+    delivered = AsyncMock(return_value=platform_id)
+    plugin = _plugin(_HookDirector(_Grant()))
+    plugin.ctx = types.SimpleNamespace(
+        message_history=types.SimpleNamespace(finish_outgoing=finish))
+    plugin._online_chat = types.SimpleNamespace(delivered=delivered)
+    event = types.SimpleNamespace(sid=MAIN.LOBBY_SID)
+    action = object()
+    result = types.SimpleNamespace(ok=True, history_id="record-1", message_id=None)
+
+    await MAIN.GamehubPlugin.record_window_reply(plugin, event, action, result)
+
+    delivered.assert_awaited_once_with(event, action)
+    finish.assert_awaited_once_with("record-1", status="sent", platform_message_id=platform_id)
+    assert result.message_id == platform_id
 
 
 @pytest.mark.asyncio

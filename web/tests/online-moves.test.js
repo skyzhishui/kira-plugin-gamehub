@@ -15,6 +15,7 @@ import {
   publicCommandPayload,
   roomToMatchView,
 } from "../shared/online.js";
+import { roomMatch } from "../online-room.js";
 
 const room = "gm3k5m7p2r4t5v6x";
 const page = {
@@ -134,6 +135,8 @@ test("the moves capability bit is tri-state, like every other optional bit", () 
   assert.equal(normalizeCapabilities({}).moves, null);
   assert.equal(normalizeCapabilities({ moves: "yes" }).moves, null);
   assert.equal(normalizeCapabilities(null).moves, null);
+  // 代打不是能力位：本地执子开关不经过 /online 的 capability 字段。
+  assert.equal(normalizeCapabilities({ agent_driving: true }).moves, null);
 });
 
 test("roomToMatchView passes the log rows and their cursor through to renderLog", () => {
@@ -216,4 +219,30 @@ test("local AI control preserves both occupants on seat cards", () => {
   assert.equal(match.seats[0].kind, "human");
   assert.equal(match.seats[1].name, "opp AI");
   assert.equal(match.seats[1].kind, "ai");
+});
+
+test("a driven opponent seat keeps the occupant in the shared view; the Kira wrapper shows the driver", () => {
+  const wire = {
+    room_id: room, kind: "gomoku", status: "playing", viewer_role: "player", seat: 0,
+    chairs: [
+      { seat: 0, occupied: true, ready: true,
+        profile: { identity_id: "id_" + "h".repeat(22), kind: "human", display: "me" } },
+      { seat: 1, occupied: true, ready: true,
+        profile: { identity_id: "id_" + "o".repeat(22), kind: "human", display: "opp" },
+        driver: { identity_id: "id_" + "b".repeat(22), kind: "agent", display: "opp AI" } },
+    ],
+    view: { stones: [] },
+  };
+  const base = normalizeRoom(wire);
+  // 共享投影只认椅主：谁在出手是公开 driver 提示，不属于座位身份。
+  const match = roomToMatchView(base);
+  assert.equal(match.seats[0].name, "me");
+  assert.equal(match.seats[0].kind, "human");
+  assert.equal(match.seats[1].name, "opp");
+  assert.equal(match.seats[1].kind, "human");
+  // Kira 的房间包装层按驱动者取名字/阵营（对手席），本方席保持椅主。
+  const wrapped = roomMatch(base);
+  assert.equal(wrapped.seats[0].name, "me");
+  assert.equal(wrapped.seats[1].name, "opp AI");
+  assert.equal(wrapped.seats[1].kind, "ai");
 });

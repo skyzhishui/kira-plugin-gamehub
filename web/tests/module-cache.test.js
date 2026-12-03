@@ -16,7 +16,7 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
     "online-hub.js": [
       "./shared/api.js", "./shared/online-core.js",
       // 棋盘模块改由共享渲染核心统一挂载：registry 的入口在 shared/match-render.js。
-      "./shared/match-render.js", "./chat-panel.js", "./online-room.js",
+      "./shared/match-render.js", "./chat-panel.js", "./online-room.js", "./chat-live.js",
     ],
     "shared/online-core.js": ["./online.js", "./online.js", "./online.js"],
   };
@@ -25,7 +25,8 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
     ["hub.js → ./online-hub.js", 50],
     ["online-hub.js → ./shared/online-core.js", 42],
     ["online-hub.js → ./chat-panel.js", 21],
-    ["online-hub.js → ./online-room.js", 9],
+["online-hub.js → ./online-room.js", 13],
+    ["online-hub.js → ./chat-live.js", 3],
     ["online-hub.js → ./shared/match-render.js", 20],
     ["online-room.js → ./shared/match-render.js", 20],
     ["online-room.js → ./shared/online-core.js", 42],

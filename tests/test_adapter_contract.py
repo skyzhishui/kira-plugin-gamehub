@@ -196,3 +196,26 @@ async def test_unwired_sink_drops_silently(adapter_harness):
         "room", adapter_harness.MessageChain([])
     )
     assert result.ok is True
+
+
+async def test_adapter_reports_the_relayed_platform_id(adapter_harness):
+    """A relaying sink's authority id must reach the host's outgoing row.
+
+    Proactive sticker sends bypass ON_MESSAGE_SENT; the only place the host can
+    learn the online ``msg_id`` is this result, and without it history and the
+    live echo show the same line twice in the online panel.
+    """
+    from host import bridge
+
+    async def sink(sid: str, chain: object) -> str:
+        return "gh-online-m-1796000000000-00000001-abcd"
+
+    bridge.set_outbound_sink(sink)
+    try:
+        result = await adapter_harness.im.send_group_message(
+            "lobby", adapter_harness.MessageChain([])
+        )
+    finally:
+        bridge.set_outbound_sink(None)
+    assert result.ok is True
+    assert result.message_id == "gh-online-m-1796000000000-00000001-abcd"

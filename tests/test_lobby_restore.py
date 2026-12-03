@@ -87,11 +87,11 @@ async def test_exit_waits_for_matching_snapshot_and_ignores_replays(tmp_path, mo
         await link._on_frame(role, _state(2, restore["rid"]), ws=Socket())
         await link._on_frame(role, _state(2), ws=ws)
         assert not role.pending[restore["rid"]][0].done()
-        await link._on_frame(role, _state(rid=restore["rid"], events=[HISTORY]), ws=ws)
-        assert await asyncio.wait_for(command, 1) == {"applied": applied}
-        assert link._lobby["events"] == [HISTORY]
         await link._on_frame(role, _state(rid=restore["rid"]), ws=ws)
-        assert link._lobby["events"] == [HISTORY]
+        assert await asyncio.wait_for(command, 1) == {"applied": applied}
+        assert link._lobby == {"rooms": [], "roster": []}
+        await link._on_frame(role, _state(rid=restore["rid"]), ws=ws)
+        assert link._lobby == {"rooms": [], "roster": []}
         assert not role.pending
         live.assert_not_called()
     finally:
@@ -163,7 +163,7 @@ async def test_failed_restore_does_not_resume_spectating(tmp_path, monkeypatch, 
             await ws.close()
         elif failure == "malformed":
             invalid = _state(rid=restore["rid"])
-            invalid["payload"]["events"] = None
+            invalid["payload"]["rooms"] = None
             ws.incoming.put_nowait(invalid)
         elif failure == "cancel":
             command.cancel()

@@ -349,15 +349,21 @@ class GamehubRuntime:
     #  Outbound rendering
     # ------------------------------------------------------------------
 
-    async def _on_outbound(self, sid: str, chain: Any) -> None:
-        """Forward lobby stickers even when the host has no reply batch for the send."""
+    async def _on_outbound(self, sid: str, chain: Any) -> str | None:
+        """Forward lobby stickers even when the host has no reply batch for the send.
+
+        Returns the authority ``msg_id`` of that send so the adapter's result can
+        stamp the outgoing history row; a missing id is what duplicated own AI
+        stickers in the online panel (archived row + live echo, no shared key).
+        """
         logger.debug("gamehub: outbound reply on %s is attributed by its hook", sid)
         if sid != LOBBY_SID or (chat := getattr(self.plugin, "_online_chat", None)) is None:
-            return
+            return None
         from core.chat.message_elements import Sticker
 
         if any(isinstance(element, Sticker) for element in (getattr(chain, "message_list", ()) or ())):
-            await chat.delivered_direct(chain)
+            return await chat.delivered_direct(chain)
+        return None
 
     async def record_agent_line(
         self, sid: str, text: str, *, match_id: str = "", speech_source: str = "",

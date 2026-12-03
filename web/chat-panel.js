@@ -21,7 +21,7 @@
 
 import { api } from "./shared/api.js?v=k18";
 import { errorText } from "./shared/i18n.js";
-import { disposeChatMedia, mountChatMedia, normalizeChatMedia } from "./shared/kira-media.js?v=k1";
+import { disposeChatMedia, mountChatMedia, normalizeChatMedia } from "./shared/kira-media.js?v=k2";
 import { spectatorMode } from "./shared/spectator.js?v=k18";
 
 /* ---------------- 常量 ---------------- */
@@ -91,6 +91,14 @@ export function normalizeMessage(raw, normalizeMedia = normalizeChatMedia) {
   const ts = toMs(raw.ts);
   const fallback = text || `media:${mediaList.map((m) => m.ref || m.mediaId || m.kind).join(",")}`;
   const id = raw.id != null && String(raw.id) !== "" ? String(raw.id) : `x:${role}|${ts}|${fallback}`;
+  const quote = raw.quote && typeof raw.quote === "object" && String(raw.quote.msg_id || "").trim()
+    ? {
+      msg_id: String(raw.quote.msg_id).trim(),
+      ...(raw.quote.missing === true ? { missing: true } : {}),
+      ...(String(raw.quote.sender || "").trim() ? { sender: String(raw.quote.sender).trim() } : {}),
+      ...(String(raw.quote.text || "").trim() ? { text: String(raw.quote.text) } : {}),
+    }
+    : null;
   return {
     id,
     ts,
@@ -98,6 +106,7 @@ export function normalizeMessage(raw, normalizeMedia = normalizeChatMedia) {
     ...(typeof raw.mine === "boolean" ? { mine: raw.mine } : {}),
     ...(typeof raw.speech_source === "string" ? { speech_source: raw.speech_source } : {}),
     ...(mediaList.length ? { media: mediaList } : {}),
+    ...(quote ? { quote } : {}),
     sender: String(raw.sender == null ? "" : raw.sender).trim(),
     text,
   };
@@ -109,7 +118,7 @@ export function normalizeMessage(raw, normalizeMedia = normalizeChatMedia) {
  * Unclassified legacy agent rows retain the short text fallback for synthetic
  * WS ids. Explicit speech sources are deduplicated only by identity.
  */
-export function mergeMessages(list, incoming, normalizeMedia = normalizeChatMedia) {
+export function mergeMessages(list, incoming, normalizeMedia = normalizeChatMedia, { sort = true } = {}) {
   const out = Array.isArray(list) ? list.slice() : [];
   const index = new Map();
   out.forEach((m, i) => index.set(m.id, i));
@@ -129,7 +138,8 @@ export function mergeMessages(list, incoming, normalizeMedia = normalizeChatMedi
     out.push(msg);
     added.push(msg);
   }
-  out.sort((a, b) => a.ts - b.ts);
+  // ordered 模式（在线聊天）保留调用方顺序：历史是宿主时间顺序，实时尾已按 msg_id 排好。
+  if (sort) out.sort((a, b) => a.ts - b.ts);
   return { list: out.slice(-CHAT_KEEP_MAX), added };
 }
 
@@ -271,6 +281,9 @@ export function createChatPanel({
   transport = null,
   media = null,
   title = CHAT_TEXT.title,
+  ordered = false,
+  optimisticId = null,
+  orderKey = null,
 } = {}) {
   /* ---- 附件链路（词表 + 节点构建可替换） ---- */
   const mediaKit = {
@@ -315,6 +328,7 @@ export function createChatPanel({
   let collapsed = readCollapsed(storage);
   let nearBottom = true;
   let hintError = "";
+  let historyBoundary = 0;
   let loaded = false;
   let destroyed = false;
   let anonymousSpeech = 0;
@@ -431,6 +445,14 @@ export function createChatPanel({
     const t = chatClock(m.ts);
     if (t) meta.appendChild(el("span", "chat-win-time", t));
     main.appendChild(meta);
+    if (m.quote) {
+      const quote = el("blockquote", "chat-win-quote");
+      if (m.quote.missing === true) quote.classList.add("is-orphan");
+      if (m.quote.sender) quote.appendChild(el("span", "chat-win-quote-name", m.quote.sender));
+      quote.appendChild(el("span", "chat-win-quote-text",
+        m.quote.missing === true || !m.quote.text ? "引用了未知消息" : m.quote.text));
+      main.appendChild(quote);
+    }
     if (m.text) main.appendChild(el("div", "chat-win-bubble", m.text));
     if (m.media && m.media.length) {
       const mediaNode = mediaKit.mount(m.media, { key: m.id });
@@ -504,8 +526,10 @@ export function createChatPanel({
 
   /** 追加一批消息（GET 回填 / POST 回包 / WS 帧共用）。backfill 不累计未读。 */
   function ingest(incoming, { backfill = false } = {}) {
-    const merged = mergeMessages(list, incoming, mediaKit.normalize);
+    const merged = mergeMessages(list, incoming, mediaKit.normalize, { sort: !ordered });
     const added = merged.added.length;
+    // A bounded merge trims from the front, which can shorten the history prefix.
+    if (ordered) historyBoundary = Math.max(0, historyBoundary - (list.length + added - merged.list.length));
     list = merged.list;
     // 回填按「列表顺序」而不是服务端到达顺序渲染（契约是 ts 正序，但这里不信任）
     if (backfill) {
@@ -515,12 +539,30 @@ export function createChatPanel({
       return added;
     }
     if (added) {
-      // 整表重绘：空状态文案、首次填充、超出保留上限，或新消息不在末尾时
+      // ordered 模式：历史窗口保持原序，只把实时尾按权威 ID 排一次序。
+      let reordered = false;
+      if (orderKey && list.length > historyBoundary + 1) {
+        const head = list.slice(0, historyBoundary);
+        const tail = list.slice(historyBoundary);
+        const before = tail.map((m) => m.id).join("\u0000");
+        tail.sort((a, b) => {
+          const ka = orderKey(a);
+          const kb = orderKey(b);
+          if (ka === kb) return 0;
+          if (ka == null) return 1;
+          if (kb == null) return -1;
+          return String(ka) < String(kb) ? -1 : 1;
+        });
+        reordered = before !== tail.map((m) => m.id).join("\u0000");
+        if (reordered) list = head.concat(tail);
+      }
+      // 整表重绘：空状态文案、首次填充、超出保留上限、重排，或新消息不在末尾时
       const lastAddedIndex = Math.max(...merged.added.map((m) => list.indexOf(m)));
       if (
         scroller.children.length === 0 ||
         list.length - added === 0 ||
         list.length >= CHAT_KEEP_MAX ||
+        reordered ||
         lastAddedIndex !== list.length - 1
       ) {
         renderList();
@@ -578,17 +620,25 @@ export function createChatPanel({
     }
     sending = true;
     hintError = "";
+    const optimistic = typeof optimisticId === "function" ? String(optimisticId() || "") : "";
     renderInput();
+    if (optimistic) {
+      // 乐观行：先展示，ACK 后按权威 msg_id 去重/转正；失败再撤掉。
+      ingest([{ id: optimistic, ts: now(), role: "player", sender: "", text, mine: true }]);
+      scrollToLatest();
+    }
     try {
-      const data = await channel.send(text);
+      const data = await channel.send(text, { optimisticId: optimistic });
       if (destroyed) return;
       const msg = data && data.message ? data.message : null;
       // 只清掉已提交的文本（提交期间用户可能又打了字）
       if (clampChatText(input.value).trim() === text) input.value = "";
+      if (optimistic && data && data.replaceId) remove(optimistic);
       if (msg) ingest([msg]); // 服务端回包即为唯一真相，按 id 去重后追加
       scrollToLatest();
     } catch (err) {
       if (destroyed) return;
+      if (optimistic) remove(optimistic);
       const textOut = errorText(err, CHAT_TEXT.sendFailed);
       if (err && err.code === "chat_disabled") apiEnabled = false;
       hintError = textOut;
@@ -762,6 +812,34 @@ export function createChatPanel({
     renderInput();
   }
 
+  /** 撤掉单条（乐观行失败 / ACK 已被实时回声覆盖）。 */
+  function remove(id) {
+    if (destroyed) return false;
+    const key = String(id == null ? "" : id);
+    const at = list.findIndex((m) => m.id === key);
+    if (at < 0) return false;
+    list.splice(at, 1);
+    renderList();
+    renderJump();
+    return true;
+  }
+
+  /** 首载/重连：替换历史并接上保留的实时尾；仅历史前缀不参与实时排序。 */
+  function replaceAll(rows, { liveTail = [] } = {}) {
+    if (destroyed) return;
+    const stick = nearBottom;
+    const top = scroller.scrollTop;
+    const options = { sort: !ordered };
+    const head = mergeMessages([], Array.isArray(rows) ? rows : [], mediaKit.normalize, options).list;
+    const merged = mergeMessages(head, liveTail, mediaKit.normalize, options);
+    list = merged.list;
+    historyBoundary = Math.max(0, list.length - merged.added.length);
+    renderList();
+    renderJump();
+    if (stick) scrollToLatest();
+    else scroller.scrollTop = top;
+  }
+
   function destroy() {
     destroyed = true;
     if (typeof mediaKit.dispose === "function") mediaKit.dispose();
@@ -777,6 +855,8 @@ export function createChatPanel({
     refresh,
     sync,
     setEnabled,
+    remove,
+    replaceAll,
     applyUiConfig,
     onAgentMessage,
     setCollapsed,

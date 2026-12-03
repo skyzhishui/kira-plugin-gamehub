@@ -42,14 +42,14 @@ class GamehubIMCapability(IMCapability):
     async def send_direct_message(
         self, user_id: AdapterTargetId, message: MessageChain,
     ) -> KiraIMSentResult:
-        await emit_outbound(f"{NAME}:dm:{user_id}", message)
-        return KiraIMSentResult(ok=True)
+        platform_id = await emit_outbound(f"{NAME}:dm:{user_id}", message)
+        return KiraIMSentResult(ok=True, message_id=platform_id)
 
     async def send_group_message(
         self, group_id: AdapterTargetId, message: MessageChain,
     ) -> KiraIMSentResult:
-        await emit_outbound(f"{NAME}:gm:{group_id}", message)
-        return KiraIMSentResult(ok=True)
+        platform_id = await emit_outbound(f"{NAME}:gm:{group_id}", message)
+        return KiraIMSentResult(ok=True, message_id=platform_id)
 
 
 class GamehubAdapter(BaseAdapter):

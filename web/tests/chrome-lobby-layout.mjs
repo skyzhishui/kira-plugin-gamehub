@@ -35,10 +35,7 @@ const state = {
   lobby: {
     roster: [HUMAN, AGENT],
     rooms: [{ room_id: "lobby-room-1", kind: "uno", status: "waiting", capacity: 2, count: 1, joinable: true }],
-    events: Array.from({ length: 24 }, (_, i) => ({
-      msg_id: `m-${i + 1}`, seq: i + 1, ts: 1764000000 + i * 30,
-      sender: HUMAN, text: `大厅消息 ${i + 1}：用来撑出内部滚动`,
-    })),
+    events: [],
   },
   room: null,
   agent_room: { id: "agent-room-1", kind: "uno", status: "waiting", owned: true, ready: false, can_start: false },
@@ -46,9 +43,30 @@ const state = {
   installation_seated_rooms: [],
 };
 
+const chatLines = Array.from({ length: 24 }, (_, i) => ({
+  id: `m-${i + 1}`, msg_id: `m-${i + 1}`, role: "player",
+  sender: i % 3 === 0 ? AGENT.display : HUMAN.display,
+  uid: i % 3 === 0 ? AGENT.identity_id : HUMAN.identity_id,
+  text: `大厅消息 ${i + 1}：用来撑出内部滚动`,
+  ts: Date.now() - (24 - i) * 30_000, mine: i % 3 !== 0,
+}));
+
 const server = createServer(async (req, res) => {
   const { pathname } = new URL(req.url, "http://localhost");
   try {
+    if (pathname === `${API}/online/chat/history`) {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ ok: true, data: {
+        lines: chatLines, cursor: { epoch: "layout", offset: chatLines.length },
+        window: 50, scope: "lobby",
+      } }));
+      return;
+    }
+    if (pathname === `${API}/online/chat/ws`) {
+      res.statusCode = 404;
+      res.end();
+      return;
+    }
     if (pathname.startsWith(`${API}/`)) {
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ ok: true, data: state }));

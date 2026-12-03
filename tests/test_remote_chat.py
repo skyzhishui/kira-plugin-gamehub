@@ -13,32 +13,13 @@ import pytest
 from host.group_chat import _build_event, route_group_message
 from host.remote_chat import LobbyOrigin, OnlineChat, RoomScope
 from host.session import LOBBY_SID, ONLINE_ROOM_GROUP, ONLINE_ROOM_SID, PAGE_USER_ID, adapter_info
-from online import OnlineError, OnlineLink, _LOBBY_REFERENCES, _Role
+from online import OnlineError, OnlineLink, _Role
 
 _ROOM = "a" * 16
 
 
-async def test_external_spectator_broadcast_archives_once_without_triggering(tmp_path):
-    plugin = SimpleNamespace(settings=SimpleNamespace(page_chat_enabled=True), ctx=SimpleNamespace(
-        db=SimpleNamespace(save_chat_session=AsyncMock()), message_history=SimpleNamespace(record_incoming_safely=AsyncMock()),
-        adapter_mgr=SimpleNamespace(get_adapter=lambda _: SimpleNamespace(info=adapter_info())),
-        event_bus=SimpleNamespace(publish=AsyncMock())))
-    bridge = OnlineChat(plugin)
-    link = plugin.online_link = OnlineLink(tmp_path, on_spectator_chat=bridge.spectator)
-    event = {"scope": {"type": "room", "id": _ROOM}, "visibility": "room", "seq": 1, "seat": None,
-             "msg_id": "spectator-line", "role": "spectator", "text": "观众留言",
-             "sender": {"identity_id": "id_" + "s" * 22, "display": "Guest", "kind": "human"}}
-    for kind in ("human", "agent"):
-        role = link._roles[kind] = _Role(kind, "id_" + kind[0] * 22, room_id=_ROOM)
-        link._set_room(role, {"room_id": _ROOM, "status": "playing"})
-        await link._on_frame(role, {"type": "room.chat", "room": _ROOM, "payload": event})
-        assert role.room["chat"]["events"] == [event]
-    archived = plugin.ctx.message_history.record_incoming_safely
-    archived.assert_awaited_once()
-    message, sid, _ = archived.await_args.args
-    assert message.sender.nickname == "Guest" and message.message_id == "spectator-line"
-    assert sid == ONLINE_ROOM_SID and not message.is_mentioned and not message.is_notice
-    plugin.ctx.event_bus.publish.assert_not_awaited()
+def _mid(seq=1):
+    return f"m-{seq:013d}-{seq:08d}-abcd"
 
 
 class _Message:
@@ -70,12 +51,12 @@ class _Link:
         return True
 
     async def reply_as_agent(self, room: str, generation: str, text: str, *, media=None, write=None,
-                             current=None) -> bool:
+                             current=None) -> dict:
         self.sent.append((room, generation, text))
         self.media.append(media)
         self.writes.append(write)
         self.current.append(current)
-        return True
+        return {"applied": True, "msg_id": "m-0000000000001-00000001-abcd", "chat_seq": 1}
 
 
 def _reply(text: str):
@@ -230,7 +211,8 @@ async def test_delivered_sends_reply_through_current_link(monkeypatch):
     chat = OnlineChat(_Plugin(link))
     monkeypatch.setattr(chat, "is_live", lambda scope: True)
 
-    await chat.delivered(_Batch(RoomScope(_ROOM, "gen", link, "human", None)), _reply("hello"))
+    assert await chat.delivered(_Batch(RoomScope(_ROOM, "gen", link, "human", None)), _reply("hello")) \
+        == "gh-online-m-0000000000001-00000001-abcd"
 
     assert link.sent == [(_ROOM, "gen", "hello")]
 
@@ -240,7 +222,8 @@ async def test_text_reply_retries_the_original_payload_and_write_once(monkeypatc
     link = _Link()
     chat = OnlineChat(_Plugin(link))
     monkeypatch.setattr(chat, "is_live", lambda scope: True)
-    send = AsyncMock(side_effect=[OnlineError("remote_unavailable"), True])
+    send = AsyncMock(side_effect=[OnlineError("remote_unavailable"),
+                                  {"applied": True, "msg_id": _mid(), "chat_seq": 1}])
     monkeypatch.setattr(link, "reply_as_agent", send)
     batch = _Batch(RoomScope(_ROOM, "gen", link, "human", None))
     action = _reply("initial")
@@ -305,15 +288,24 @@ _AGENT = ("id_" + "a" * 22, "agent-gen")
 
 
 def _lobby_bridge():
+    own = {}
     link = SimpleNamespace(lobby_agent_scope=lambda: _AGENT, lobby_ingress_live=lambda *_: True,
-                           safe_chat_text=lambda _: True, reply_in_lobby=AsyncMock(return_value=True))
+                           safe_chat_text=lambda _: True,
+                           local_chat_identity=lambda: "id_" + "h" * 22,
+                           lobby_agent_uid=lambda: _AGENT[0], self_display=lambda _: "Agent",
+                           own_lobby_excerpt=lambda msg_id: own.get(msg_id),
+                           is_own_lobby=lambda msg_id: msg_id in own,
+                           remember_own_lobby=lambda msg_id, text, display: own.__setitem__(msg_id, (text, display)),
+                           live_store=lambda: SimpleNamespace(find=lambda *_: None),
+                           reply_in_lobby=AsyncMock(return_value={
+                               "applied": True, "msg_id": "m-0000000000001-00000001-abcd", "seq": 1}))
     plugin = _Plugin(link)
     plugin.ctx = SimpleNamespace(event_bus=SimpleNamespace(publish=AsyncMock()))
     return plugin, OnlineChat(plugin), link
 
 
 def _lobby_batch(scope=_AGENT, *, event_id="batch"):
-    origin = LobbyOrigin(("human", "human-gen"), scope, 1, "m-" + "a" * 16)
+    origin = LobbyOrigin(("human", "human-gen"), scope, 1, "m-0000000000001-00000001-abcd")
     event = SimpleNamespace(extra={"gamehub_lobby_chat": origin}, stop=Mock())
     return SimpleNamespace(sid=LOBBY_SID, event_id=event_id, messages=[event]), event
 
@@ -354,9 +346,9 @@ async def test_lobby_direct_sticker_upload_has_one_owner(fmt, text, tmp_path, mo
     elements = [Sticker(sticker=base64.b64encode(data).decode(), caption="not the text")]
     payload = {"text": text.strip()}
     if text:
-        agent.lobby_refs[msg_id] = 1
+        link.remember_own_lobby(msg_id, text, "Agent")
         elements += [Text(text), At(PAGE_USER_ID), Reply(msg_id)]
-        payload.update(mentions=[{"identity_id": human.uid}], quote={"seq": 1, "msg_id": msg_id})
+        payload.update(mentions=[{"identity_id": human.uid}], quote={"msg_id": msg_id})
     action = MessageChain(elements)
     media_id = "a" * 64
     upload = AsyncMock(return_value={"media_id": media_id})
@@ -372,6 +364,73 @@ async def test_lobby_direct_sticker_upload_has_one_owner(fmt, text, tmp_path, mo
     assert socket.await_args.args[:4] == (agent, "lobby.chat", {
         **payload, "media": {"kind": "image", "media_id": media_id},
     }, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mention", "quote"), [(True, False), (False, True), (True, True)])
+async def test_local_lobby_ack_marks_and_routes_reply_to_agent_ingress(mention, quote):
+    plugin, chat, link = _lobby_bridge()
+    plugin.ctx.adapter_mgr = SimpleNamespace(get_adapter=lambda _: SimpleNamespace(info=adapter_info()))
+    own = _mid(1)
+    link.remember_own_lobby(own, "own agent line", "Agent")
+    payload = {"text": "hello"}
+    if mention:
+        payload["mentions"] = [{"identity_id": _AGENT[0]}]
+    if quote:
+        payload["quote"] = {"msg_id": own}
+    msg_id, seq = _mid(5), 5
+    await chat.acknowledged_lobby(link, payload, {"applied": True, "msg_id": msg_id, "seq": seq})
+    event = plugin.ctx.event_bus.publish.await_args.args[0]
+    assert event.is_mentioned is True
+    assert event.extra["gamehub_lobby_chat"] == LobbyOrigin(
+        ("agent", _AGENT[1]), _AGENT, seq, msg_id,
+    )
+    batch = SimpleNamespace(sid=LOBBY_SID, event_id="batch", messages=[event])
+    assert chat._lobby_reply_route(batch, link) == (_AGENT, {("agent", _AGENT[1])})
+    await chat.delivered(batch, _reply("reply"))
+    link.reply_in_lobby.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_local_lobby_ack_without_mention_stays_unmentioned():
+    plugin, chat, link = _lobby_bridge()
+    plugin.ctx.adapter_mgr = SimpleNamespace(get_adapter=lambda _: SimpleNamespace(info=adapter_info()))
+    await chat.acknowledged_lobby(link, {"text": "plain"}, {
+        "applied": True, "msg_id": _mid(6), "seq": 6,
+    })
+    event = plugin.ctx.event_bus.publish.await_args.args[0]
+    assert event.is_mentioned is False
+    assert event.extra["gamehub_lobby_chat"].ingress == ("agent", _AGENT[1])
+
+
+@pytest.mark.asyncio
+async def test_lobby_direct_sticker_returns_canonical_id_without_second_send(tmp_path, monkeypatch):
+    from core.chat.message_elements import Sticker
+    from core.chat.message_utils import MessageChain
+
+    link = OnlineLink(tmp_path)
+    human = _Role("human", "id_" + "h" * 22, socket=SimpleNamespace(closed=False), lobby_generation="human-gen")
+    agent = _Role("agent", _AGENT[0], socket=SimpleNamespace(closed=False), lobby_generation=_AGENT[1])
+    for role in (human, agent):
+        role.ready.set()
+        link._roles[role.kind] = role
+    chat = OnlineChat(_Plugin(link))
+    batch, _ = _lobby_batch()
+    action = MessageChain([Sticker(sticker=base64.b64encode(_png()).decode())])
+    media_id = "a" * 64
+    ack_msg = _mid(7)
+    upload = AsyncMock(return_value={"media_id": media_id})
+    socket = AsyncMock(return_value={"applied": True, "msg_id": ack_msg, "seq": 7})
+    monkeypatch.setattr(link, "_request", upload)
+    monkeypatch.setattr(link, "_socket_command", socket)
+
+    platform_id = await chat.delivered_direct(action)
+    assert platform_id == "gh-online-" + ack_msg
+    assert await chat.delivered(batch, action) == platform_id
+    # The delivery hook consumes the ACK id; a repeated hook must not resend.
+    assert await chat.delivered(batch, action) is None
+    upload.assert_awaited_once()
+    socket.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -440,7 +499,10 @@ async def test_lobby_delivery_requires_event_id_and_records_only_success():
     link.reply_in_lobby.assert_not_awaited()
 
     batch, _ = _lobby_batch()
-    link.reply_in_lobby.side_effect = [False, True]  # Final live check failed, then a valid retry applied.
+    link.reply_in_lobby.side_effect = [
+        {"applied": False},
+        {"applied": True, "msg_id": "m-0000000000001-00000001-abcd", "seq": 1},
+    ]  # Final live check failed, then a valid retry applied.
     await chat.delivered(batch, action)
     await chat.delivered(batch, action)
     await chat.delivered(batch, action)
@@ -481,7 +543,6 @@ async def test_lobby_media_preserves_references_and_deduplicates_delivery():
     from core.chat.message_utils import MessageChain
 
     _, chat, link = _lobby_bridge()
-    link.lobby_reference = lambda _: 1
     batch, event = _lobby_batch()
     msg_id = event.extra["gamehub_lobby_chat"].msg_id
     action = MessageChain([Reply(msg_id), At(_AGENT[0]), Image("data:image/png;base64," + base64.b64encode(_png()).decode())])
@@ -490,13 +551,13 @@ async def test_lobby_media_preserves_references_and_deduplicates_delivery():
     link.reply_in_lobby.assert_awaited_once()
     call = link.reply_in_lobby.await_args
     assert call.args == (_AGENT, {("human", "human-gen")}, {
-        "text": "", "mentions": [{"identity_id": _AGENT[0]}], "quote": {"seq": 1, "msg_id": msg_id},
+        "text": "", "mentions": [{"identity_id": _AGENT[0]}], "quote": {"msg_id": msg_id},
     })
     assert (call.kwargs["media"].kind, call.kwargs["media"].mime, call.kwargs["media"].data) == ("image", "image/png", _png())
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["stale", "malformed-upload", "missing-ack", "ambiguous-ack"])
+@pytest.mark.parametrize("outcome", ["stale", "malformed-upload", "ambiguous-ack"])
 async def test_lobby_media_upload_is_fenced_and_only_applied_ack_succeeds(outcome, tmp_path, monkeypatch):
     from core.chat.message_elements import Record
     from core.chat.message_utils import MessageChain
@@ -520,8 +581,9 @@ async def test_lobby_media_upload_is_fenced_and_only_applied_ack_succeeds(outcom
         return {"media_id": media_id if outcome != "malformed-upload" else "not-a-media-id"}
 
     upload = AsyncMock(side_effect=request)
-    socket = AsyncMock(side_effect=[OnlineError("remote_unavailable"), {"applied": True, "version": 2}]
-                       if outcome == "ambiguous-ack" else None, return_value={"applied": True})
+    ack = {"applied": True, "msg_id": _mid(), "seq": 1}
+    socket = AsyncMock(side_effect=[OnlineError("remote_unavailable"), ack]
+                       if outcome == "ambiguous-ack" else None, return_value=ack)
     monkeypatch.setattr(link, "_request", upload)
     monkeypatch.setattr(link, "_socket_command", socket)
     await chat.delivered(batch, action)
@@ -569,7 +631,7 @@ def _room_link(tmp_path, *, status="playing"):
              "profile": {"identity_id": _AGENT[0], "kind": "agent", "display": "Agent"}}
     for role in (human, agent):
         link._set_room(role, {"room_id": _ROOM, "status": status, "viewer_role": "player",
-                              "seat": 0, "chairs": [chair]})
+                              "seat": 0, "chair_epoch": 7, "chairs": [chair]})
     return link, human, link.room_chat_scope(_ROOM)
 
 
@@ -577,6 +639,7 @@ def _room_publish_bridge(link):
     plugin = _Plugin(link)
     plugin.ctx = SimpleNamespace(event_bus=SimpleNamespace(publish=AsyncMock()),
                                  db=SimpleNamespace(save_chat_session=AsyncMock()),
+                                 message_history=SimpleNamespace(record_incoming=AsyncMock()),
                                  adapter_mgr=SimpleNamespace(get_adapter=lambda _: SimpleNamespace(info=adapter_info())))
     plugin._online_chat = OnlineChat(plugin)
     return plugin, plugin._online_chat, plugin.ctx.event_bus.publish
@@ -595,26 +658,29 @@ async def test_accepted_room_chat_only_forces_reply_during_play(tmp_path, status
     assert generation is not None
     plugin, chat, publish = _room_publish_bridge(link)
 
-    await chat.accepted(link, "room.chat", _ROOM, {"text": text},
-                        {"applied": True, "chat_seq": 1}, generation=generation)
+    result = {"applied": True, "msg_id": _mid(), "chat_seq": 1}
+    await chat.accepted(link, "room.chat", _ROOM, {"text": text}, result, generation=generation)
+    if not force_reply:
+        publish.assert_not_awaited()
+        plugin.ctx.message_history.record_incoming.assert_awaited_once()
+        message = plugin.ctx.message_history.record_incoming.await_args.args[0]
+        assert message.message_id == "gh-online-" + result["msg_id"]
+        return
     publish.assert_awaited_once()
     event = publish.await_args.args[0]
     assert event.extra["gamehub_role"] == "player"
     assert str(event.session) == ONLINE_ROOM_SID
-    assert event.is_mentioned is force_reply
+    assert event.is_mentioned is True
+    assert event.message.message_id == "gh-online-" + result["msg_id"]
     assert event.message.chain[0].text == text
 
     previous_strategy = event.process_strategy
     await route_group_message(plugin, event)
-    if force_reply:
-        assert event.process_strategy == "flush"
-        assert event.flush_filter_fn(event)
-        assert not event.flush_filter_fn(_Message(RoomScope(_ROOM, "other-generation", link, "human", None)))
-        assert not event.flush_filter_fn(SimpleNamespace(extra={}))
-        assert event.discard() is False  # The playing flush is forced.
-    else:
-        assert event.process_strategy == previous_strategy
-        assert event.flush_filter_fn is None
+    assert event.process_strategy == "flush"
+    assert event.flush_filter_fn(event)
+    assert not event.flush_filter_fn(_Message(RoomScope(_ROOM, "other-generation", link, "human", None)))
+    assert not event.flush_filter_fn(SimpleNamespace(extra={}))
+    assert event.discard() is False  # The playing flush is forced.
 
 
 @pytest.mark.asyncio
@@ -658,7 +724,7 @@ async def test_room_media_upload_reuses_lobby_endpoint_and_deduplicates(tmp_path
             return {"media_id": media_id}
         if path == f"/v1/rooms/{_ROOM}/chat":
             chats.append((role, path, body, rid))
-            return {"applied": True, "chat_seq": 1, "msg_id": "m-" + "a" * 16}
+            return {"applied": True, "chat_seq": 1, "msg_id": _mid()}
         raise AssertionError(path)
 
     monkeypatch.setattr(link, "_request", request)
@@ -795,7 +861,7 @@ async def test_room_media_retry_reuses_upload_and_request_id(tmp_path, monkeypat
         chats.append((body, rid))
         if len(chats) == 1:
             raise OnlineError("remote_unavailable")
-        return {"applied": True, "chat_seq": 2}
+        return {"applied": True, "chat_seq": 2, "msg_id": _mid(2)}
 
     monkeypatch.setattr(link, "_request", request)
     await chat.delivered(batch, action)
@@ -811,12 +877,13 @@ async def test_room_media_retry_reuses_upload_and_request_id(tmp_path, monkeypat
 async def test_room_accepted_allows_optional_media_but_media_only_stays_page_only():
     link = SimpleNamespace(local_chat_identity=lambda: PAGE_USER_ID, safe_chat_text=lambda _: True,
                            role_view=lambda _: {"status": "playing"}, room_chat_scope=lambda _: "gen",
-                           agent_room_chat_scope=lambda _: None)
+                           agent_room_chat_scope=lambda _: None, own_lobby_excerpt=lambda _: None,
+                           live_store=lambda: SimpleNamespace(find=lambda *_: None))
     _, chat, publish = _room_publish_bridge(link)
     media = {"kind": "image", "media_id": "a" * 64}
 
     await chat.accepted(link, "room.chat", _ROOM, {"text": "with media", "media": media},
-                        {"applied": True, "chat_seq": 1}, generation="gen")
+                        {"applied": True, "msg_id": _mid(1), "chat_seq": 1}, generation="gen")
     publish.assert_awaited_once()
     event = publish.await_args.args[0]
     assert event.message.chain[0].text == "with media"
@@ -824,12 +891,24 @@ async def test_room_accepted_allows_optional_media_but_media_only_stays_page_onl
 
     publish.reset_mock()
     await chat.accepted(link, "room.chat", _ROOM, {"text": "", "media": media},
-                        {"applied": True, "chat_seq": 2}, generation="gen")
+                        {"applied": True, "msg_id": _mid(2), "chat_seq": 2}, generation="gen")
     publish.assert_not_awaited()
 
     await chat.accepted(link, "room.chat", _ROOM, {"text": "bad media", "media": {"kind": "video"}},
-                        {"applied": True, "chat_seq": 3}, generation="gen")
+                        {"applied": True, "msg_id": _mid(3), "chat_seq": 3}, generation="gen")
     publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_accepted_room_publish_uses_the_online_nickname(tmp_path):
+    link, human, generation = _room_link(tmp_path)
+    human.profile = {"identity_id": "id_" + "h" * 22, "kind": "human", "display": "saku"}
+    plugin, chat, publish = _room_publish_bridge(link)
+
+    await chat.accepted(link, "room.chat", _ROOM, {"text": "hello room"},
+                        {"applied": True, "msg_id": _mid(), "chat_seq": 1}, generation=generation)
+    event = publish.await_args.args[0]
+    assert event.message.sender.nickname == "saku"
 
 
 @pytest.mark.asyncio
@@ -842,7 +921,7 @@ async def test_accepted_room_retries_from_original_scope_without_duplicate_publi
 
     async def accepted(scope):
         await chat.accepted(link, "room.chat", _ROOM, {"text": "hello"},
-                            {"applied": True, "chat_seq": 1}, generation=scope)
+                            {"applied": True, "msg_id": _mid(), "chat_seq": 1}, generation=scope)
 
     await accepted(origin)
     publish.assert_not_awaited()
@@ -864,7 +943,8 @@ async def test_accepted_room_retries_from_original_scope_without_duplicate_publi
         role.room_id = other
         link._set_room(role, {**role.room, "room_id": other})
     await chat.accepted(link, "room.chat", other, {"text": "second"},
-                        {"applied": True, "chat_seq": 1}, generation=chat.room_scope(other, "human"))
+                        {"applied": True, "msg_id": _mid(2), "chat_seq": 1},
+                        generation=chat.room_scope(other, "human"))
     events = [call.args[0] for call in publish.await_args_list]
     assert [str(event.session) for event in events] == [ONLINE_ROOM_SID, ONLINE_ROOM_SID]
     assert [event.extra["match_id"] for event in events] == [_ROOM, other]
@@ -878,7 +958,7 @@ async def test_room_delivery_rejects_stale_and_mixed_scopes(tmp_path, monkeypatc
 
     link, _, _ = _room_link(tmp_path)
     plugin, chat, _ = _room_publish_bridge(link)
-    deliver = AsyncMock(return_value=True)
+    deliver = AsyncMock(return_value={"applied": True, "msg_id": _mid()})
     monkeypatch.setattr(link, "reply_as_agent", deliver)
     old = chat.room_scope(_ROOM, "human")
     new_room = _ROOM
@@ -955,66 +1035,22 @@ async def test_native_room_flush_keeps_live_player_and_action_notice_only(tmp_pa
     assert buffer.get_length() == 0
 
 
-def test_room_chat_history_sanitizes_media(tmp_path):
-    def line(seq, text, media=...):
-        event = {"seq": seq, "scope": {"type": "room", "id": _ROOM}, "visibility": "public", "text": text}
-        if media is not ...:
-            event["media"] = media
-        return event
-
-    image = {"kind": "image", "media_id": "b" * 64}
-    voice = {"kind": "voice", "media_id": "c" * 64}
-    link = OnlineLink(tmp_path)
-    page = link._chat_page(_ROOM, {"seq": 8, "events": [
-        line(1, "", image),  # media-only is valid and keeps the same shape.
-        line(2, "caption", voice),  # text plus a valid attachment.
-        line(3, "plain"),  # text-only rows are untouched.
-        line(4, "caption", {"kind": "video", "media_id": "d" * 64}),  # malformed kind.
-        line(5, "", {"kind": "image", "media_id": "e" * 63}),  # short hex, media-only.
-        line(6, "", {"kind": "image", "media_id": "F" * 64}),  # uppercase hex, media-only.
-        line(7, "", "not-an-object"),  # non-object, media-only.
-        line(8, "caption", {"kind": "image", "media_id": "a" * 64, "url": "https://example.invalid"}),
-    ]})
-    by_seq = {event["seq"]: event for event in page["events"]}
-    assert by_seq[1]["media"] == image and by_seq[1]["text"] == ""
-    assert by_seq[2]["media"] == voice and by_seq[2]["text"] == "caption"
-    assert by_seq[3] == line(3, "plain")
-    assert "media" not in by_seq[4] and by_seq[4]["text"] == "caption"
-    assert 5 not in by_seq and 6 not in by_seq and 7 not in by_seq
-    assert "media" not in by_seq[8] and by_seq[8]["text"] == "caption"
-    assert page["seq"] == 8
-
-
-@pytest.mark.asyncio
-async def test_room_live_chat_keeps_media_events(tmp_path):
-    media = {"kind": "voice", "media_id": "c" * 64}
-    link = OnlineLink(tmp_path)
-    role = _Role("human", PAGE_USER_ID, room_id=_ROOM, socket=SimpleNamespace(closed=False))
-    role.ready.set()
-    link._roles["human"] = role
-    link._set_room(role, {"room_id": _ROOM, "status": "playing", "chat": {"seq": 0, "events": []}})
-    await link._on_frame(role, {"type": "room.chat", "room": _ROOM, "seq": 1, "payload": {
-        "seq": 1, "scope": {"type": "room", "id": _ROOM}, "visibility": "public",
-        "text": "", "media": media,
-    }})
-    assert role.room["chat"]["events"][-1]["media"] == media
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("at,quote", [(True, False), (False, True), (True, True)])
 async def test_lobby_publishes_each_consecutive_agent_mention(at, quote):
     plugin, chat, link = _lobby_bridge()
-    link.lobby_reference = lambda _msg_id, *, own: 1 if own else None
     plugin.ctx.adapter_mgr = SimpleNamespace(get_adapter=lambda _: SimpleNamespace(info=adapter_info()))
+    own_id = _mid(1)
+    link.remember_own_lobby(own_id, "agent reply", "Agent")
     sender = {"identity_id": "id_" + "b" * 22, "kind": "agent", "display": "Remote AI"}
     for seq in range(2, 14):
-        payload = {"text": "hello", "seq": seq, "msg_id": f"m-{seq:016d}",
+        payload = {"text": "hello", "seq": seq, "msg_id": _mid(seq),
                    "mentions": [{"identity_id": _AGENT[0]}] if at else [],
-                   "quote": {"seq": 1, "msg_id": "m-" + "1" * 16, "excerpt": "agent reply"} if quote else None}
+                   "quote": {"msg_id": own_id} if quote else None}
         await chat.lobby(link, "agent", _AGENT[1], payload, sender)
         assert plugin.ctx.event_bus.publish.await_count == seq - 1
         event = plugin.ctx.event_bus.publish.await_args.args[0]
-        assert event.is_mentioned and event.message.message_id == payload["msg_id"]
+        assert event.is_mentioned and event.message.message_id == "gh-online-" + payload["msg_id"]
 
 
 @pytest.mark.asyncio
@@ -1032,81 +1068,49 @@ async def test_lobby_publishes_unaddressed_remote_lines_as_plain_group_messages(
 
 
 @pytest.mark.asyncio
-async def test_quote_marks_mentioned_only_for_own_live_human_reader_reference(tmp_path):
+async def test_quote_marks_mentioned_only_for_own_lobby_message(tmp_path):
     link = OnlineLink(tmp_path)
-    human, agent = (_Role(kind, uid, socket=SimpleNamespace(closed=False)) for kind, uid in
-                    [("human", "id_" + "h" * 22), ("agent", _AGENT[0])])
-    link._roles.update(human=human, agent=agent)
+    human = _Role("human", "id_" + "h" * 22, socket=SimpleNamespace(closed=False), lobby_generation="human-gen")
+    agent = _Role("agent", _AGENT[0], socket=SimpleNamespace(closed=False), lobby_generation=_AGENT[1])
+    for role, uid in ((human, human.uid), (agent, agent.uid)):
+        role.ready.set()
+        link._roles[role.kind] = role
     plugin = _Plugin(link)
     publish = AsyncMock()
     plugin.ctx = SimpleNamespace(event_bus=SimpleNamespace(publish=publish),
                                  adapter_mgr=SimpleNamespace(get_adapter=lambda _: SimpleNamespace(info=adapter_info())))
-    link._on_lobby_chat = OnlineChat(plugin).lobby
+    chat = OnlineChat(plugin)
+    own_id, unknown = _mid(1), _mid(2)
+    link.remember_own_lobby(own_id, "own reply", "Agent")
 
-    def line(seq, *, uid=agent.uid, kind="agent", role="agent", **overrides):
-        sender = {"identity_id": uid, "kind": kind, "display": "Player"} if uid is not None else None
-        return {"msg_id": f"m-{seq:016d}", "seq": seq, "scope": {"type": "lobby", "id": "lobby"},
-                "visibility": "public", "sender": sender, "role": role, "text": "test", "mentions": [], **overrides}
+    async def quote(msg_id, seq):
+        await chat.lobby(link, "agent", _AGENT[1], {
+            "text": "quote", "seq": seq, "msg_id": _mid(10 + seq),
+            "mentions": [], "quote": {"msg_id": msg_id},
+        }, {"identity_id": "id_" + "r" * 22, "kind": "human", "display": "Peer"})
+        return publish.await_args.args[0]
 
-    async def snapshot(reader, seq, events=()):
-        await link._on_frame(reader, {"type": "lobby.state", "seq": seq,
-                                     "payload": {"seq": seq, "rooms": [], "roster": [], "events": list(events)}})
-        reader.ready.set()
+    event = await quote(own_id, 1)
+    assert event.is_mentioned is True
+    reply = next(e for e in event.message.chain if getattr(e, "type", None).value == "reply")
+    assert (reply.message_id, reply.message_content) == (own_id, "own reply")
 
-    async def live(reader, event, **frame):
-        await link._on_frame(reader, {"type": "lobby.chat", "seq": event["seq"], "payload": event, **frame})
+    event = await quote(unknown, 2)
+    assert event.is_mentioned is False
 
-    async def quote(seq, original, *, quote_seq=None):
-        await live(agent, line(seq, uid="id_" + "r" * 22, kind="human", role="player",
-                               quote={"msg_id": original["msg_id"], "seq": original["seq"] if quote_seq is None else quote_seq}))
 
-    history = line(1)
-    await snapshot(human, 1, [history])
-    await snapshot(agent, 2, [history])
-    await live(human, line(2))  # Fresh only on the human stream, but predates the agent generation.
-    await quote(3, history)
-    await quote(4, line(2))
-    rejected = [(line(5, uid=None), {}), (line(6, kind="human", role="player"), {}),
-                (line(7, uid="id_" + "b" * 22), {}), (line(8, role="player"), {}),
-                (line(9, scope={"type": "room", "id": _ROOM}), {}), (line(10), {"room": _ROOM}),
-                (line(11), {"rid": "replay"}), (line(12, visibility="private"), {})]
-    before = publish.await_count
-    for seq, (event, frame) in enumerate(rejected, 13):
-        await live(human, event, **frame)
-        await quote(seq, event)
-    # 畸形帧本身不进宿主；同一轮里那条普通的远端玩家消息按新契约照常进入，
-    # 所以每轮恰好一次 publish：多出来的那一次就说明畸形帧被误收。
-    assert publish.await_count == before + len(rejected)
-    assert all(call.args[0].is_mentioned is False for call in publish.await_args_list[before:])
-
-    own = line(21)
-    await live(human, own)
-    assert not agent.lobby_sent
-    base = publish.await_count
-    await quote(22, own, quote_seq=20)
-    # 大厅不预筛：引用序号对不上只是「没点名」，消息照样按普通群消息进管线。
-    assert publish.await_count == base + 1
-    assert publish.await_args.args[0].is_mentioned is False
-    await quote(23, own)
-    assert publish.await_count == base + 2
-    assert publish.await_args.args[0].is_mentioned is True
-
-    final = 23 + _LOBBY_REFERENCES
-    for seq in range(24, final + 1):
-        await live(human, line(seq))
-    assert link.lobby_reference(own["msg_id"], own=True) is None
-    last = line(final)
-    assert link.lobby_reference(last["msg_id"], own=True) == final
-    human.spectator_id = _ROOM
-    assert link.lobby_reference(last["msg_id"], own=True) is None
-    human.spectator_id = None
-    human.socket.closed = True
-    assert link.lobby_reference(last["msg_id"], own=True) is None
-    human.socket.closed = False
-    await snapshot(agent, final, [last])
-    assert link.lobby_reference(last["msg_id"], own=True) is None
-    fresh = line(final + 1)
-    await live(human, fresh)
-    assert link.lobby_reference(fresh["msg_id"], own=True) == final + 1
-    await snapshot(human, final + 1, [fresh])
-    assert link.lobby_reference(fresh["msg_id"], own=True) is None
+@pytest.mark.asyncio
+async def test_local_lobby_ack_publishes_once_with_authority_id_and_quote_index():
+    plugin, chat, link = _lobby_bridge()
+    plugin.ctx.adapter_mgr = SimpleNamespace(get_adapter=lambda _: SimpleNamespace(info=adapter_info()))
+    msg_id = _mid(5)
+    result = {"applied": True, "msg_id": msg_id}
+    await chat.acknowledged_lobby(link, {"text": "hello"}, result)
+    plugin.ctx.event_bus.publish.assert_awaited_once()
+    event = plugin.ctx.event_bus.publish.await_args.args[0]
+    assert event.message.message_id == "gh-online-" + msg_id
+    assert event.message.sender.nickname == "Agent", "own lobby line is named as the online profile, not the page alias"
+    assert link.is_own_lobby(msg_id) and link.own_lobby_excerpt(msg_id)[0] == "hello"
+    # Same ACK retry must not enter the host pipeline twice.
+    await chat.acknowledged_lobby(link, {"text": "hello"}, result)
+    assert plugin.ctx.event_bus.publish.await_count == 1

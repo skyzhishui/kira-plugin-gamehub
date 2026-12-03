@@ -1,13 +1,11 @@
-/* online-lobby-media.test.js — 在线大厅发言附件的契约测试（Kira）。
+/* online-lobby-media.test.js — 在线大厅发言附件的契约测试。
  *
  * 覆盖：
  * 1) media 字段只认 image/voice + 64 位小写十六进制；
  * 2) 公开地址只从 configured authority 拼，不携带令牌/查询串；
- * 3) 大厅归一化保留 media-only、caption、seq/quote/mentions，且纯文本与共享版逐项相同；
+ * 3) 行归一化保留 media-only、caption 与 msg_id-only 引用；
  * 4) normalizeOnlineState 不再丢掉 media-only 行；
  * 5) 图片不闪破图、失败可读；语音挂载时不创建/播放，点击后才请求。
- * 6) 共享 shared/online.js 也支持 media（房间聊天同一契约）：纯文本行仍与
- *    normalizeEvents 逐项相同。
  *
  * Run: cd web && node --test tests/online-lobby-media.test.js
  */
@@ -21,12 +19,7 @@ import {
   mountLobbyMedia,
   normalizeLobbyMedia,
 } from "../lobby-media.js";
-import { normalizeLobbyEvents, normalizeOnlineState } from "../shared/online-core.js";
-import {
-  mergeChatPages,
-  normalizeEvents,
-  normalizeOnlineStateKira,
-} from "../shared/online.js";
+import { normalizeChatLine } from "../chat-live.js";
 
 const ID = "a1b2c3d4".repeat(8); // 64 位小写十六进制
 const sender = { identity_id: "id_agent_4f2a91c8", kind: "agent", display: "诺里" };
@@ -76,72 +69,39 @@ test("public lobby media URL is built only from a strict configured authority", 
   assert.doesNotMatch(lobbyMediaUrl(media, { baseUrl: "https://lobby.example" }), /\?|token|authorization/i);
 });
 
-/* ---------------- 事件归一化 ---------------- */
+/* ---------------- 行归一化（chat-live） ---------------- */
 
-test("lobby normalization keeps media-only and caption rows, preserving seq/quote/mentions", () => {
-  const rows = normalizeLobbyEvents([
-    {
-      msg_id: "m-1", seq: 1, sender, text: "先发张图",
-      mentions: [{ identity_id: "id_human_91c84f2a", display: "阿空" }],
-      quote: { seq: 4, msg_id: "m-4", excerpt: "有人来一盘吗" },
-    },
-    mediaOnly(2, "image"),
-    { ...mediaOnly(3, "voice"), text: "听听这个" },
-    { msg_id: "m-4", seq: 4, sender, text: "只有坏附件", media: { kind: "image", media_id: "bad" } },
-    mediaOnly(5, "image", "not-hex"),
-    { seq: 6, display: "旧客户端", text: "纯文本照旧" },
-  ]);
-  assert.deepEqual(rows.map((row) => row.seq), [1, 2, 3, 4, 6]);
-  assert.deepEqual(rows[0].mentions, [{ identity_id: "id_human_91c84f2a", display: "阿空" }]);
-  assert.deepEqual(rows[0].quote, { msgId: "m-4", seq: 4, excerpt: "有人来一盘吗" });
+test("chat line normalization keeps media-only rows, role and a msg_id-only quote", () => {
+  const caption = normalizeChatLine({
+    msg_id: "m-1", uid: sender.identity_id, sender: sender.display, role: "agent",
+    text: "先发张图", quote: { msg_id: "m-4", sender: "阿空", text: "有人来一盘吗" },
+    media: { kind: "image", media_id: ID }, ts: 1764000000000,
+  });
+  assert.equal(caption.key, "msg:m-1");
+  assert.equal(caption.role, "agent");
+  assert.equal(caption.sender, "诺里");
+  assert.deepEqual(caption.quote, { msg_id: "m-4", sender: "阿空", text: "有人来一盘吗" });
+  assert.deepEqual(caption.media, { kind: "image", mediaId: ID });
 
-  assert.equal(rows[1].text, "");
-  assert.deepEqual(rows[1].media, { kind: "image", mediaId: ID });
-  assert.equal(rows[1].key, "m-2");
-  assert.equal(rows[1].uid, sender.identity_id);
+  const mediaOnly = normalizeChatLine({ msg_id: "m-2", text: "", media: { kind: "voice", media_id: ID } });
+  assert.ok(mediaOnly, "纯附件行是合法消息");
+  assert.equal(mediaOnly.text, "");
+  assert.deepEqual(mediaOnly.media, { kind: "voice", mediaId: ID });
 
-  assert.equal(rows[2].text, "听听这个");
-  assert.deepEqual(rows[2].media, { kind: "voice", mediaId: ID });
+  // 非法附件不吞正文；两样都没有才丢。
+  const bad = normalizeChatLine({ msg_id: "m-3", text: "只有坏附件", media: { kind: "image", media_id: "bad" } });
+  assert.equal(bad.text, "只有坏附件");
+  assert.equal("media" in bad, false);
+  assert.equal(normalizeChatLine({ msg_id: "m-4", text: "", media: { kind: "image", media_id: "bad" } }), null);
 
-  // 非法附件不会把有正文的消息弄丢；纯附件 + 非法附件则整条丢弃。
-  assert.equal(rows[3].text, "只有坏附件");
-  assert.equal("media" in rows[3], false);
-  assert.equal(rows[4].display, "旧客户端");
-  assert.equal(rows[4].text, "纯文本照旧");
-});
+  // 旧行没有 msg_id：保留正文，用确定性本地键（不伪造权威 ID）。
+  const legacy = normalizeChatLine({ id: "legacy-1", text: "旧行" });
+  assert.equal(legacy.msgId, "");
+  assert.match(legacy.key, /^local:/);
+  assert.deepEqual(normalizeChatLine(legacy), normalizeChatLine(legacy));
 
-test("text-only lobby rows stay byte-identical to the shared normalizeEvents shape", () => {
-  const raw = [
-    { msg_id: "m-1", seq: 7, ts: 1764000000, sender, text: "这手我记一下" },
-    { seq: 8, display: "老版本", text: "旧行" },
-  ];
-  assert.deepEqual(normalizeLobbyEvents(raw), normalizeEvents(raw));
-});
-
-test("lobby normalization honors the server window limit and keeps media-only rows in it", () => {
-  const rows = normalizeLobbyEvents([mediaOnly(1), mediaOnly(2, "voice"), mediaOnly(3)], 2);
-  assert.equal(rows.length, 2);
-  assert.deepEqual(rows.map((row) => row.seq), [1, 2]);
-  assert.equal(normalizeLobbyEvents(null).length, 0);
-});
-
-test("normalizeOnlineState no longer drops a media-only lobby event", () => {
-  const raw = {
-    connected: true,
-    lobby: { roster: [], rooms: [], events: [mediaOnly(9, "image")] },
-  };
-  // 共享层现在也保留带合法媒体的空正文事件；包装层同形同序，两者都不再丢行。
-  const shared = normalizeOnlineStateKira(raw).lobby.events;
-  assert.equal(shared.length, 1);
-  assert.deepEqual(shared[0].media, { kind: "image", mediaId: ID });
-  const state = normalizeOnlineState(raw);
-  assert.equal(state.lobby.events.length, 1);
-  assert.equal(state.lobby.events[0].text, "");
-  assert.deepEqual(state.lobby.events[0].media, { kind: "image", mediaId: ID });
-  assert.deepEqual(state.lobby.events, shared, "包装层与共享层同形同序（幂等）");
-  // 合并回填页时 key/seq 不丢，附件仍跟着原行。
-  const merged = mergeChatPages([], state.lobby.events);
-  assert.deepEqual(merged[0].media, { kind: "image", mediaId: ID });
+  // 引用只认 msg_id：缺它就不算引用。
+  assert.equal(normalizeChatLine({ msg_id: "m-5", text: "x", quote: { seq: 3 } }).quote, undefined);
 });
 
 /* ---------------- DOM 构建器（极简 fake DOM） ---------------- */

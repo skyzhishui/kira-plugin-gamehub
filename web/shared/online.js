@@ -447,19 +447,23 @@ export function normalizeChatMention(raw) {
 }
 
 /**
- * 权威引用：`{msg_id, seq, excerpt}`。`msg_id`/`seq` 缺一不可（服务端按这对值复核），
- * 摘录只是展示用的截断文本。形状不对就当没有引用，绝不编造。
+ * 引用：只认 `msg_id`（服务端不再补 seq/摘录，也不再校验目标是否存在）。
+ * 命中时允许带本地摘录 `{sender?, text?}`，未命中时 `{missing:true}`；
+ * 形状不对就当没有引用，绝不编造。
  */
 export function normalizeChatQuote(raw) {
-  if (!raw || typeof raw !== "object") return null;
-  const msgId = String(raw.msg_id == null ? "" : raw.msg_id).trim();
-  const seq = Number(raw.seq);
-  if (!msgId || !Number.isInteger(seq) || seq < 1) return null;
-  return {
-    msgId,
-    seq,
-    excerpt: String(raw.excerpt == null ? "" : raw.excerpt).slice(0, MAX_CHAT_QUOTE_EXCERPT),
-  };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rawId = raw.msg_id == null ? raw.msgId : raw.msg_id;
+  const msgId = String(rawId == null ? "" : rawId).trim();
+  if (!msgId) return null;
+  const out = { msg_id: msgId };
+  if (raw.missing === true) out.missing = true;
+  const sender = String(raw.sender == null ? "" : raw.sender).trim();
+  if (sender) out.sender = sender;
+  const rawText = raw.text == null ? raw.excerpt : raw.text;
+  const text = String(rawText == null ? "" : rawText).slice(0, MAX_CHAT_QUOTE_EXCERPT);
+  if (text) out.text = text;
+  return out;
 }
 
 /** 附件 id：64 位小写十六进制（与服务端/大厅同一判据）。 */
@@ -484,8 +488,8 @@ export function normalizeChatMedia(raw) {
 
 /**
  * 上行聊天载荷：只有 `text` 时与历史逐字节相同；带 @/引用才追加
- * `mentions`（按 identity_id 去重、上限 8）与 `quote`（只送 seq+msg_id，
- * 摘录由服务端按权威记录重建）。昵称提示可带可不带，不发更保守。
+ * `mentions`（按 identity_id 去重、上限 8）与 `quote`（只送 msg_id，
+ * 摘录由本地按当前窗口解析）。昵称提示可带可不带，不发更保守。
  */
 export function chatPayload({ text, mentions = [], quote = null } = {}) {
   const body = { text: String(text == null ? "" : text) };
@@ -500,10 +504,8 @@ export function chatPayload({ text, mentions = [], quote = null } = {}) {
   }
   if (picked.length) body.mentions = picked;
   const target = quote && typeof quote === "object" ? quote : null;
-  const seq = Number(target && target.seq);
-  if (target && target.msgId && Number.isInteger(seq) && seq >= 1) {
-    body.quote = { seq, msg_id: String(target.msgId) };
-  }
+  const targetId = String((target && (target.msg_id == null ? target.msgId : target.msg_id)) || "").trim();
+  if (targetId) body.quote = { msg_id: targetId };
   return body;
 }
 

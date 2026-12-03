@@ -205,6 +205,99 @@ async def _plugin(kira, tmp_path, monkeypatch, provider):
     return plugin
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["lobby", "room"])
+async def test_online_sticker_live_and_history_ids_serve_the_same_bytes(kira, tmp_path, monkeypatch, scope):
+    import base64
+    import hashlib
+    from core.chat.message_elements import Sticker
+    from core.chat import message_history as host_history
+    from host.lobby_media import attachment
+    from httpx import ASGITransport, AsyncClient
+    from online import LobbyMediaWrite
+    from test_remote_chat import _animated_image
+
+    data, opaque = _animated_image("GIF"), "a" * 64
+    digest = hashlib.sha256(data).hexdigest()
+    sticker = Sticker(sticker=base64.b64encode(data).decode())
+    monkeypatch.setattr(host_history, "get_data_path", lambda: tmp_path)
+    restored = host_history._deserialize_message_chain(await host_history.serialize_message_chain([sticker]))
+    row = SimpleNamespace(id="sticker", platform_message_id="gh-online-m-1764000000001-00000001-abcd",
+                          direction="outgoing", sender_id="", sender_name="AI", timestamp=1764000000,
+                          chain=restored)
+    plugin = await _plugin(kira, tmp_path, monkeypatch, None)
+    plugin.ctx.message_history = SimpleNamespace(
+        list_messages=AsyncMock(return_value=SimpleNamespace(messages=[row], next_cursor=None)))
+    link = plugin.online_link
+    link._roles["agent"] = SimpleNamespace()
+    stage = AsyncMock(return_value=opaque)
+    monkeypatch.setattr(link, "_stage_attachment", stage)
+    active = True
+    media = attachment([sticker])
+    ack = {"applied": True, "msg_id": "m-1764000000001-00000001-abcd", "seq": 1, "chat_seq": 1}
+    if scope == "lobby":
+        route = ("agent", "generation")
+        link.lobby_agent_scope = lambda: route
+        link.self_display = lambda _: "Agent"
+        link._socket_command = send = AsyncMock(return_value=ack)
+
+        async def post():
+            return await link.reply_in_lobby(route, set(), {"text": ""}, media=media,
+                                             write=LobbyMediaWrite(), current=lambda: active)
+    else:
+        room = "a" * 16
+        link.room_chat_scope = link.agent_room_chat_scope = lambda _: "generation"
+        link._current_room = lambda _: {"room_id": room, "status": "playing"}
+        link.agent_move_mode = lambda _: "own"
+        link._command_locked = send = AsyncMock(return_value=ack)
+
+        async def post():
+            return await link.reply_as_agent(room, "generation", "", media=media,
+                                             write=LobbyMediaWrite(), current=lambda: active)
+
+    def retire(*_):
+        nonlocal active
+        active = False
+        return opaque
+
+    try:
+        stage.side_effect = retire
+        assert await post() == {"applied": False}
+        assert plugin.online_media.locate("image", opaque) is None
+        assert plugin.online_media.locate("image", digest) is None
+        send.assert_not_awaited()
+
+        stage.side_effect = None
+        active = True
+        assert (await post())["applied"]
+        send.assert_awaited_once()
+        # The digest cache must be seeded by the send, before history can backfill it.
+        assert plugin.online_media.locate("image", digest).read_bytes() == data
+        app, token, url = _bind(kira, plugin)
+        async with AsyncClient(transport=ASGITransport(app=app), headers={"Authorization": f"Bearer {token()}"}) as client:
+            response = await client.get(f"{url}/chat/history", params={"scope": scope})
+            assert response.status_code == 200, response.text
+            line = response.json()["data"]["lines"][0]
+            assert line["text"] == "" and line["media"]["media_id"] == digest
+            for path in (f"{url}/chat/media/image/{opaque}", f"https://kira.example{line['media']['url']}"):
+                response = await client.get(path)
+                assert response.status_code == 200 and response.content == data
+                assert response.headers["content-type"] == "image/gif"
+
+            # A legacy archive is not addressable until a scoped history read
+            # verifies and copies it into the authenticated online cache.
+            plugin.online_media.locate("image", digest).unlink()
+            projection = importlib.import_module(f"{kira.__package__}.chat_history")
+            monkeypatch.setattr(projection, "host_data_root", lambda: tmp_path)
+            legacy_url = f"{url}/chat/media/image/{digest}"
+            assert (await client.get(legacy_url)).status_code == 404
+            assert (await client.get(f"{url}/chat/history", params={"scope": scope})).status_code == 200
+            assert (await client.get(legacy_url)).content == data
+    finally:
+        link._roles.pop("agent", None)
+        await plugin._stop_online()
+
+
 @pytest.mark.live
 @pytest.mark.asyncio
 async def test_complete_kira_agent_and_browser_gomoku(kira, authority, tmp_path, monkeypatch):

@@ -1,7 +1,7 @@
 /* online-lobby-chat.test.js — 大厅聊天渲染/上行载荷/同名消歧的纯逻辑契约。
  *
  * 只测 shared/online.js 里可被 node:test 直接断言的部分（无 DOM）：
- * 1) normalizeEvents 保留权威的 msg_id/seq/ts/avatar_url/mentions/quote；
+ * 1) normalizeEvents 保留权威的 msg_id/seq/ts/avatar_url/mentions 与 msg_id-only 引用；
  * 2) chatPayload 在没引用/@ 时与历史逐字节相同，带 @/引用才追加键；
  * 3) 引用目标不合法时整条降级为普通消息（绝不发半截 quote）；
  * 4) 同名消歧只给撞名的人加 UID 短尾。
@@ -33,7 +33,7 @@ test("normalizeEvents keeps the authoritative message identity and references", 
   assert.equal(line.uid, "id_agent_4f2a91c8");
   assert.equal(line.avatarUrl, "/v1/avatars/id_agent_4f2a91c8/aa");
   assert.deepEqual(line.mentions, [{ identity_id: "id_human_91c84f2a", display: "阿空" }]);
-  assert.deepEqual(line.quote, { msgId: "m-0", seq: 3, excerpt: "有人来一盘吗" });
+  assert.deepEqual(line.quote, { msg_id: "m-0", text: "有人来一盘吗" });
 });
 
 test("normalizeEvents degrades a malformed quote or mention instead of inventing one", () => {
@@ -56,26 +56,30 @@ test("mentions and quotes survive for agent senders exactly like human senders",
   assert.equal(line.kind, "agent");
   // 渲染层只看这些字段，不看 kind：AI 的 @/引用必须照样带出来。
   assert.deepEqual(line.mentions.map((m) => m.identity_id), ["id_human_y"]);
-  assert.deepEqual(line.quote, { msgId: "m-1", seq: 1, excerpt: "有人来一盘吗" });
+  assert.deepEqual(line.quote, { msg_id: "m-1", text: "有人来一盘吗" });
 });
 
-test("a quote whose target is gone still carries the authoritative excerpt", () => {
+test("a quote keeps only msg_id plus optional local excerpt", () => {
   const [line] = normalizeEvents([{
     msg_id: "m-gone", seq: 9, sender: { identity_id: "id_agent_x", kind: "agent", display: "诺里" },
     text: "刚才那手我记下了",
     quote: { seq: 404, msg_id: "m-404", excerpt: "更早的一条记录" },
   }]);
-  assert.equal(line.quote.seq, 404);
-  assert.equal(line.quote.excerpt, "更早的一条记录");
+  assert.equal(line.quote.msg_id, "m-404");
+  assert.equal(line.quote.text, "更早的一条记录");
 });
 
-test("normalizeChatQuote keeps msg_id/seq and truncates the excerpt", () => {
+test("normalizeChatQuote is msg_id-only and truncates the local excerpt", () => {
   const quote = normalizeChatQuote({ msg_id: "m-9", seq: 2, excerpt: "字".repeat(400) });
-  assert.equal(quote.msgId, "m-9");
-  assert.equal(quote.seq, 2);
-  assert.equal(quote.excerpt.length, 160);
+  assert.deepEqual(Object.keys(quote).sort(), ["msg_id", "text"]);
+  assert.equal(quote.msg_id, "m-9");
+  assert.equal(quote.text.length, 160);
+  // 旧 seq 不参与校验；没有 msg_id 就不是引用。
   assert.equal(normalizeChatQuote({ seq: 2 }), null);
-  assert.equal(normalizeChatQuote({ msg_id: "m-9", seq: 1.5 }), null);
+  assert.equal(normalizeChatQuote({}), null);
+  assert.deepEqual(normalizeChatQuote({ msg_id: "m-1", missing: true }), { msg_id: "m-1", missing: true });
+  assert.deepEqual(normalizeChatQuote({ msg_id: "m-2", sender: "阿空", text: "你好" }),
+    { msg_id: "m-2", sender: "阿空", text: "你好" });
 });
 
 test("chatPayload without references is byte-identical to the legacy body", () => {
@@ -95,15 +99,15 @@ test("chatPayload sends mentions by identity only, deduped and bounded", () => {
   assert.ok(body.mentions.every((m) => Object.keys(m).length === 1));
 });
 
-test("chatPayload sends only seq+msg_id for a quote, never a client excerpt", () => {
+test("chatPayload sends only msg_id for a quote, never seq or a client excerpt", () => {
   const body = chatPayload({ text: "回复", quote: { seq: 3, msgId: "m-0", excerpt: "本地猜的摘录" } });
-  assert.deepEqual(body.quote, { seq: 3, msg_id: "m-0" });
+  assert.deepEqual(body.quote, { msg_id: "m-0" });
   assert.deepEqual(Object.keys(body).sort(), ["quote", "text"]);
 });
 
 test("an unusable quote is dropped rather than sent half-formed", () => {
-  assert.deepEqual(chatPayload({ text: "x", quote: { seq: 0, msgId: "m-0" } }), { text: "x" });
   assert.deepEqual(chatPayload({ text: "x", quote: { seq: 3 } }), { text: "x" });
+  assert.deepEqual(chatPayload({ text: "x", quote: {} }), { text: "x" });
 });
 
 test("shortUid is a stable 4-character tail and empty-safe", () => {

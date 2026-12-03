@@ -105,7 +105,9 @@ test("房间聊天：复用对局聊天面板（自身滚动 + 发送区在滚�
   // 房间聊天不再自己拼一套列表：直接用 chat-panel.js（与本地对局同一实现）。
   assert.match(hub, /createChatPanel\(\{/);
   assert.match(hub, /title: "房间聊天"/);
-  assert.match(hub, /panel\.sync\(chatMessages\(/);
+  assert.match(hub, /shell\.chat\.sync\(\[message\]\)/);
+  // 历史 + 实时尾分开交给面板：旧尾行不能直接拼到历史末尾（会浮到底部）。
+  assert.match(hub, /shell\.chat\.replaceAll\(messages\(history\), \{ liveTail: messages\(tail\) \}\)/);
   assert.match(read("chat-panel.js"), /scroller\.setAttribute\("role", "log"\)/);
   assert.match(css, /\.chat-win-list-wrap/);
   assert.match(css, /scrollbar-gutter:\s*stable/);
