@@ -52,7 +52,7 @@ const ERROR_TEXT_NORI = {
   online_bad_scheme: "只支持 http:// 和 https:// 地址",
   online_url_credentials: "地址里不要带用户名或密码；令牌只填在下面的输入框",
   online_url_path: "只填站点地址（协议 + 主机 + 端口），不要带路径或参数",
-  online_insecure_url: "请用 https://；只有宿主插件显式开启本机调试时，才允许对 127.0.0.1 或 [::1] 使用 http://",
+  online_insecure_url: "请使用 HTTPS；本机回环 HTTP 需宿主显式开启本机调试，公网 HTTP 需在宿主插件配置中开启「允许公网 HTTP」",
   online_token_missing: "请填写登录令牌",
   online_profile_bad: "昵称 1-128 个字，不能只有空格",
   online_no_kind: "先选一个要玩的游戏",
@@ -114,7 +114,7 @@ const ERROR_TEXT_KIRA = {
   online_bad_scheme: "只支持 http:// 和 https:// 地址",
   online_url_credentials: "地址里不要带用户名或密码；令牌只填在下面的输入框",
   online_url_path: "只填站点地址（协议 + 主机 + 端口），不要带路径或参数",
-  online_insecure_url: "请用 https://；只有宿主插件显式开启本机调试时，才允许对 127.0.0.1 或 [::1] 使用 http://",
+  online_insecure_url: "请使用 HTTPS；本机回环 HTTP 需宿主显式开启本机调试，公网 HTTP 需在宿主插件配置中开启「允许公网 HTTP」",
   online_token_missing: "请填写登录令牌",
   online_profile_bad: "昵称 1-128 个字，不能只有空格",
   online_no_kind: "先选一个要玩的游戏",
@@ -198,16 +198,20 @@ export function scrubSecret(text, secret) {
 }
 
 /**
- * 规范化服务器地址。
+ * Normalize a server address.
  *
- * - 没写协议时，只有字面地址 127.0.0.1 和 [::1] 默认走 http（需宿主开启本机调试），其余默认 https；
- * - 只接受 http/https；带用户名/密码的直接拒绝（令牌只能走输入框）；
- * - 查询串与锚点静默丢弃（永不让 `?token=` 之类的东西进界面或存储）；
- * - 路径不允许（服务端只认 origin），结尾斜杠去掉。
+ * - Without a scheme, only the literal 127.0.0.1 and [::1] default to http; everything else defaults to https;
+ * - Explicit http:// is limited to those two literal loopback hosts by default. When the host plugin
+ *   explicitly allows public HTTP (`state.allow_http` -> allowHttp === true), other hosts are accepted;
+ * - Only http/https are accepted; credentials are rejected (tokens go in the input field);
+ * - Query strings and fragments are dropped silently;
+ * - Paths are rejected (the server only accepts an origin); trailing slashes are removed.
  *
+ * @param {string} raw
+ * @param {{allowHttp?: boolean}} [options] allowHttp comes from server state only; a browser preference is not authority.
  * @returns {{url: string, error: string}}
  */
-export function normalizeServerUrl(raw) {
+export function normalizeServerUrl(raw, { allowHttp = false } = {}) {
   const text = String(raw == null ? "" : raw).trim();
   if (!text) return { url: "", error: "online_bad_url" };
   // 显式写出来的协议仍然要校验：`javascript:` / `data:` / `ftp://` 直接拒绝。
@@ -251,7 +255,8 @@ export function normalizeServerUrl(raw) {
   if (protocol === "http:") {
     // WHATWG URL 会把简写 IPv4、百分号编码等归一成回环地址；只接受输入中的字面地址。
     const authority = /^http:\/\/([^/?#]*)/i.exec(candidate)?.[1];
-    if (!DEV_HTTP_AUTHORITY.test(authority || "")) {
+    // Only literal loopback hosts may use http by default; the host plugin can allow other hosts.
+    if (allowHttp !== true && !DEV_HTTP_AUTHORITY.test(authority || "")) {
       return { url: "", error: "online_insecure_url" };
     }
     if (parsed.port === "0") return { url: "", error: "online_bad_url" };
@@ -1739,6 +1744,9 @@ export function normalizeOnlineStateNori(raw) {
     // 启动时自动登录是「已保存凭据」的偏好，不是当前连接状态：临时离线时它仍然为真。
     // 旧后端没有这个字段时按 false 处理（不在启动时隐式联网）。
     autoLogin: data.auto_login === true,
+    // Host plugin allows non-loopback http (online_allow_http). Present before login;
+    // it only relaxes the URL input, the server still validates the connection.
+    allowHttp: data.allow_http === true,
     base_url: redactServerUrl(data.base_url || ""),
     profiles: normalizeProfiles(data.profiles),
     lobby,
@@ -1790,6 +1798,8 @@ export function normalizeOnlineStateKira(raw) {
     active: data.active === true,
     // 与 Nori 同口径：只归一已存凭据的启动偏好，旧后端缺席按 false。
     autoLogin: data.auto_login === true,
+    // Same as Nori: the host plugin allows non-loopback http, available before login.
+    allowHttp: data.allow_http === true,
     base_url: redactServerUrl(data.base_url || ""),
     server_url: fixedServerUrl(data),
     profiles: normalizeProfiles(data.profiles),

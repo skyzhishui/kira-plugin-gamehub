@@ -1,6 +1,7 @@
 """Backend-only GameHub v1 client; the remote server is the online game authority.
 
-Trusted host environment (never set by the browser):
+Trusted host policy (never set by the browser):
+* The plugin setting online_allow_http permits HTTP to public origins only.
 * KIRA_GAMEHUB_ONLINE_DEV_LOOPBACK=1 permits HTTP to literal 127.0.0.1 or [::1].
 * KIRA_GAMEHUB_ONLINE_PRIVATE_ORIGINS is a JSON object mapping exact HTTPS
   origins to a single RFC1918/ULA IP each, e.g.
@@ -216,7 +217,9 @@ class _PinnedResolver(AbstractResolver):
 class EgressPolicy:
     """Origin and IP checks are applied before credentials are sent, including on restore."""
 
-    def __init__(self, *, dev_loopback: bool = False, private_origins: dict | None = None) -> None:
+    def __init__(self, *, allow_http: bool = False, dev_loopback: bool = False,
+                 private_origins: dict | None = None) -> None:
+        self._allow_http = allow_http is True
         self._dev_loopback = dev_loopback
         self._private = {}
         try:
@@ -234,21 +237,26 @@ class EgressPolicy:
         except (ValueError, OnlineError):
             raise OnlineError("invalid_host_policy", 503) from None
 
+    @property
+    def allow_http(self) -> bool:
+        return self._allow_http
+
     @classmethod
-    def from_env(cls) -> EgressPolicy:
+    def from_env(cls, *, allow_http: bool = False) -> EgressPolicy:
         try:
             private = json.loads(os.environ.get("KIRA_GAMEHUB_ONLINE_PRIVATE_ORIGINS", "{}"))
             if not isinstance(private, dict):
                 raise ValueError
         except (ValueError, RecursionError):
             raise OnlineError("invalid_host_policy", 503) from None
-        return cls(dev_loopback=os.environ.get("KIRA_GAMEHUB_ONLINE_DEV_LOOPBACK") == "1", private_origins=private)
+        return cls(allow_http=allow_http, dev_loopback=os.environ.get("KIRA_GAMEHUB_ONLINE_DEV_LOOPBACK") == "1",
+                   private_origins=private)
 
     async def pin(self, origin: str) -> _PinnedResolver:
         scheme, host, port = _origin(origin)
         fixed = self._private.get(origin)
         loopback = scheme == "http" and self._dev_loopback and host in {"127.0.0.1", "::1"}
-        if scheme == "http" and not loopback:
+        if scheme == "http" and not (self.allow_http or loopback):
             raise OnlineError("origin_blocked", 403)
 
         try:
@@ -946,6 +954,7 @@ class OnlineLink:
             "configured": install is not None or self._storage_error,
             "active": self._install is not None, "auto_login": self._auto_login,
             "connected": connected, "writable": not self._closed and allow_write,
+            "allow_http": self._policy.allow_http,
             "base_url": install.origin if install is not None else None,
             "profiles": {kind: self._roles[kind].profile if kind in self._roles else None for kind in _ROLES},
             "lobby": self._lobby if connected else None,

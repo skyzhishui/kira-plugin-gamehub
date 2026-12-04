@@ -58,6 +58,18 @@
       }
     }
   },
+  "section_online": {
+    "type": "section",
+    "name": "Online Lobby",
+    "locales": {"zh": {"name": "在线大厅"}},
+    "fields": {
+      "online_allow_http": {
+        "type": "boolean", "name": "Allow Public HTTP", "default": false,
+        "hint": "Allow explicit http:// addresses for public GameHub servers. Credentials are sent in cleartext; prefer HTTPS. Reload the plugin after changing this setting.",
+        "locales": {"zh": {"name": "允许公网 HTTP", "hint": "允许使用明确以 http:// 开头的公网 GameHub 服务地址。凭据将以明文传输，建议优先使用 HTTPS。修改后需重载插件。"}}
+      }
+    }
+  },
   "section_ai": {
     "type": "section",
     "name": "Model & Decision",

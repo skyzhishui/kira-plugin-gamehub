@@ -31,7 +31,7 @@ from .host.online_web import OnlineWeb
 from .host.remote_chat import OnlineChat, bypass_game_hooks
 from .host.session import GAME_SID, LOBBY_SID, ONLINE_ROOM_PREFIX, ONLINE_ROOM_SID
 from .host.tool_access import tool_access_allowed
-from .online import OnlineError, OnlineLink
+from .online import EgressPolicy, OnlineError, OnlineLink
 from .online_media import OnlineMediaStore
 from .online_room import OnlineRooms
 
@@ -258,7 +258,8 @@ class GamehubPlugin(BasePlugin):
         if self.data_dir is None or self.online_link is not None:
             return
         try:
-            link = OnlineLink(Path(self.data_dir), on_lobby_chat=self._online_chat.lobby,
+            policy = EgressPolicy.from_env(allow_http=self.settings.online_allow_http)
+            link = OnlineLink(Path(self.data_dir), policy, on_lobby_chat=self._online_chat.lobby,
                               on_chat_mirror=self._online_chat.chat_mirror,
                               on_chat_media=self.queue_online_media,
                               cache_chat_media=self.cache_outbound_online_media)

@@ -81,7 +81,7 @@ class OnlineWeb:
         link = self._plugin.online_link if getattr(request.app.state, "disable_auth", True) is False else None
         return _response(link.state(allow_write=_can_write(request)) if link is not None else {
             "configured": False, "active": False, "auto_login": False, "connected": False,
-            "writable": False, "base_url": None,
+            "writable": False, "allow_http": False, "base_url": None,
             "profiles": {"human": None, "agent": None}, "lobby": None, "room": None, "installation_seated_rooms": [],
         })
 

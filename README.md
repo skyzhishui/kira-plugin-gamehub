@@ -9,6 +9,9 @@ KiraAI game center plugin: gomoku (五子棋), reversi (黑白棋), chess (国�
 - Saved online credentials do not connect on startup unless **启动时自动登录**
   is enabled (off by default). Manual connect and temporary offline preserve the
   preference; forgetting the login removes credentials but keeps the checkbox.
+- Public online servers require HTTPS by default. For an HTTP-only server, enable
+  **Allow Public HTTP**, reload the plugin, and enter an explicit `http://` address
+  with the fixed token. HTTP sends credentials in cleartext; prefer HTTPS.
 - WebUI: lobby and live match pages for all supported games.
 - Online lobby: Kira replies can include one public image or voice message (up to 2 MiB) when the GameHub server supports attachments. Images appear inline and voice plays on click. Player messages and both local and online match-room chat remain text-only. See [Online lobby](docs/ONLINE.md).
 - Aeroplane chess: one human at a two-, three-, or four-seat table. The default table adds the host AI, `game_agent`, and the rule bot. In a duel against `game_agent`, the host AI can play on the human's behalf. Roll, then choose a plane to launch or move. Spectator invitations do not grant a player seat.
@@ -133,7 +136,7 @@ python -m pytest tests -q     # engine + host integration tests
 cd web && node --test         # front-end unit tests (POSIX & Windows)
 ```
 
-Latest plugin verification in an isolated worktree: `pytest` 941 passed / 20 skipped; `node --test` 315 passed / 0 skipped. Authority/host-layout-dependent tests were skipped where their fixtures were unavailable; these results do not establish production or full-host integration coverage.
+Latest plugin verification: `pytest` 973 passed / 15 skipped; `node --test` 322 passed / 0 skipped. Authority/host-layout-dependent tests were skipped where their fixtures were unavailable; these results do not establish production or full-host integration coverage.
 
 `tests/conftest.py` creates the plugin's untracked `data/` scratch directory
 before host imports.
