@@ -16,11 +16,13 @@
 
 ## 网络策略
 
-默认只允许 HTTPS，并校验证书：
+默认只允许 HTTPS，并始终校验 HTTPS 证书：
 
+- 如果公网上的 GameHub 服务只支持 HTTP，可在插件配置的「在线大厅」中开启「允许公网 HTTP」（`online_allow_http`，默认关闭），**保存并重载插件**，然后在登录时明确输入 `http://` 地址和准入固定令牌。插件不会自动从 HTTPS 降级到 HTTP。
+- **明文 HTTP 和 WebSocket 不加密**：固定令牌、实例/会话凭据、连接票及在线数据可能被窃听或篡改。建议使用 HTTPS；仅在能接受这些风险时启用。关闭设置并重载后，已保存的公网 HTTP 地址也无法连接。
 - 开发时用 `KIRA_GAMEHUB_ONLINE_DEV_LOOPBACK=1` 放行字面量回环地址的明文 HTTP。
 - 需要访问可信局域网的 HTTPS 服务时，用 `KIRA_GAMEHUB_ONLINE_PRIVATE_ORIGINS` 指定精确 origin 到可信 IP 的 JSON 映射。
-- 不跟随重定向、不跨 origin 转发凭据、限制响应体积，并拒绝回环以外的明文地址。
+- 允许公网 HTTP 不会放行内网、链路本地等受限地址；DNS 解析结果仍会校验并固定。插件不跟随重定向、不跨 origin 转发凭据，并限制响应体积。
 
 ### HTTPS 反向代理
 
@@ -84,7 +86,7 @@
 
 ## 测试
 
-最新验证范围：在隔离工作区运行插件 Python 套件，结果为 `pytest -q tests` 941 passed / 20 skipped；缺少 authority checkout 或宿主目录布局的相关用例按环境条件跳过，不计为通过。前端使用 `cd web && node --test`，315 passed / 0 skipped。共享清单通过 `engine_sync_check.py --check` 自校验（29 文件），不等于跨仓一致性验证。本地 Nori checkout 不完整，无法复现此前记录的 Nori golden 65 passed 和跨仓 29 项一致，故不将其计为本次验证结论。宿主完整套件此前仍有收集错误，本轮未复验，不能计为通过；插件测试不代替宿主全套测试。
+最新验证范围：运行插件 Python 套件，结果为 `pytest -q tests` 973 passed / 15 skipped；缺少 authority checkout 或宿主目录布局的相关用例按环境条件跳过，不计为通过。前端使用 `cd web && node --test`，322 passed / 0 skipped。共享清单通过 `engine_sync_check.py --check` 自校验（29 文件），不等于跨仓一致性验证。本地 Nori checkout 不完整，无法复现此前记录的 Nori golden 65 passed 和跨仓 29 项一致，故不将其计为本次验证结论。宿主完整套件此前仍有收集错误，本轮未复验，不能计为通过；插件测试不代替宿主全套测试。
 
 专项覆盖默认离线、启动偏好、登录落盘失败回滚、resume 恢复、固定会话单次供给与失败重试、七项常驻工具权限、原生批次归属、重连迟到消息隔离及发送前栅栏。纯文本和媒体重试复用原请求号；不明确的宿主接收结果不自动重放。未验证生产部署、真实模型或实际网络下的延迟。
 

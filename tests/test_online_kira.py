@@ -153,11 +153,13 @@ async def test_live_single_installation_seat_and_out_of_turn_resign(kira, author
 
 
 @pytest.mark.asyncio
-async def test_host_auth_write_gate_and_request_contract(kira, tmp_path, monkeypatch):
+@pytest.mark.parametrize("config_value, allows_http", [(None, False), (True, True), ("true", False)])
+async def test_host_auth_write_gate_and_request_contract(kira, tmp_path, monkeypatch, config_value, allows_http):
     from httpx import ASGITransport, AsyncClient
 
     monkeypatch.setenv("KIRA_GAMEHUB_ONLINE_PRIVATE_ORIGINS", "{}")
-    plugin = kira.GamehubPlugin(SimpleNamespace(get_plugin_data_dir=lambda: tmp_path), {})
+    cfg = {} if config_value is None else {"section_online": {"online_allow_http": config_value}}
+    plugin = kira.GamehubPlugin(SimpleNamespace(get_plugin_data_dir=lambda: tmp_path), cfg)
     plugin.data_dir = plugin.ctx.get_plugin_data_dir()
     await plugin._start_online()
     app, session, url = _bind(kira, plugin)
@@ -168,6 +170,7 @@ async def test_host_auth_write_gate_and_request_contract(kira, tmp_path, monkeyp
             web.cookies.set("kira_token", session())
             r = await web.get(url)
             assert r.headers["Cache-Control"] == "no-store" and r.json()["data"]["writable"] is True
+            assert r.json()["data"]["configured"] is False and r.json()["data"]["allow_http"] is allows_http
 
             async def check(path, status, code, **kw):
                 reply = await web.post(f"{url}/{path}", **kw)
@@ -176,6 +179,8 @@ async def test_host_auth_write_gate_and_request_contract(kira, tmp_path, monkeyp
 
             await check("logout", 403, "online_read_only", json={}, headers={"origin": "https://other.example"})
             await check("login", 400, "invalid_request", content="{}")
+            await check("login", 400, "invalid_request",
+                        json={"url": "http://authority.example", "token": "F" * 43, "allow_http": True})
             await check("command", 400, "invalid_request", json={"type": "room.action", "kind": "agent"})
             agent = plugin._online_agent
             async def reject_admission():
@@ -186,7 +191,8 @@ async def test_host_auth_write_gate_and_request_contract(kira, tmp_path, monkeyp
             app.state.disable_auth = True
             web.cookies.set("kira_token", session("disabled"))
             await check("logout", 403, "online_read_only", json={})
-            assert (await web.get(url)).json()["data"]["writable"] is False
+            hidden = (await web.get(url)).json()["data"]
+            assert hidden["writable"] is hidden["allow_http"] is False
             assert not (tmp_path / "online-install.json").exists()
     finally:
         await plugin._stop_online()

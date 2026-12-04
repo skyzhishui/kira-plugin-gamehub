@@ -24,7 +24,7 @@ BEARERS = {kind: "ghb_" + kind[0] * 43 for kind in UIDS}
 
 @pytest.fixture
 def authority(monkeypatch):
-    mock = SimpleNamespace(pin=AsyncMock(), instances=[], calls=[], instance_token=INSTANCE)
+    mock = SimpleNamespace(pin=AsyncMock(), allow_http=False, instances=[], calls=[], instance_token=INSTANCE)
 
     class Transport:
         def __init__(self, origin, resolver):

@@ -12,18 +12,18 @@
  * online-hub.js 与既有测试的 import 路径和语义都不变。
  */
 
-import { normalizeOnlineStateKira } from "./online.js?v=k43";
+import { normalizeOnlineStateKira } from "./online.js?v=k44";
 
-export * from "./online.js?v=k43";
+export * from "./online.js?v=k44";
 
 export {
   errorCopyKira as errorCopy,
   canStartKira as canStart,
   noticeTextKira as noticeText,
   waitingReadinessKira as waitingReadiness,
-} from "./online.js?v=k43";
+} from "./online.js?v=k44";
 
-export { disposeLobbyMedia, lobbyMediaKindLabel, lobbyMediaUrl, mountLobbyMedia } from "../lobby-media.js?v=k43";
+export { disposeLobbyMedia, lobbyMediaKindLabel, lobbyMediaUrl, mountLobbyMedia } from "../lobby-media.js?v=k44";
 /** `/online` 归一（Kira 入口）：聊天正文不再从这里取。 */
 export function normalizeOnlineState(raw) {
   const state = normalizeOnlineStateKira(raw);

@@ -75,8 +75,8 @@ import {
   shortUid,
   stateLabel,
   waitingReadiness,
-} from "./shared/online-core.js?v=k43";
-import { createOnlineLinkControl } from "./online-link-control.js?v=k2";
+} from "./shared/online-core.js?v=k44";
+import { createOnlineLinkControl } from "./online-link-control.js?v=k3";
 import {
   ackMsgId,
   chatSocketUrl,
@@ -4545,7 +4545,7 @@ function renderOnline() {
   const data = ONLINE.data;
   const context = JSON.stringify([
     onlineSession, data?.configured, data?.connected, data?.active, data?.writable,
-    data?.autoLogin, data?.base_url,
+    data?.autoLogin, data?.allowHttp, data?.base_url,
     data?.profiles?.human?.identity_id, data?.profiles?.agent?.identity_id,
     !!data?.lobby, data?.room?.id, data?.spectatorRoom?.id,
     ONLINE.linkAction, ONLINE.prefBusy,
@@ -4614,6 +4614,9 @@ function renderOnline() {
   if (fixedNote) fixedNote.classList.toggle("hidden", !fixed);
   const readonlyNote = $("online-readonly-note");
   if (readonlyNote) readonlyNote.classList.toggle("hidden", writable);
+  // Shown only when the server allows http: plain http traffic is unencrypted.
+  const httpNote = $("online-http-note");
+  if (httpNote) httpNote.classList.toggle("hidden", !(data && data.allowHttp === true));
   for (const id of ["online-url", "online-token", "online-connect", "online-token-eye"]) {
     const node = $(id);
     if (node) node.disabled = locked;
@@ -4796,7 +4799,10 @@ async function submitOnlineLogin(ev) {
   const fixed = ONLINE.data && ONLINE.data.server_url ? ONLINE.data.server_url : "";
   let url = fixed;
   if (!url) {
-    const parsed = normalizeServerUrl(urlInput.value);
+    // Only server state can relax http; the browser preference is not authority.
+    const parsed = normalizeServerUrl(urlInput.value, {
+      allowHttp: ONLINE.data?.allowHttp === true,
+    });
     if (parsed.error) {
       showOnlineError("online-url-err", errorCopy(parsed.error));
       urlInput.focus();

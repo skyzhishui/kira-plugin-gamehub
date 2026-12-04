@@ -19,9 +19,9 @@ import {
   movesToLog,
   roomToMatchView,
   seatOccupied,
-} from "./shared/online-core.js?v=k43";
+} from "./shared/online-core.js?v=k44";
 import { normalizeChatMedia, mountChatMedia, disposeChatMedia } from "./shared/kira-media.js?v=k2";
-import { normalizeLobbyMedia, mountLobbyMedia, disposeLobbyMedia } from "./lobby-media.js?v=k43";
+import { normalizeLobbyMedia, mountLobbyMedia, disposeLobbyMedia } from "./lobby-media.js?v=k44";
 import { delegateWord, emptyLogText } from "./shared/match-render.js?v=k22";
 import { API_BASE, localToken } from "./shared/api.js?v=k18";
 

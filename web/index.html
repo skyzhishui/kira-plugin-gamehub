@@ -108,6 +108,7 @@
               <!-- Read-only note lives outside the form / saved-login body so it
                    stays visible in both states. -->
               <p id="online-readonly-note" class="identity-note online-warn hidden">当前 WebUI 是只读部署，不能在这里登录或操作大厅。</p>
+              <p id="online-http-note" class="identity-note online-warn hidden">宿主插件已允许公网 HTTP；明文连接可能泄露令牌，建议使用 HTTPS。</p>
 
               <form id="online-form" class="hidden" novalidate>
                 <p id="online-server-note" class="identity-note online-fixed hidden">服务器地址已由插件配置固定，只需填写令牌。</p>
@@ -255,6 +256,6 @@
     </form>
   </dialog>
 
-<script type="module" src="./hub.js?v=k70"></script>
+<script type="module" src="./hub.js?v=k71"></script>
 </body>
 </html>
