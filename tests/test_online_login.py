@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import json
+import socket
 import stat
 import sys
 from pathlib import Path
@@ -25,6 +26,8 @@ BEARERS = {kind: "ghb_" + kind[0] * 43 for kind in UIDS}
 @pytest.fixture
 def authority(monkeypatch):
     mock = SimpleNamespace(pin=AsyncMock(), allow_http=False, instances=[], calls=[], instance_token=INSTANCE)
+    # Mirror the EgressPolicy surface the link mutates at runtime.
+    mock.set_allow_http = lambda value: setattr(mock, "allow_http", value is True)
 
     class Transport:
         def __init__(self, origin, resolver):
@@ -78,7 +81,7 @@ async def test_restart_requires_an_explicit_stored_opt_in(tmp_path, authority, a
         assert not prefs.exists()
     else:
         assert stat.S_IMODE(prefs.stat().st_mode) == 0o600
-        assert json.loads(prefs.read_text()) == {"auto_login": auto_login}
+        assert json.loads(prefs.read_text()) == {"auto_login": auto_login, "allow_http": False}
     authority.calls.clear()
     authority.pin.reset_mock()
     restarted = OnlineLink(tmp_path, authority)
@@ -168,7 +171,7 @@ async def test_login_storage_failure_keeps_existing_preference_and_allows_recove
         else:
             await link.login(ORIGIN, FIXED, auto_login=not previous)
             await link.wait_connected()
-            assert json.loads(prefs.read_text()) == {"auto_login": not previous}
+            assert json.loads(prefs.read_text()) == {"auto_login": not previous, "allow_http": False}
         assert link.state()["connected"] is True
     finally:
         await link.close()
@@ -221,6 +224,77 @@ async def test_preference_does_not_toggle_session_and_logout_preserves_it(tmp_pa
         authority.pin.assert_not_awaited()
     finally:
         await restarted.close()
+
+
+async def test_allow_http_preference_persists_and_restores(tmp_path, authority):
+    link = OnlineLink(tmp_path, authority)
+    prefs = tmp_path / "online-preferences.json"
+    try:
+        state = link.state()
+        assert state["allow_http"] is state["allow_http_locked"] is False
+        await link.set_allow_http(True)
+        assert stat.S_IMODE(prefs.stat().st_mode) == 0o600
+        assert json.loads(prefs.read_text()) == {"auto_login": False, "allow_http": True}
+        assert link.state()["allow_http"] is True
+        # The startup preference and the http opt-in share one file, so neither write may drop the other.
+        await link.set_auto_login(True)
+        assert json.loads(prefs.read_text()) == {"auto_login": True, "allow_http": True}
+        await link.set_allow_http(False)
+        assert link.state()["allow_http"] is False
+        assert json.loads(prefs.read_text()) == {"auto_login": True, "allow_http": False}
+        await link.set_allow_http(True)
+    finally:
+        await link.close()
+
+    authority.allow_http = False
+    restarted = OnlineLink(tmp_path, authority)
+    try:
+        await restarted.start()
+        state = restarted.state()
+        assert state["allow_http"] is True and state["allow_http_locked"] is False
+        assert state["auto_login"] is True
+    finally:
+        await restarted.close()
+
+
+async def test_host_policy_allow_http_is_a_floor_for_the_runtime_toggle(tmp_path):
+    from online import EgressPolicy
+
+    link = OnlineLink(tmp_path, EgressPolicy(allow_http=True))
+    prefs = tmp_path / "online-preferences.json"
+    try:
+        state = link.state()
+        assert state["allow_http"] is True and state["allow_http_locked"] is True
+        # The login card may not remove an operator's opt-in; the write is accepted but the floor holds.
+        await link.set_allow_http(False)
+        state = link.state()
+        assert state["allow_http"] is True and state["allow_http_locked"] is True
+        assert json.loads(prefs.read_text()) == {"auto_login": False, "allow_http": False}
+        await link.set_allow_http(True)
+        assert link.state()["allow_http"] is True
+    finally:
+        await link.close()
+
+
+async def test_runtime_toggle_reaches_the_egress_policy(tmp_path, monkeypatch):
+    from online import EgressPolicy
+
+    loop = asyncio.get_running_loop()
+    resolve = AsyncMock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+                                       "", ("8.8.8.8", 80))])
+    monkeypatch.setattr(loop, "getaddrinfo", resolve)
+    link = OnlineLink(tmp_path, EgressPolicy())
+    try:
+        with pytest.raises(OnlineError, match="^origin_blocked$"):
+            await link._policy.pin("http://authority.example")
+        await link.set_allow_http(True)
+        pinned = await link._policy.pin("http://authority.example")
+        assert (await pinned.resolve("authority.example", 80))[0]["host"] == "8.8.8.8"
+        await link.set_allow_http(False)
+        with pytest.raises(OnlineError, match="^origin_blocked$"):
+            await link._policy.pin("http://authority.example")
+    finally:
+        await link.close()
 
 
 async def test_disconnect_invalidates_roles_and_notifies_before_transport_cleanup(tmp_path, authority):
@@ -323,6 +397,9 @@ async def test_fastapi_facade_validates_session_operations(tmp_path, authority, 
             for invalid in ("true", 1, None):
                 await post("login", {**login, "auto_login": invalid}, 400, "invalid_request")
                 await post("preferences", {"auto_login": invalid}, 400, "invalid_request")
+                await post("preferences", {"allow_http": invalid}, 400, "invalid_request")
+            await post("preferences", {}, 400, "invalid_request")
+            await post("preferences", {"allow_http": True, "unexpected": True}, 400, "invalid_request")
             for op in ("connect", "disconnect", "logout"):
                 await post(op, {"unexpected": True}, 400, "invalid_request")
             await post("connect", {}, 409, "not_configured")
@@ -332,6 +409,10 @@ async def test_fastapi_facade_validates_session_operations(tmp_path, authority, 
             state = await post("login", login)
             assert state["active"] is state["auto_login"] is True
             assert (await post("preferences", {"auto_login": False}))["connected"] is True
+            toggled = await post("preferences", {"allow_http": True})
+            assert toggled["allow_http"] is True and toggled["allow_http_locked"] is False
+            both = await post("preferences", {"auto_login": True, "allow_http": False})
+            assert both["auto_login"] is True and both["allow_http"] is False
             assert (await post("disconnect", {}))["active"] is False
             app.state.disable_auth = True
             hidden = (await client.get("/online")).json()["data"]

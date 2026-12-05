@@ -85,6 +85,8 @@ _BLOCK = tuple(map(ipaddress.ip_network, (
     "fd00:ec2::254/128", "fd20:ce::254/128",
 )))
 _V6_GLOBAL = ipaddress.ip_network("2000::/3")
+# "This network" (0.0.0.0/8) reports is_private on modern CPython; it is never a LAN peer.
+_ZERO_NET = ipaddress.ip_network("0.0.0.0/8")
 _GAME = re.compile(r"[a-z0-9_]{1,32}")
 _AGENT_CONTROL = {op: f"room.{op}" for op in ("create", "join", "ready", "start", "leave")}
 _ACTION_FIELDS = {"seat", "expected_chair_epoch", "turn_id", "expected_version", "action"}
@@ -241,6 +243,10 @@ class EgressPolicy:
     def allow_http(self) -> bool:
         return self._allow_http
 
+    def set_allow_http(self, allow_http: bool) -> None:
+        """Runtime opt-in from the WebUI login card; the host policy stays a floor."""
+        self._allow_http = allow_http is True
+
     @classmethod
     def from_env(cls, *, allow_http: bool = False) -> EgressPolicy:
         try:
@@ -282,7 +288,20 @@ class EgressPolicy:
                 raise OnlineError("origin_blocked", 403) from None
             public = (ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local)
                       and (ip.version == 4 or ip in _V6_GLOBAL) and not any(ip in block for block in _BLOCK))
-            authorized = (ip == fixed) if fixed is not None else (public or (loopback and str(ip) == host))
+            # The explicit HTTP opt-in also accepts a literal address on this machine or its
+            # LAN: a certificate-less home/office server is the common case, and the user typed
+            # the exact address. A hostname resolving to a private IP stays blocked (rebinding),
+            # and link-local (cloud metadata), unspecified, reserved, multicast and IPv4-mapped
+            # addresses stay blocked even here.
+            lan = (scheme == "http" and self.allow_http and str(ip) == host
+                   and (ip.is_private or ip.is_loopback)
+                   and not (ip.is_link_local or ip.is_multicast or ip.is_unspecified)
+                   and not (ip.is_reserved and not ip.is_loopback)
+                   and getattr(ip, "ipv4_mapped", None) is None
+                   and not (ip.version == 4 and ip in _ZERO_NET)
+                   and not any(ip in block for block in _BLOCK))
+            authorized = (ip == fixed) if fixed is not None else (
+                public or lan or (loopback and str(ip) == host))
             if not authorized or (family == socket.AF_INET) != (ip.version == 4):
                 raise OnlineError("origin_blocked", 403)
         return _PinnedResolver(host, port, tuple(dict.fromkeys(raw)))
@@ -628,6 +647,10 @@ class OnlineLink:
         self._preferences_path = data_dir / "online-preferences.json"
         self._resume_path = data_dir / "online-resume.json"
         self._policy = policy if policy is not None else EgressPolicy.from_env()
+        # A host policy that already allows http is a floor: the login card may add
+        # the runtime preference, never remove an operator's opt-in.
+        self._allow_http_forced = self._policy.allow_http
+        self._allow_http_pref = False
         self._saved_install: _Install | None = None
         self._auto_login = False
         self._configuration_loaded = False
@@ -678,8 +701,10 @@ class OnlineLink:
         try:
             preferences = _read_local_json(self._preferences_path)
             self._auto_login = preferences is not None and preferences.get("auto_login") is True
+            self._allow_http_pref = preferences is not None and preferences.get("allow_http") is True
         except (OSError, OnlineError):
             _LOG.warning("GameHub online preferences could not be read")
+        self._apply_allow_http()
         self._load_saved_install()
 
     def _load_saved_install(self) -> None:
@@ -706,12 +731,24 @@ class OnlineLink:
         if self._control is not None:
             self._remember_resume()  # Rewrite any legacy intent immediately in the new format.
 
-    def _save_auto_login(self, auto_login: bool) -> None:
+    def _apply_allow_http(self) -> None:
+        self._policy.set_allow_http(self._allow_http_forced or self._allow_http_pref)
+
+    def _save_preferences(self) -> None:
         try:
-            _write_local_json(self._preferences_path, {"auto_login": auto_login})
+            _write_local_json(self._preferences_path,
+                              {"auto_login": self._auto_login, "allow_http": self._allow_http_pref})
         except OSError:
             raise OnlineError("credential_storage", 503) from None
+
+    def _save_auto_login(self, auto_login: bool) -> None:
+        previous = self._auto_login
         self._auto_login = auto_login
+        try:
+            self._save_preferences()
+        except OnlineError:
+            self._auto_login = previous
+            raise
 
     async def set_auto_login(self, auto_login: bool) -> None:
         async with self._gate:
@@ -721,6 +758,23 @@ class OnlineLink:
                 raise OnlineError("invalid_request")
             self._load_configuration()
             self._save_auto_login(auto_login)
+
+    async def set_allow_http(self, allow_http: bool) -> None:
+        """Persist the WebUI opt-in for plain-HTTP lobbies; no reconnect is needed."""
+        async with self._gate:
+            if self._closed:
+                raise OnlineError("online_unavailable", 503)
+            if type(allow_http) is not bool:
+                raise OnlineError("invalid_request")
+            self._load_configuration()
+            previous = self._allow_http_pref
+            self._allow_http_pref = allow_http
+            try:
+                self._save_preferences()
+            except OnlineError:
+                self._allow_http_pref = previous
+                raise
+            self._apply_allow_http()
 
     async def connect(self) -> None:
         async with self._gate:
@@ -955,6 +1009,7 @@ class OnlineLink:
             "active": self._install is not None, "auto_login": self._auto_login,
             "connected": connected, "writable": not self._closed and allow_write,
             "allow_http": self._policy.allow_http,
+            "allow_http_locked": self._allow_http_forced,
             "base_url": install.origin if install is not None else None,
             "profiles": {kind: self._roles[kind].profile if kind in self._roles else None for kind in _ROLES},
             "lobby": self._lobby if connected else None,

@@ -17,13 +17,18 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
       "./shared/api.js", "./shared/online-core.js",
       // 棋盘模块改由共享渲染核心统一挂载：registry 的入口在 shared/match-render.js。
       "./shared/match-render.js", "./chat-panel.js", "./online-room.js", "./chat-live.js",
+      "./online-link-control.js",
     ],
     "shared/online-core.js": ["./online.js", "./online.js", "./online.js"],
   };
   const minimumRevisions = new Map([
-    ["index.html → ./hub.js", 68],
-    ["hub.js → ./online-hub.js", 68],
+    ["index.html → ./hub.js", 73],
+    ["hub.js → ./online-hub.js", 73],
     ["online-hub.js → ./shared/online-core.js", 42],
+    // The allow-http preference write and the two-step forget helper live in the
+    // link-control module: bump it whenever it changes so the page never pairs
+    // new markup with an old control.
+    ["online-hub.js → ./online-link-control.js", 7],
     ["online-hub.js → ./chat-panel.js", 21],
 ["online-hub.js → ./online-room.js", 13],
     ["online-hub.js → ./chat-live.js", 4],
@@ -37,7 +42,7 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
     ["shared/match-render.js → ../games/registry.js", 17],
     ["shared/match-render.js → ./mode.js", 18],
     ["shared/online-core.js → ./online.js", 42],
-    ["match.html → ./match.js", 68],
+    ["match.html → ./match.js", 73],
     // Both importers must bypass the pre-k21 media-only WS replay behavior.
     ["match.js → ./chat-panel.js", 21],
     // The rendered core moved to shared/match-render.js: match.js must bypass any

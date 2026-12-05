@@ -81,6 +81,8 @@ let view = null; // 最新 MatchView（服务端唯一真相）
 let busy = false; // 动作在途：禁用落子与按钮
 let resignArmed = false;
 let resignTimer = 0;
+let restartArmed = false;
+let restartTimer = 0;
 let chatWin = null; // 对局聊天窗口（chat-panel.js；座位气泡仍由下方 chat 对象负责）
 
 function el(tag, cls, text) {
@@ -343,14 +345,19 @@ function renderActions(match) {
   const over = isOver(match);
   const mine = typeof match.me === "number" && match.me >= 0;
 
-  // S4 重开按钮：操盘者「重开一局」（终局「再来一局」）；观战者「我也来一局」
-  if (mine) row.appendChild(actionBtn({
-    label: restartLabel({ spectator: !mine, over }),
-    cls: mine && !over ? "" : "primary",
-    act: "restart",
-    disabled: busy,
-    onClick: newMatch,
-  }));
+  // S4 restart button: the player sees 「重开一局」 (「再来一局」 after the game
+  // ends); spectators see 「我也来一局」. Restarting a live game concedes it, so
+  // the button uses the same in-page two-step confirmation as 认输.
+  if (mine) {
+    const arming = mine && !over && restartArmed;
+    row.appendChild(actionBtn({
+      label: arming ? "再点一次确认重开" : restartLabel({ spectator: !mine, over }),
+      cls: arming ? "danger" : mine && !over ? "" : "primary",
+      act: "restart",
+      disabled: busy,
+      onClick: newMatch,
+    }));
+  }
 
   // S3 代下开关：仅陪练局/教练阵容 + 本人在座（观战者不渲染，后端同样只认座位口令）
   if (mine && canDelegate(match)) {
@@ -483,9 +490,27 @@ async function newMatch() {
   if (!view || busy) return;
   const over = isOver(view);
   const mine = typeof view.me === "number" && view.me >= 0;
-  // 单 actor 单局：未结束就重开必须先认输，否则服务端会返回现有局（看起来像没反应）
+  // One actor per match: restarting a live game must concede first, otherwise
+  // the server returns the existing match and the click looks ignored.
+  // window.confirm is blocked in the host's sandboxed iframe (no allow-modals)
+  // and silently returns false, so use the same in-page two-step confirmation as
+  // 认输: the first click arms, a second one within 4s actually restarts.
   if (!over && mine) {
-    if (!window.confirm("当前对局还没结束，重开将判为认输。确定吗？")) return;
+    if (!restartArmed) {
+      restartArmed = true;
+      renderActions(view);
+      toast("再点一次确认重开：当前对局会判为认输", "info");
+      clearTimeout(restartTimer);
+      restartTimer = setTimeout(() => {
+        restartTimer = 0;
+        restartArmed = false;
+        if (view) renderActions(view);
+      }, 4000);
+      return;
+    }
+    clearTimeout(restartTimer);
+    restartTimer = 0;
+    restartArmed = false;
   }
   busy = true;
   renderActions(view);

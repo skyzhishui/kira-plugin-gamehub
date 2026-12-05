@@ -49,14 +49,31 @@ async def test_egress_defaults_fail_closed():
     assert received == [ticket] and not forwarded
 
 
+@pytest.mark.parametrize("host", ["10.0.0.5", "172.16.5.4", "192.168.1.5", "[fd00::1]",
+                                  "127.0.0.1", "127.0.0.2", "[::1]"])
+async def test_public_http_opt_in_allows_literal_lan_addresses(host):
+    assert (await EgressPolicy(allow_http=True).pin(f"http://{host}")).port == 80
+
+
 @pytest.mark.parametrize("host", ["0.0.0.0", "0.1.2.3", "[::]",
-                                  "127.0.0.1", "127.0.0.2", "[::1]", "10.0.0.5", "192.168.1.5", "[fd00::1]",
                                   "169.254.169.254", "168.63.129.16", "[fd00:ec2::254]", "[fe80::1]",
                                   "100.64.0.1", "224.0.0.1", "[::ffff:10.0.0.5]"])
-async def test_public_http_opt_in_does_not_allow_restricted_addresses(host):
-    policy = EgressPolicy(allow_http=True, private_origins={"https://10.0.0.5": "10.0.0.5"})
+async def test_public_http_opt_in_still_blocks_metadata_and_special_ranges(host):
     with pytest.raises(OnlineError, match="^origin_blocked$"):
-        await policy.pin(f"http://{host}")
+        await EgressPolicy(allow_http=True).pin(f"http://{host}")
+
+
+async def test_lan_http_needs_the_opt_in_and_a_literal_address(monkeypatch):
+    with pytest.raises(OnlineError, match="^origin_blocked$"):
+        await EgressPolicy().pin("http://172.16.5.4:18080")
+    # A hostname that resolves to a private address is a rebinding vector, not a LAN peer.
+    resolve = AsyncMock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+                                       "", ("192.168.1.5", 18080))])
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+    with pytest.raises(OnlineError, match="^origin_blocked$"):
+        await EgressPolicy(allow_http=True).pin("http://lobby.lan:18080")
+    # The explicit HTTPS private-origin mapping still wins for non-http schemes.
+    policy = EgressPolicy(allow_http=True, private_origins={"https://10.0.0.5": "10.0.0.5"})
     assert (await policy.pin("https://10.0.0.5")).answers == ((socket.AF_INET, "10.0.0.5"),)
 
 

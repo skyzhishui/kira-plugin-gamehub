@@ -171,6 +171,7 @@ async def test_host_auth_write_gate_and_request_contract(kira, tmp_path, monkeyp
             r = await web.get(url)
             assert r.headers["Cache-Control"] == "no-store" and r.json()["data"]["writable"] is True
             assert r.json()["data"]["configured"] is False and r.json()["data"]["allow_http"] is allows_http
+            assert r.json()["data"]["allow_http_locked"] is allows_http
 
             async def check(path, status, code, **kw):
                 reply = await web.post(f"{url}/{path}", **kw)
@@ -182,6 +183,14 @@ async def test_host_auth_write_gate_and_request_contract(kira, tmp_path, monkeyp
             await check("login", 400, "invalid_request",
                         json={"url": "http://authority.example", "token": "F" * 43, "allow_http": True})
             await check("command", 400, "invalid_request", json={"type": "room.action", "kind": "agent"})
+            await check("preferences", 400, "invalid_request", json={"allow_http": "true"})
+            await check("preferences", 400, "invalid_request", json={})
+            # The login card may add the runtime opt-in; a host-configured deployment stays on.
+            turned = await web.post(f"{url}/preferences", json={"allow_http": True})
+            assert turned.status_code == 200 and turned.json()["data"]["allow_http"] is True
+            assert turned.json()["data"]["allow_http_locked"] is allows_http
+            off = await web.post(f"{url}/preferences", json={"allow_http": False})
+            assert off.status_code == 200 and off.json()["data"]["allow_http"] is allows_http
             agent = plugin._online_agent
             async def reject_admission():
                 raise kira.OnlineError("room_not_joinable", 409)
