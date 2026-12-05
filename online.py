@@ -1,13 +1,14 @@
 """Backend-only GameHub v1 client; the remote server is the online game authority.
 
 Trusted host policy (never set by the browser):
-* The plugin setting online_allow_http permits HTTP to public origins only.
+* The plugin setting online_allow_http permits HTTP to public origins and
+  literal RFC1918, ULA and loopback addresses.
 * KIRA_GAMEHUB_ONLINE_DEV_LOOPBACK=1 permits HTTP to literal 127.0.0.1 or [::1].
 * KIRA_GAMEHUB_ONLINE_PRIVATE_ORIGINS is a JSON object mapping exact HTTPS
   origins to a single RFC1918/ULA IP each, e.g.
   '{"https://gamehub.lan:8443":"192.168.10.5"}'. All DNS answers for such an
   origin must match that IP; TLS verification remains enabled. Restart Kira to
-  change either policy. Other nonpublic addresses are not allowed.
+  change host policy. Other nonpublic addresses are not allowed.
 """
 
 from __future__ import annotations
@@ -258,10 +259,13 @@ class EgressPolicy:
         return cls(allow_http=allow_http, dev_loopback=os.environ.get("KIRA_GAMEHUB_ONLINE_DEV_LOOPBACK") == "1",
                    private_origins=private)
 
+    def _permits_dev_loopback(self, host: str) -> bool:
+        return self._dev_loopback and host in {"127.0.0.1", "::1"}
+
     async def pin(self, origin: str) -> _PinnedResolver:
         scheme, host, port = _origin(origin)
         fixed = self._private.get(origin)
-        loopback = scheme == "http" and self._dev_loopback and host in {"127.0.0.1", "::1"}
+        loopback = scheme == "http" and self._permits_dev_loopback(host)
         if scheme == "http" and not (self.allow_http or loopback):
             raise OnlineError("origin_blocked", 403)
 
@@ -288,13 +292,12 @@ class EgressPolicy:
                 raise OnlineError("origin_blocked", 403) from None
             public = (ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local)
                       and (ip.version == 4 or ip in _V6_GLOBAL) and not any(ip in block for block in _BLOCK))
-            # The explicit HTTP opt-in also accepts a literal address on this machine or its
-            # LAN: a certificate-less home/office server is the common case, and the user typed
-            # the exact address. A hostname resolving to a private IP stays blocked (rebinding),
+            # The explicit HTTP opt-in also accepts literal RFC1918, ULA and loopback addresses.
+            # A hostname resolving to a private IP stays blocked (rebinding),
             # and link-local (cloud metadata), unspecified, reserved, multicast and IPv4-mapped
             # addresses stay blocked even here.
             lan = (scheme == "http" and self.allow_http and str(ip) == host
-                   and (ip.is_private or ip.is_loopback)
+                   and (ip.is_loopback or any(ip in block for block in _PRIVATE))
                    and not (ip.is_link_local or ip.is_multicast or ip.is_unspecified)
                    and not (ip.is_reserved and not ip.is_loopback)
                    and getattr(ip, "ipv4_mapped", None) is None
@@ -760,7 +763,7 @@ class OnlineLink:
             self._save_auto_login(auto_login)
 
     async def set_allow_http(self, allow_http: bool) -> None:
-        """Persist the WebUI opt-in for plain-HTTP lobbies; no reconnect is needed."""
+        """Persist the WebUI opt-in and disconnect an origin that loses HTTP access."""
         async with self._gate:
             if self._closed:
                 raise OnlineError("online_unavailable", 503)
@@ -774,7 +777,13 @@ class OnlineLink:
             except OnlineError:
                 self._allow_http_pref = previous
                 raise
+            was_allowed = self._policy.allow_http
             self._apply_allow_http()
+            if was_allowed and not self._policy.allow_http and self._install is not None:
+                scheme, host, _ = _origin(self._install.origin)
+                if scheme == "http" and not self._policy._permits_dev_loopback(host):
+                    # Drop the activation before awaiting cleanup, fencing readers and pending DNS pins.
+                    await self._disconnect()
 
     async def connect(self) -> None:
         async with self._gate:

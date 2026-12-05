@@ -297,6 +297,25 @@ async def test_runtime_toggle_reaches_the_egress_policy(tmp_path, monkeypatch):
         await link.close()
 
 
+async def test_disabling_runtime_http_keeps_https_transport(tmp_path, authority):
+    link = OnlineLink(tmp_path, authority)
+    try:
+        await link.set_allow_http(True)
+        await link.login(ORIGIN, FIXED)
+        await link.wait_connected()
+        transport = await link._get_transport()
+        reader = link._roles["human"].task
+
+        await link.set_allow_http(False)
+
+        assert not link.state()["allow_http"]
+        assert link.state()["connected"] and link._roles["human"].task is reader
+        assert await link._get_transport() is transport
+        transport.close.assert_not_awaited()
+    finally:
+        await link.close()
+
+
 async def test_disconnect_invalidates_roles_and_notifies_before_transport_cleanup(tmp_path, authority):
     link = OnlineLink(tmp_path, authority)
     events = []
