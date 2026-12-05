@@ -49,14 +49,33 @@ async def test_egress_defaults_fail_closed():
     assert received == [ticket] and not forwarded
 
 
+@pytest.mark.parametrize("host", ["10.0.0.5", "172.16.5.4", "192.168.1.5", "[fd00::1]",
+                                  "127.0.0.1", "127.0.0.2", "[::1]"])
+async def test_public_http_opt_in_allows_literal_lan_addresses(host):
+    assert (await EgressPolicy(allow_http=True).pin(f"http://{host}")).port == 80
+
+
 @pytest.mark.parametrize("host", ["0.0.0.0", "0.1.2.3", "[::]",
-                                  "127.0.0.1", "127.0.0.2", "[::1]", "10.0.0.5", "192.168.1.5", "[fd00::1]",
                                   "169.254.169.254", "168.63.129.16", "[fd00:ec2::254]", "[fe80::1]",
-                                  "100.64.0.1", "224.0.0.1", "[::ffff:10.0.0.5]"])
-async def test_public_http_opt_in_does_not_allow_restricted_addresses(host):
-    policy = EgressPolicy(allow_http=True, private_origins={"https://10.0.0.5": "10.0.0.5"})
+                                  "100.64.0.1", "224.0.0.1", "[::ffff:10.0.0.5]",
+                                  "198.18.0.0", "198.19.255.255", "192.0.2.1", "198.51.100.1",
+                                  "203.0.113.1", "[2001:db8::1]"])
+async def test_public_http_opt_in_still_blocks_metadata_and_special_ranges(host):
     with pytest.raises(OnlineError, match="^origin_blocked$"):
-        await policy.pin(f"http://{host}")
+        await EgressPolicy(allow_http=True).pin(f"http://{host}")
+
+
+async def test_lan_http_needs_the_opt_in_and_a_literal_address(monkeypatch):
+    with pytest.raises(OnlineError, match="^origin_blocked$"):
+        await EgressPolicy().pin("http://172.16.5.4:18080")
+    # A hostname that resolves to a private address is a rebinding vector, not a LAN peer.
+    resolve = AsyncMock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+                                       "", ("192.168.1.5", 18080))])
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+    with pytest.raises(OnlineError, match="^origin_blocked$"):
+        await EgressPolicy(allow_http=True).pin("http://lobby.lan:18080")
+    # The explicit HTTPS private-origin mapping still wins for non-http schemes.
+    policy = EgressPolicy(allow_http=True, private_origins={"https://10.0.0.5": "10.0.0.5"})
     assert (await policy.pin("https://10.0.0.5")).answers == ((socket.AF_INET, "10.0.0.5"),)
 
 
@@ -217,14 +236,15 @@ def _profile(uid, kind, display):
     return {"identity_id": uid, "kind": kind, "display": display, "avatar_url": None, "client_family": None}
 
 
-async def test_public_http_fixed_token_rest_and_websocket_with_restore(tmp_path, monkeypatch):
+@pytest_asyncio.fixture
+async def http_authority(monkeypatch):
     host, public_ip = "authority.example", "8.8.8.8"
     fixed, instance, install_id = "F" * 43, "ghn_" + "N" * 43, "install:" + "I" * 22
     roles = ("human", "agent")
     profiles = {kind: _profile("id_" + kind[0] * 22, kind, kind) for kind in roles}
     tokens = {kind: "ghb_" + kind[0] * 43 for kind in roles}
     tickets = {kind: "ght_" + kind[0] * 43 for kind in roles}
-    events = []
+    events, peers, connections = [], {}, {}
     app = web.Application()
     routes = web.RouteTableDef()
 
@@ -248,12 +268,20 @@ async def test_public_http_fixed_token_rest_and_websocket_with_restore(tmp_path,
         events.append(f"ticket:{kind}")
         return web.json_response({"ticket": tickets[kind]})
 
+    @routes.post("/v1/profile")
+    async def profile(request):
+        assert request.headers["Authorization"] == f"Bearer {tokens['human']}"
+        events.append("profile:human")
+        return web.json_response({"profile": {**profiles["human"], **(await request.json())}})
+
     @routes.get("/v1/ws")
     async def websocket(request):
         kind = next(kind for kind in roles if request.query["token"] == tickets[kind])
         events.append(f"ws:{kind}")
         ws = web.WebSocketResponse()
         await ws.prepare(request)
+        peers[kind] = ws
+        connections[kind] = request.transport
         await ws.send_json({"v": 1, "type": "welcome", "payload": {"identity_id": profiles[kind]["identity_id"]}})
         async for message in ws:
             assert message.json()["type"] == "lobby.subscribe"
@@ -277,35 +305,173 @@ async def test_public_http_fixed_token_rest_and_websocket_with_restore(tmp_path,
 
         monkeypatch.setattr(_PinnedResolver, "resolve", resolve_to_local_fixture)
 
-        for opt_in, restore in ((True, False), (False, True), (True, True)):
-            link = OnlineLink(tmp_path, EgressPolicy(allow_http=opt_in))
-            events.clear()
-            dns.reset_mock()
-            install_file = tmp_path / "online-install.json"
-            saved_install = install_file.read_bytes() if restore else b""
-            try:
-                assert link.state()["allow_http"] is opt_in
-                if restore:
-                    await link.start()
-                else:
-                    await link.login(origin, fixed, auto_login=True)
-                if not opt_in:
-                    assert link.state()["configured"] is True
-                    with pytest.raises(OnlineError, match="^origin_blocked$"):
-                        await link._get_transport()
-                    assert link.state()["connected"] is False and not events
-                    dns.assert_not_awaited()
-                    # Blocked restore must not send or rewrite the saved credentials.
-                    assert install_file.read_bytes() == saved_install
-                    continue
-                for kind in roles:
-                    await link.wait_connected(kind=kind)
-                    assert link._roles[kind].ready.is_set()
-                assert link.state()["connected"] is True
-                assert sorted(events) == sorted([f"{op}:{kind}" for kind in roles for op in ("ticket", "ws")]
-                                                + ([f"refresh:{kind}" for kind in roles] if restore else ["enroll"]))
-            finally:
-                await link.close()
+        yield SimpleNamespace(origin=origin, loopback=str(server.make_url("/").origin()), fixed=fixed, roles=roles,
+                              events=events, dns=dns, peers=peers, connections=connections)
+
+
+async def test_public_http_fixed_token_rest_and_websocket_with_restore(tmp_path, http_authority):
+    authority = http_authority
+    for opt_in, restore in ((True, False), (False, True), (True, True)):
+        link = OnlineLink(tmp_path, EgressPolicy(allow_http=opt_in))
+        authority.events.clear()
+        authority.dns.reset_mock()
+        install_file = tmp_path / "online-install.json"
+        saved_install = install_file.read_bytes() if restore else b""
+        try:
+            assert link.state()["allow_http"] is opt_in
+            if restore:
+                await link.start()
+            else:
+                await link.login(authority.origin, authority.fixed, auto_login=True)
+            if not opt_in:
+                assert link.state()["configured"] is True
+                with pytest.raises(OnlineError, match="^origin_blocked$"):
+                    await link._get_transport()
+                assert link.state()["connected"] is False and not authority.events
+                authority.dns.assert_not_awaited()
+                # Blocked restore must not send or rewrite the saved credentials.
+                assert install_file.read_bytes() == saved_install
+                continue
+            for kind in authority.roles:
+                await link.wait_connected(kind=kind)
+                assert link._roles[kind].ready.is_set()
+            assert link.state()["connected"] is True
+            assert sorted(authority.events) == sorted([
+                f"{op}:{kind}" for kind in authority.roles for op in ("ticket", "ws")
+            ] + ([f"refresh:{kind}" for kind in authority.roles] if restore else ["enroll"]))
+        finally:
+            await link.close()
+
+
+@pytest.mark.parametrize("reconnecting", [False, True], ids=["live-rest", "reconnect-backoff"])
+async def test_disabling_runtime_http_revokes_cached_transport(tmp_path, http_authority, reconnecting):
+    authority = http_authority
+    link = OnlineLink(tmp_path, EgressPolicy())
+    try:
+        await link.set_allow_http(True)
+        await link.login(authority.origin, authority.fixed, auto_login=True)
+        for kind in authority.roles:
+            await link.wait_connected(kind=kind)
+            assert link._roles[kind].ready.is_set()
+        roles = tuple(link._roles.values())
+        transport = await link._get_transport()
+        assert (await link.set_profile("human", "Before"))["display"] == "Before"
+        if reconnecting:
+            await authority.peers["human"].close()
+            await _wait_for(lambda: not link.state()["connected"], timeout=2)
+        authority.events.clear()
+        authority.dns.reset_mock()
+
+        await asyncio.wait_for(link.set_allow_http(False), timeout=4)
+
+        if reconnecting:
+            await _wait_for(lambda: all(role.task.done() for role in roles) or authority.events, timeout=3)
+            assert not authority.events, "a revoked reader obtained another HTTP ticket or socket"
+        else:
+            with pytest.raises(OnlineError, match="^not_configured$"):
+                await link.set_profile("human", "After")
+            assert not authority.events, "REST still reached the authority"
+        assert all(role.task.done() and role.socket is None for role in roles)
+        assert transport.session.closed
+        await _wait_for(lambda: all(conn.is_closing() for conn in authority.connections.values()), timeout=2)
+        state = link.state()
+        assert state["configured"] and state["auto_login"]
+        assert not state["active"] and not state["connected"] and not state["allow_http"]
+
+        await link.connect()
+        with pytest.raises(OnlineError, match="^origin_blocked$"):
+            await link._get_transport()
+        authority.dns.assert_not_awaited()
+        assert not authority.events
+        await link.set_allow_http(True)
+        await link.wait_connected()
+        assert link.state()["connected"]
+        assert await link._get_transport() is not transport
+    finally:
+        await link.close()
+
+
+async def test_disabling_runtime_http_fences_an_in_flight_pin(tmp_path, http_authority, monkeypatch):
+    authority = http_authority
+    policy = EgressPolicy()
+    link = OnlineLink(tmp_path, policy)
+    pin_resolved, release_pin = asyncio.Event(), asyncio.Event()
+    pending = None
+    try:
+        await link.set_allow_http(True)
+        await link.login(authority.origin, authority.fixed)
+        await link.disconnect()
+        authority.events.clear()
+        pin = policy.pin
+
+        async def delayed_pin(origin):
+            resolver = await pin(origin)
+            pin_resolved.set()
+            await release_pin.wait()
+            return resolver
+
+        monkeypatch.setattr(policy, "pin", delayed_pin)
+        await link.connect()
+        pending = asyncio.create_task(link._get_transport())
+        await asyncio.wait_for(pin_resolved.wait(), timeout=2)
+
+        await asyncio.wait_for(link.set_allow_http(False), timeout=4)
+        release_pin.set()
+        with pytest.raises(OnlineError, match="^not_configured$"):
+            await asyncio.wait_for(pending, timeout=2)
+        assert link._transport is None and not authority.events
+    finally:
+        if pending is not None:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        await link.close()
+
+
+async def test_failed_http_preference_write_keeps_http_transport(tmp_path, http_authority, monkeypatch):
+    authority = http_authority
+    link = OnlineLink(tmp_path, EgressPolicy())
+    preferences = tmp_path / "online-preferences.json"
+    try:
+        await link.set_allow_http(True)
+        await link.login(authority.origin, authority.fixed)
+        await link.wait_connected()
+        transport = await link._get_transport()
+        saved = preferences.read_bytes()
+
+        def fail_write(*args):
+            raise OSError("test write failure")
+
+        monkeypatch.setattr("online._write_local_json", fail_write)
+        with pytest.raises(OnlineError, match="^credential_storage$"):
+            await link.set_allow_http(False)
+
+        assert link.state()["allow_http"] and link.state()["connected"]
+        assert preferences.read_bytes() == saved
+        assert await link._get_transport() is transport
+        assert (await link.set_profile("human", "Still connected"))["display"] == "Still connected"
+    finally:
+        await link.close()
+
+
+@pytest.mark.parametrize("forced", [True, False], ids=["host-policy", "dev-loopback"])
+async def test_disabling_runtime_http_preserves_independently_allowed_transport(tmp_path, http_authority, forced):
+    authority = http_authority
+    link = OnlineLink(tmp_path, EgressPolicy(allow_http=forced, dev_loopback=not forced))
+    try:
+        await link.set_allow_http(True)
+        await link.login(authority.origin if forced else authority.loopback, authority.fixed)
+        await link.wait_connected()
+        transport = await link._get_transport()
+        reader = link._roles["human"].task
+
+        await link.set_allow_http(False)
+
+        assert link.state()["allow_http"] is link.state()["allow_http_locked"] is forced
+        assert link.state()["connected"] and link._roles["human"].task is reader
+        assert await link._get_transport() is transport
+        assert (await link.set_profile("human", "Still connected"))["display"] == "Still connected"
+    finally:
+        await link.close()
 
 
 @pytest.mark.asyncio

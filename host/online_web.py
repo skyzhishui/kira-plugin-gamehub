@@ -81,7 +81,7 @@ class OnlineWeb:
         link = self._plugin.online_link if getattr(request.app.state, "disable_auth", True) is False else None
         return _response(link.state(allow_write=_can_write(request)) if link is not None else {
             "configured": False, "active": False, "auto_login": False, "connected": False,
-            "writable": False, "allow_http": False, "base_url": None,
+            "writable": False, "allow_http": False, "allow_http_locked": False, "base_url": None,
             "profiles": {"human": None, "agent": None}, "lobby": None, "room": None, "installation_seated_rooms": [],
         })
 
@@ -103,8 +103,14 @@ class OnlineWeb:
                     kind: await self._plugin.api.online_local_display(kind) for kind in ("human", "agent")
                 }, **options)
                 await link.wait_connected()
-            elif operation == "preferences" and body.keys() == {"auto_login"}:
-                await link.set_auto_login(body["auto_login"])
+            elif operation == "preferences" and body and body.keys() <= {"auto_login", "allow_http"}:
+                for key in ("auto_login", "allow_http"):
+                    if key in body and type(body[key]) is not bool:
+                        raise OnlineError("invalid_request")
+                if "auto_login" in body:
+                    await link.set_auto_login(body["auto_login"])
+                if "allow_http" in body:
+                    await link.set_allow_http(body["allow_http"])
             elif operation == "connect" and not body:
                 await link.connect()
                 await link.wait_connected()

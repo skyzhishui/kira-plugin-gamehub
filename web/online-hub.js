@@ -76,7 +76,7 @@ import {
   stateLabel,
   waitingReadiness,
 } from "./shared/online-core.js?v=k44";
-import { createOnlineLinkControl } from "./online-link-control.js?v=k3";
+import { createArmConfirm, createOnlineLinkControl } from "./online-link-control.js?v=k7";
 import {
   ackMsgId,
   chatSocketUrl,
@@ -151,6 +151,9 @@ const ONLINE = {
   linkAction: "",
   // Startup preference save in flight.
   prefBusy: false,
+  // Two-step 忘记登录 confirmation: the first click arms the button, the second
+  // runs the logout. window.confirm is blocked in the sandboxed plugin iframe.
+  forgetArmed: false,
   // Failure copy for saved-credential actions (preference / connect / disconnect).
   // Stored on state so a re-render does not treat it as a stale error and clear it.
   linkError: "",
@@ -227,6 +230,11 @@ const ONLINE = {
  * single ONLINE state object plus its REST, state-adoption, render and poll
  * hooks, so there is no top-level side effect during module evaluation. */
 let linkControl = null;
+
+/* Two-step 忘记登录 confirmation. The armed flag lives on ONLINE so every
+ * renderOnline() repaint can rebuild the armed label; the helper only owns the
+ * timer and the transition. */
+let forgetConfirm = null;
 
 /* ---------------- 状态与文案 ---------------- */
 
@@ -364,11 +372,18 @@ function adoptOnline(raw, next = normalizeOnlineState(raw)) {
     resetOnlineSession();
   }
   ONLINE.data = next;
+  // Kira-only field: the shared normalizer is the two-plugin gate and stays
+  // byte-identical to Nori, so this key is mapped here instead. True means the
+  // host plugin config already allows plain HTTP: the switch is forced on.
+  next.allowHttpLocked = raw?.allow_http_locked === true;
   if (Array.isArray(raw?.installation_seated_rooms)) {
     syncInstallationSeats(next.installationSeatedRooms);
   } else {
     next.installationSeatedRooms = [...ONLINE.installationSeated];
   }
+  // The two-step forget confirmation points at saved credentials: once they are
+  // gone, an armed button must not fire the logout flow again.
+  if (forgetConfirm && !next.configured) forgetConfirm.disarm();
   return next;
 }
 
@@ -4545,10 +4560,10 @@ function renderOnline() {
   const data = ONLINE.data;
   const context = JSON.stringify([
     onlineSession, data?.configured, data?.connected, data?.active, data?.writable,
-    data?.autoLogin, data?.allowHttp, data?.base_url,
+    data?.autoLogin, data?.allowHttp, data?.allowHttpLocked, data?.base_url,
     data?.profiles?.human?.identity_id, data?.profiles?.agent?.identity_id,
     !!data?.lobby, data?.room?.id, data?.spectatorRoom?.id,
-    ONLINE.linkAction, ONLINE.prefBusy,
+    ONLINE.linkAction, ONLINE.prefBusy, ONLINE.forgetArmed,
   ]);
   if (ONLINE.lobbyMenu || ONLINE.lobbyMention) {
     // 普通大厅更新延迟重绘，保留浮层锚点；切房、断线等变化不能被浮层挡住。
@@ -4614,9 +4629,35 @@ function renderOnline() {
   if (fixedNote) fixedNote.classList.toggle("hidden", !fixed);
   const readonlyNote = $("online-readonly-note");
   if (readonlyNote) readonlyNote.classList.toggle("hidden", writable);
+  // Plain-HTTP switch: mirrors the effective server value. The host plugin can
+  // force it on (`allow_http_locked`): the box then stays checked and cannot be
+  // turned off from this page. A fixed https address is never parsed or judged
+  // here, so the switch would have nothing to govern and stays hidden; a fixed
+  // plain-http address still needs it, because it governs the egress policy.
+  const allowPref = $("online-allow-http-pref");
+  if (allowPref) {
+    const allowRelevant = !fixed || /^http:\/\//i.test(fixed) || data?.allowHttp === true;
+    allowPref.classList.toggle("hidden", !allowRelevant);
+  }
+  const allowBox = $("online-allow-http");
+  if (allowBox) {
+    allowBox.checked = data ? data.allowHttp === true : false;
+    allowBox.disabled = locked || !data || data.allowHttpLocked === true;
+  }
+  const allowLockedNote = $("online-allow-http-locked");
+  if (allowLockedNote) {
+    allowLockedNote.classList.toggle("hidden", !(data && data.allowHttpLocked === true));
+  }
   // Shown only when the server allows http: plain http traffic is unencrypted.
+  // The host plugin can force that mode; in that case keep the classic wording
+  // that says the plugin config is what allows it.
   const httpNote = $("online-http-note");
-  if (httpNote) httpNote.classList.toggle("hidden", !(data && data.allowHttp === true));
+  if (httpNote) {
+    httpNote.classList.toggle("hidden", !(data && data.allowHttp === true));
+    httpNote.textContent = data && data.allowHttpLocked === true
+      ? "宿主插件已允许公网 HTTP；明文连接可能泄露令牌，建议使用 HTTPS。"
+      : "已允许明文 HTTP；令牌会以明文发出，建议使用 HTTPS。";
+  }
   for (const id of ["online-url", "online-token", "online-connect", "online-token-eye"]) {
     const node = $(id);
     if (node) node.disabled = locked;
@@ -4660,7 +4701,12 @@ function renderOnline() {
   const forget = $("online-forget");
   if (forget) {
     forget.disabled = locked;
-    forget.textContent = ONLINE.linkAction === "forget" ? "忘记中…" : "忘记登录";
+    // The armed label must survive every repaint: it is derived from state, not
+    // written once by the click handler.
+    forget.textContent = ONLINE.linkAction === "forget"
+      ? "忘记中…"
+      : ONLINE.forgetArmed ? "确认忘记？" : "忘记登录";
+    forget.classList.toggle("danger", ONLINE.forgetArmed && ONLINE.linkAction !== "forget");
   }
 
   // Keep one read-only explanation (outside the form / saved-login body), not a red error.
@@ -4790,6 +4836,31 @@ function resetOnlineSession() {
   resetOnlineChatState();
 }
 
+/** Re-judge the address field under the current allow-http mode. The switch
+ *  changes exactly which plain-http origins are acceptable, so a stale
+ *  insecure-URL rejection must clear (or come back) without waiting for a
+ *  submit; otherwise 登录大厅 stays blocked by an error that no longer applies. */
+function revalidateOnlineUrl() {
+  const input = $("online-url");
+  const box = $("online-url-err");
+  if (!input || !box || input.readOnly) return;
+  const text = String(input.value || "").trim();
+  // An untouched empty field is not an error yet; never greet the toggle with one.
+  if (!text) {
+    showOnlineError("online-url-err", "");
+    return;
+  }
+  const parsed = normalizeServerUrl(text, { allowHttp: ONLINE.data?.allowHttp === true });
+  const hadError = !box.classList.contains("hidden");
+  // Plain http is re-judged every time (that is what the switch controls);
+  // any other message is re-applied only if the user was already seeing it.
+  if (parsed.error === "online_insecure_url" || (hadError && parsed.error)) {
+    showOnlineError("online-url-err", errorCopy(parsed.error));
+  } else {
+    showOnlineError("online-url-err", "");
+  }
+}
+
 async function submitOnlineLogin(ev) {
   ev.preventDefault();
   if (ONLINE.busy || ONLINE.linkAction || ONLINE.prefBusy) return;
@@ -4856,8 +4927,6 @@ async function forgetOnline() {
   // write / the first login all adopt whole /online snapshots, so their order
   // must be total. The buttons are also disabled by the same flags.
   if (ONLINE.busy || ONLINE.linkAction || ONLINE.prefBusy) return;
-  const ok = window.confirm("忘记登录会清掉这台机器保存的凭据（不是临时离线，启动时自动登录的勾选会保留），以后要重新输入令牌。确定忘记吗？");
-  if (!ok) return;
   ONLINE.linkAction = "forget";
   renderOnline();
   try {
@@ -4895,6 +4964,16 @@ async function forgetOnline() {
   await loadOnline({ quiet: true });
 }
 
+/** First click arms 忘记登录, the second one inside the window runs the logout.
+ *  The host renders plugin pages in a sandboxed iframe without `allow-modals`,
+ *  so window.confirm is blocked there and silently returns false: the dialog
+ *  never appeared and the button looked dead. */
+function onForgetClick() {
+  if (!ONLINE.data || !ONLINE.data.writable) return;
+  if (ONLINE.busy || ONLINE.linkAction || ONLINE.prefBusy) return;
+  forgetConfirm.click();
+}
+
 /* ---------------- 绑定 ---------------- */
 
 /** 首页启动时调用一次：绑定折叠卡，静默拉一次在线状态。 */
@@ -4903,6 +4982,20 @@ export function initOnlineHub() {
   if (!card) return;
   if (card.dataset.bound === "1") return;
   card.dataset.bound = "1";
+
+  forgetConfirm = createArmConfirm({
+    state: ONLINE,
+    key: "forgetArmed",
+    onChange(armed) {
+      // The label alone is terse; spell out what the second click clears. The
+      // startup-auto-login preference is kept, so say that too.
+      if (armed) {
+        toast("再点一次确认忘记：会清掉这台机器保存的凭据，启动时自动登录的勾选会保留", "info");
+      }
+      renderOnline();
+    },
+    onConfirm: () => { forgetOnline(); },
+  });
 
   linkControl = createOnlineLinkControl({
     state: ONLINE,
@@ -4926,15 +5019,18 @@ export function initOnlineHub() {
     errorText: onlineErrorText,
     setLinkError: setOnlineLinkError,
     showOnlineTab: () => showHubTab("online"),
+    revalidateUrl: revalidateOnlineUrl,
+    disarmForget: () => forgetConfirm.disarm(),
   });
 
   initHubTabs();
   initRoomDialogs();
   $("online-form").addEventListener("submit", submitOnlineLogin);
-  $("online-forget").addEventListener("click", forgetOnline);
+  $("online-forget").addEventListener("click", onForgetClick);
   $("online-refresh").addEventListener("click", () => loadOnline({ quiet: true }));
   $("online-hall-refresh")?.addEventListener("click", () => loadOnline({ quiet: true }));
   $("online-auto-login")?.addEventListener("change", (e) => linkControl.saveAutoLogin(e.currentTarget.checked === true));
+  $("online-allow-http")?.addEventListener("change", (e) => linkControl.saveAllowHttp(e.currentTarget.checked === true));
   $("online-connect-now")?.addEventListener("click", () => linkControl.connect());
   $("online-disconnect")?.addEventListener("click", () => linkControl.disconnect());
 
