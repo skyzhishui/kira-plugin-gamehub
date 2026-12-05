@@ -104,6 +104,20 @@
                 </label>
                 <p id="online-pref-note" class="identity-note">勾选后，下次启动游戏中心服务时会用已保存的登录自动上线；不勾选就不会。临时离线不影响这一项。</p>
               </div>
+              <!-- Plain-HTTP preference controls runtime egress permission.
+                   It must stay outside the login form because saved
+                   credentials hide that form (connected / offline), and the user
+                   must still be able to revoke the policy after logging in. The
+                   host plugin can force it on (`allow_http_locked`); then the box
+                   stays checked and cannot be turned off here. -->
+              <div id="online-allow-http-pref" class="online-pref">
+                <label class="online-toggle" for="online-allow-http">
+                  <input id="online-allow-http" type="checkbox" aria-describedby="online-allow-http-note online-allow-http-locked">
+                  允许明文 HTTP（不使用 HTTPS）
+                </label>
+                <p id="online-allow-http-note" class="identity-note">令牌会以明文发出；只在对方服务器没有 HTTPS 时勾选。取消勾选会断开不再获准的 HTTP 连接，登录信息保留；独立开发开关允许的回环连接不受影响。</p>
+                <p id="online-allow-http-locked" class="identity-note online-fixed hidden">宿主插件配置已允许明文 HTTP，这里不能关闭。</p>
+              </div>
               <p id="online-link-err" class="id-err hidden" role="alert"></p>
               <!-- Read-only note lives outside the form / saved-login body so it
                    stays visible in both states. -->
@@ -111,17 +125,6 @@
               <p id="online-http-note" class="identity-note online-warn hidden">已允许明文 HTTP；令牌会以明文发出，建议使用 HTTPS。</p>
 
               <form id="online-form" class="hidden" novalidate>
-                <!-- Plain-HTTP switch: it only relaxes how the address below is
-                     parsed. The host plugin can force it on (`allow_http_locked`);
-                     then the box stays checked and cannot be turned off here. -->
-                <div id="online-allow-http-pref" class="online-pref">
-                  <label class="online-toggle" for="online-allow-http">
-                    <input id="online-allow-http" type="checkbox" aria-describedby="online-allow-http-note online-allow-http-locked">
-                    允许明文 HTTP（不使用 HTTPS）
-                  </label>
-                  <p id="online-allow-http-note" class="identity-note">令牌会以明文发出；只在对方服务器没有 HTTPS 时勾选。</p>
-                  <p id="online-allow-http-locked" class="identity-note online-fixed hidden">宿主插件配置已允许明文 HTTP，这里不能关闭。</p>
-                </div>
                 <p id="online-server-note" class="identity-note online-fixed hidden">服务器地址已由插件配置固定，只需填写令牌。</p>
                 <label class="id-field" for="online-url">服务器地址</label>
                 <input id="online-url" type="url" inputmode="url" autocomplete="off" spellcheck="false"
