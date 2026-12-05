@@ -380,6 +380,64 @@ test("座位卡片：avatars 覆盖只认座位上的权威头像，不借用本
   ]);
 }));
 
+test("座位/记录：聊天与版本帧不重建，真实内容变化才重建", () => withDom(() => {
+  const { renderer, seatsHost, logList } = mount();
+  const base = {
+    kind: "gomoku", me: 0, version: 3,
+    seats: [seat({ name: "阿空" }), seat({ kind: "ai", name: "诺里" })],
+    status: { waitingOn: [0] }, view: { toPlay: 1 },
+    log: [{ seat: 0, move: "H8", t: 1 }],
+    chat: [{ msg_id: "a" }], chatSeq: 1,
+  };
+  renderer.seats(base);
+  const firstSeat = seatsHost.children[0];
+  renderer.seats({ ...base, version: 4, chat: [{ msg_id: "a" }, { msg_id: "b" }], chatSeq: 2 });
+  assert.equal(seatsHost.children[0], firstSeat, "聊天/版本帧不应重建座位卡");
+  renderer.seats({ ...base, view: { ...base.view, board: [[1, 2]] } });
+  assert.equal(seatsHost.children[0], firstSeat, "无关棋盘数据变化不应重建座位卡");
+  renderer.seats({ ...base, view: { ...base.view, toPlay: 0 } });
+  assert.notEqual(seatsHost.children[0], firstSeat, "轮到谁变化仍要重画座位卡");
+
+  renderer.log(base);
+  const firstLog = logList.children[0];
+  renderer.log({ ...base, version: 4, chat: [{ msg_id: "a" }, { msg_id: "b" }], chatSeq: 2 });
+  assert.equal(logList.children[0], firstLog, "聊天/版本帧不应重建对局记录");
+
+  renderer.seats({ ...base, seats: [seat({ name: "改名了" }), seat({ kind: "ai", name: "诺里" })] });
+  assert.notEqual(seatsHost.children[0], firstSeat, "可见座位变化仍要重画");
+  renderer.log({ ...base, log: [...base.log, { seat: 1, move: "G7", t: 2 }] });
+  assert.notEqual(logList.children[0], firstLog, "新的一手仍要重画记录");
+}));
+
+test("座位卡片：斗地主地主/农民标签跟着 view.landlord 更新", () => withDom(() => {
+  const { renderer, seatsHost } = mount();
+  const base = {
+    kind: "doudizhu", me: 0,
+    seats: [seat({ name: "阿空" }), seat({ name: "阿岚" }), seat({ name: "阿山" })],
+    status: {}, view: { phase: "play", landlord: 0, counts: [17, 17, 17] },
+  };
+  renderer.seats(base);
+  let cards = byClass(seatsHost, "seat");
+  assert.equal(findClass(cards[0], "dz-role")[0].textContent, "地主");
+  assert.equal(findClass(cards[1], "dz-role")[0].textContent, "农民");
+  renderer.seats({ ...base, view: { ...base.view, landlord: 1 } });
+  cards = byClass(seatsHost, "seat");
+  assert.equal(findClass(cards[0], "dz-role")[0].textContent, "农民");
+  assert.equal(findClass(cards[1], "dz-role")[0].textContent, "地主", "只改 landlord 也必须重画阵营片");
+}));
+
+test("记录：相同走子但座位改名仍重画名字", () => withDom(() => {
+  const { renderer, logList } = mount();
+  const move = [{ seat: 0, move: "H8", t: 1 }];
+  const base = { kind: "gomoku", seats: [seat({ name: "阿空" })], log: move };
+  const keyOf = (match) => JSON.stringify([match.kind, match.labels, match.seats, match.log, "playing", false, true]);
+  renderer.log(base, keyOf(base));
+  assert.equal(findClass(logList, "log-who")[0].textContent, "阿空");
+  const renamed = { ...base, seats: [seat({ name: "阿岚" })] };
+  renderer.log(renamed, keyOf(renamed));
+  assert.equal(findClass(logList, "log-who")[0].textContent, "阿岚", "同名走子不能保留旧座位名");
+}));
+
 test("状态行：语气类名 + 观战前缀 + 终局对参局者隐藏 + aria-live 只设一次", () => withDom(() => {
   const { renderer, statusLine } = mount();
   renderer.status({

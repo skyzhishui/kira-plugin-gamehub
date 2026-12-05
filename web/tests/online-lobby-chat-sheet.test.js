@@ -1155,9 +1155,10 @@ test("放大按钮只挂在大厅聊天列，且带 aria 关联", () => {
 
 test("renderLobbyBlocks 挂回常驻聊天列并写回状态；天分隔插在增量里", () => {
   const render = source.slice(source.indexOf("function renderLobbyBlocks"));
-  assert.match(render.slice(0, 700), /appendChild\(lobbyChatColumn\(\)\)/, "聊天列是常驻节点，不能被每轮重建");
-  assert.match(render.slice(0, 700), /applyLobbyChatSheet\(\);/, "重建结尾必须写回放大状态");
-  assert.match(render.slice(0, 700), /startLobbyChatLink\(\);/, "大厅可见时才建立聊天链接");
+  assert.match(render.slice(0, 1200), /appendChild\(lobbyChatColumn\(\)\)/, "聊天列是常驻节点，不能被每轮重建");
+  assert.match(render.slice(0, 1200), /applyLobbyChatSheet\(\);/, "重建结尾必须写回放大状态");
+  assert.match(render.slice(0, 1200), /startLobbyChatLink\(\);/, "大厅可见时才建立聊天链接");
+  assert.doesNotMatch(render.slice(0, 1200), /slot\.textContent = ""/, "未变化的轮询不能清空整个大厅槽");
   const column = source.slice(source.indexOf("function appendLobbyChatLine"), source.indexOf("function updateLobbyChatLine"));
   assert.match(column, /el\("div", "chat-day", day\.label\)/, "天分隔要插在增量里");
   assert.match(column, /view\.last = null;/, "跨天要断开分组");

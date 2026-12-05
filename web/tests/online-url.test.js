@@ -99,3 +99,21 @@ test("state normalization retains the server allow_http flag for login", () => {
   assert.equal(normalizeOnlineStateKira({ allow_http: "true" }).allowHttp, false);
   assert.equal(normalizeOnlineStateKira(null).allowHttp, false);
 });
+test("credential_storage keeps only the local allowlisted message; other codes unchanged", () => {
+  const prefix = "本机无法安全读取或保存在线大厅凭据。";
+  const reason = "请检查插件数据目录的访问权限；类 Unix 凭据需为当前账户独占的 0600 文件。";
+  for (const errorCopy of [errorCopyNori, errorCopyKira]) {
+    assert.equal(errorCopy("credential_storage", prefix + reason), prefix + reason, "本地后端的安全文案要保留原因");
+    const fallback = errorCopy("credential_storage", "");
+    assert.match(fallback, /无法安全保存/, "消息缺失时用通用本地文案");
+    const remote = errorCopy("credential_storage", "remote-supplied secret text");
+    assert.match(remote, /无法安全保存/);
+    assert.doesNotMatch(remote, /remote-supplied secret text/, "不得展示任意远端文本");
+    assert.match(errorCopy("credential_storage", prefix + "remote-injected suffix"), /无法安全保存/,
+      "前缀对但原因不在白名单时仍回通用文案");
+    const unauthorized = errorCopy("unauthorized", "remote-supplied secret text");
+    assert.match(unauthorized, /令牌/, "其它已知错误码仍走文案表");
+    assert.doesNotMatch(unauthorized, /remote-supplied secret text/);
+    assert.equal(errorCopy("unknown_code", "raw fallback"), "raw fallback", "未知码的既有回退行为不变");
+  }
+});

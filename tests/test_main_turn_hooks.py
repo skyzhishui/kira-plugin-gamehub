@@ -298,6 +298,7 @@ async def test_online_preference_routes_delegate_to_existing_write_facade():
 
     write = AsyncMock(return_value=object())
     plugin = types.SimpleNamespace(_online_web=types.SimpleNamespace(write=write))
+    plugin._call_online = types.MethodType(MAIN.GamehubPlugin._call_online, plugin)
     request = object()
     for op in ("preferences", "connect", "disconnect"):
         method = getattr(MAIN.GamehubPlugin, f"api_online_{op}")

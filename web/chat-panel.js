@@ -438,9 +438,54 @@ export function createChatPanel({
     scroller.appendChild(el("p", "chat-win-empty", CHAT_TEXT.empty));
   }
 
+  /** Offset of a row inside the scroller, independent of the offsetParent chain. */
+  function rowTopWithin(node) {
+    if (!node) return null;
+    if (typeof node.getBoundingClientRect === "function" && typeof scroller.getBoundingClientRect === "function") {
+      return node.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    }
+    if (Number.isFinite(node.offsetTop) && Number.isFinite(scroller.offsetTop)) {
+      return node.offsetTop - scroller.offsetTop;
+    }
+    return null;
+  }
+
+  /** The first visible message is a stable anchor across any reorder/trim: keep
+   * that row at the same on-screen offset instead of trusting a whole-table
+   * scrollHeight delta (which is wrong when rows move between places). */
+  function captureVisibleAnchor() {
+    if (!scroller || !(scroller.clientHeight > 0)) return null;
+    const rows = Array.from(scroller.children || []).filter((n) => n.classList.contains("chat-win-msg"));
+    for (const row of rows) {
+      const top = rowTopWithin(row);
+      if (top == null) continue;
+      const height = row.getBoundingClientRect ? row.getBoundingClientRect().height : row.offsetHeight;
+      if (top + (Number(height) || 0) > 0) {
+        return { id: row.dataset.msgId || "", offset: top, top: scroller.scrollTop };
+      }
+    }
+    return rows.length ? { id: "", offset: 0, top: scroller.scrollTop } : null;
+  }
+
+  function restoreVisibleAnchor(anchor) {
+    if (!anchor) return;
+    if (anchor.id) {
+      const row = Array.from(scroller.children || [])
+        .find((n) => n.dataset && n.dataset.msgId === anchor.id);
+      const top = rowTopWithin(row);
+      if (row && top != null) {
+        scroller.scrollTop += top - anchor.offset;
+        return;
+      }
+    }
+    // Anchor row was trimmed / not laid out: fall back to the exact old offset.
+    scroller.scrollTop = anchor.top;
+  }
+
   function messageRow(m, { fresh = false } = {}) {
     const mine = m.mine ?? (!spectatorMode() && m.role === "player");
     const row = el("div", `chat-win-msg ${mine ? "mine" : "theirs"}${fresh ? " is-new" : ""}`);
+    row.dataset.msgId = String(m.id == null ? "" : m.id);
     const main = el("div", "chat-win-msg-main");
     const meta = el("div", "chat-win-meta");
     const who = m.sender || (mine ? CHAT_TEXT.me : String(getAgentName() || CHAT_TEXT.agent));
@@ -475,12 +520,16 @@ export function createChatPanel({
     // backfill into one long repeated monologue. polite is restored after the
     // rebuild, so items appended incrementally are still announced one by one.
     // try/finally: a throwing row builder must not leave the region muted forever.
+    const anchor = nearBottom ? null : captureVisibleAnchor();
     scroller.setAttribute("aria-live", "off");
     try {
       scroller.textContent = "";
       list.forEach((m) => scroller.appendChild(messageRow(m)));
     } finally {
       scroller.setAttribute("aria-live", "polite");
+      // Keep the reader's place: a visible message stays at the same screen
+      // offset even when history reordered or trimmed rows above it.
+      if (anchor) restoreVisibleAnchor(anchor);
     }
   }
 
@@ -529,8 +578,11 @@ export function createChatPanel({
 
   /** 追加一批消息（GET 回填 / POST 回包 / WS 帧共用）。backfill 不累计未读。 */
   function ingest(incoming, { backfill = false } = {}) {
+    const previousLength = list.length;
     const merged = mergeMessages(list, incoming, mediaKit.normalize, { sort: !ordered });
     const added = merged.added.length;
+    // mergeMessages bounds the window at CHAT_KEEP_MAX and trims the oldest rows.
+    const trimmed = Math.max(0, previousLength + added - merged.list.length);
     // A bounded merge trims from the front, which can shorten the history prefix.
     if (ordered) historyBoundary = Math.max(0, historyBoundary - (list.length + added - merged.list.length));
     list = merged.list;
@@ -559,16 +611,24 @@ export function createChatPanel({
         reordered = before !== tail.map((m) => m.id).join("\u0000");
         if (reordered) list = head.concat(tail);
       }
-      // 整表重绘：空状态文案、首次填充、超出保留上限、重排，或新消息不在末尾时
       const lastAddedIndex = Math.max(...merged.added.map((m) => list.indexOf(m)));
-      if (
-        scroller.children.length === 0 ||
-        list.length - added === 0 ||
-        list.length >= CHAT_KEEP_MAX ||
-        reordered ||
-        lastAddedIndex !== list.length - 1
-      ) {
+      const emptyNode = scroller.children[0] && scroller.children[0].classList.contains("chat-win-empty");
+      const canTrimInPlace = trimmed > 0 && !reordered && !emptyNode && lastAddedIndex === list.length - 1
+        && scroller.children.length >= trimmed;
+      // Full rebuild only for: empty state, first fill, reorder, or a new message
+      // that is not at the tail. Over-limit trimming removes head rows only,
+      // instead of rebuilding the whole table on every incoming message.
+      if (scroller.children.length === 0 || previousLength === 0 || reordered
+        || lastAddedIndex !== list.length - 1 || (trimmed > 0 && !canTrimInPlace)) {
         renderList();
+      } else if (canTrimInPlace) {
+        // Removing head rows shifts everything up. Capture the first visible
+        // message, then put it back at the same screen offset after the trim +
+        // append; do not rely on the browser's overflow anchoring.
+        const anchor = nearBottom ? null : captureVisibleAnchor();
+        for (let i = 0; i < trimmed; i += 1) scroller.children[0].remove();
+        merged.added.forEach((m) => scroller.appendChild(messageRow(m, { fresh: true })));
+        if (anchor) restoreVisibleAnchor(anchor);
       } else {
         merged.added.forEach((m) => scroller.appendChild(messageRow(m, { fresh: true })));
       }
@@ -831,7 +891,6 @@ export function createChatPanel({
   function replaceAll(rows, { liveTail = [] } = {}) {
     if (destroyed) return;
     const stick = nearBottom;
-    const top = scroller.scrollTop;
     const options = { sort: !ordered };
     const head = mergeMessages([], Array.isArray(rows) ? rows : [], mediaKit.normalize, options).list;
     const merged = mergeMessages(head, liveTail, mediaKit.normalize, options);
@@ -840,7 +899,6 @@ export function createChatPanel({
     renderList();
     renderJump();
     if (stick) scrollToLatest();
-    else scroller.scrollTop = top;
   }
 
   function destroy() {

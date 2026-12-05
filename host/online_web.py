@@ -9,7 +9,8 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.requests import ClientDisconnect
 
-from ..online import OnlineError, _decode, _resign_payload
+from ..online import _LOG as logger
+from ..online import OnlineError, _decode, _resign_payload, secure_store
 
 _BODY_LIMIT = 20 * 1024
 _ERROR_TEXT = {
@@ -20,6 +21,9 @@ _ERROR_TEXT = {
     "invalid_token": "准入口令格式不正确。",
     "unauthorized": "在线服务拒绝了凭据。",
     "remote_unavailable": "无法连接在线大厅，请稍后重试。",
+    "online_unavailable": "本机在线大厅暂不可用，请稍后重试。",
+    "credential_storage": "本机无法安全读取或保存在线大厅凭据。",
+    "internal": "在线大厅内部错误，已记录日志；请稍后重试或查看服务端日志。",
     "online_read_only": "当前 WebUI 不允许在线写入。",
     "request_rate_limited": "操作太频繁，请稍后再试。",
     "local_avatar_unavailable": "当前 Kira 人设没有可用的头像。",
@@ -30,6 +34,9 @@ def _response(data: Any = None, *, error: OnlineError | None = None) -> JSONResp
     body = {"ok": error is None, "data": data, "error": ""}
     if error is not None:
         body.update(error=_ERROR_TEXT.get(error.code, "在线大厅操作失败"), code=error.code)
+        if error.code == "credential_storage" and error.reason in secure_store.REASON_TEXT:
+            body["reason"] = error.reason
+            body["error"] += secure_store.REASON_TEXT[error.reason]
         if error.room_id is not None:
             body["data"] = {"room_id": error.room_id}
     return JSONResponse(body, status_code=error.status if error else 200, headers={"Cache-Control": "no-store"})
@@ -77,13 +84,19 @@ class OnlineWeb:
         self._plugin = plugin
 
     def status(self, request: Request) -> JSONResponse:
-        # A no-auth sentinel must not see a previously configured account.
-        link = self._plugin.online_link if getattr(request.app.state, "disable_auth", True) is False else None
-        return _response(link.state(allow_write=_can_write(request)) if link is not None else {
-            "configured": False, "active": False, "auto_login": False, "connected": False,
-            "writable": False, "allow_http": False, "allow_http_locked": False, "base_url": None,
-            "profiles": {"human": None, "agent": None}, "lobby": None, "room": None, "installation_seated_rooms": [],
-        })
+        try:
+            # A no-auth sentinel must not see a previously configured account.
+            link = self._plugin.online_link if getattr(request.app.state, "disable_auth", True) is False else None
+            return _response(link.state(allow_write=_can_write(request)) if link is not None else {
+                "configured": False, "active": False, "auto_login": False, "connected": False,
+                "writable": False, "allow_http": False, "allow_http_locked": False, "base_url": None,
+                "profiles": {"human": None, "agent": None}, "lobby": None, "room": None, "installation_seated_rooms": [],
+            })
+        except OnlineError as exc:
+            return _response(error=exc)
+        except Exception:  # noqa: BLE001 - HTTP boundary
+            logger.exception("GameHub online status failed")
+            return _response(error=OnlineError("internal", 500))
 
     async def write(self, request: Request, operation: str) -> JSONResponse:
         try:
@@ -149,7 +162,6 @@ class OnlineWeb:
                         try:
                             await self._plugin._online_chat.acknowledged_lobby(link, payload, result)
                         except Exception:
-                            from core.plugin import logger
                             logger.warning("GameHub online lobby ACK could not enter the host pipeline")
                     return _response(result)
                 result = await link.command(command, room=room, payload=payload, rid=body.get("rid"))
@@ -167,3 +179,6 @@ class OnlineWeb:
             return _response(link.state())
         except OnlineError as exc:
             return _response(error=exc)
+        except Exception:  # noqa: BLE001 - HTTP boundary
+            logger.exception("GameHub online write failed")
+            return _response(error=OnlineError("internal", 500))
