@@ -99,7 +99,7 @@ async function setup(t, { roomChat = false } = {}) {
   const code = `${source}\nstartLobbyChatLink = () => {}; ${roomChat ? "" : "startRoomChatLink = () => {};"}\nexport { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, pickMention, closeChatMenu,
     joinPairedRoom, roomChatEnabled, agentSeated, ensureLobbyChatView,
     mentionFromRoster, openChatMenu, publishAgentAvatar, resignButton, renderRoom, roomSeatAvatar, stopRoomChatLink,
-    loadMoveHistory, ensureMoveLog, resetMoveLog, resultGlass, resetOnlineSession };\n// ${t.name}`;
+    loadMoveHistory, ensureMoveLog, resetMoveLog, resultGlass, resetOnlineSession, lobbyBlocksKey, avatarNode, roomLogKey };\n// ${t.name}`;
   const hub = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
   const toasts = () => document.body.children.find((node) => node.className === "toast-root")?.children ?? [];
   return { ...hub, fetch, nodes, timers, toasts };
@@ -1089,4 +1089,57 @@ test("online result glass renders no lose sticker for a draw", async (t) => {
     seats: [],
   });
   assert.equal(win?.children[0]?.className, "result-sticker win");
+});
+
+test("lobbyBlocksKey：每个可见字段变化都会产生新 key，聊天不参与", async (t) => {
+  const { ONLINE, lobbyBlocksKey } = await setup(t);
+  const roster = [{
+    identity_id: "u1", kind: "human", display: "阿空", avatar_url: "/a.png", client_family: "web",
+  }];
+  const rooms = [{
+    id: room, title: "", kind: "gomoku", status: "waiting", visibility: "public",
+    count: 1, capacity: 2, host: "u1", joinable: true,
+  }];
+  const base = lobbyBlocksKey(roster, rooms);
+  assert.equal(lobbyBlocksKey([{ ...roster[0] }], [{ ...rooms[0] }]), base, "相同内容命中同一 key");
+  assert.notEqual(lobbyBlocksKey([{ ...roster[0], display: "改名" }], rooms), base);
+  assert.notEqual(lobbyBlocksKey([{ ...roster[0], avatar_url: "/b.png" }], rooms), base);
+  assert.notEqual(lobbyBlocksKey(roster, [{ ...rooms[0], status: "playing" }]), base);
+  assert.notEqual(lobbyBlocksKey(roster, [{ ...rooms[0], count: 2 }]), base);
+  ONLINE.selectedRoom = room;
+  assert.notEqual(lobbyBlocksKey(roster, rooms), base, "选中态变化也要重画");
+});
+
+test("avatarNode：load 后保留 img、移除首字兜底；error 后移除 img 并恢复兜底", async (t) => {
+  const { avatarNode } = await setup(t);
+  const person = {
+    identity_id: "avatar-user", display: "阿空", kind: "human",
+    avatar_url: "https://test.invalid/avatar-a.png",
+  };
+  const box = avatarNode(person);
+  const img = box.children.find((node) => "src" in node);
+  const fallback = box.children.find((node) => node.className === "online-avatar-fallback");
+  assert.ok(img, "有头像地址时挂 img");
+  assert.ok(fallback, "加载前先画首字兜底");
+  img.fire("load");
+  assert.ok(box.children.includes(img), "load 不能把 img 自己删掉");
+  assert.equal(box.children.includes(fallback), false, "load 后只移除首字兜底");
+
+  const broken = avatarNode({ ...person, avatar_url: "https://test.invalid/avatar-broken.png" });
+  const brokenImg = broken.children.find((node) => "src" in node);
+  brokenImg.fire("error");
+  assert.equal(broken.children.includes(brokenImg), false, "error 后移除破图");
+  const restored = broken.children.find((node) => node.className === "online-avatar-fallback");
+  assert.ok(restored, "error 后恢复首字兜底");
+  assert.equal(restored.textContent, "阿");
+});
+
+test("roomLogKey：相同走子但座位改名也会产生新 key", async (t) => {
+  const { roomLogKey } = await setup(t);
+  const move = [{ seat: 0, move: "H8", t: 1 }];
+  const base = { kind: "gomoku", labels: [], seats: [{ name: "阿空" }], log: move };
+  const renamed = { ...base, seats: [{ name: "阿岚" }] };
+  assert.equal(roomLogKey(base, { status: "playing", id: room }), roomLogKey({ ...base }, { status: "playing", id: room }));
+  assert.notEqual(roomLogKey(renamed, { status: "playing", id: room }), roomLogKey(base, { status: "playing", id: room }),
+    "logModels 读 seat.name，改名必须触发记录重画");
 });

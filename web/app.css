@@ -161,7 +161,6 @@ body.lobby {
   background-size: cover, cover;
   background-position: center, center;
   background-repeat: no-repeat, no-repeat;
-  background-attachment: fixed, fixed;
 }
 
 html.dark body.lobby {
@@ -5548,3 +5547,28 @@ html.dark {
 }
 .chat-win-quote.is-orphan { font-style: italic; opacity: .8; }
 .chat-win-quote-name { display: block; font-weight: 600; }
+
+/* ---------------- Mobile stability pass ----------------
+ * Address-bar resize on iOS/Android recomputes vh units and can trigger a full
+ * reflow every frame while scrolling. Keep the chat/log panels on px heights at
+ * narrow widths; the expanded chat sheet still follows the visual viewport via
+ * --chat-sheet-h / --chat-sheet-top, so the keyboard inset behavior is unchanged.
+ * No `contain: paint` here: the @ menu and media popovers must not be clipped.
+ */
+@media (max-width: 640px) {
+  #online-lobby > .chat { min-height: 260px; }
+  #online-lobby > .chat > .online-chat { max-height: 220px; }
+  .lobby-chat:not(.is-expanded) { min-height: 320px; max-height: 400px; }
+  .online-room .room-side .log-panel { max-height: 340px; }
+  .online-room .room-side .log-list { max-height: 280px; }
+  .online-room .room-side .chat-win-list { max-height: 260px; }
+  .online-room .room-side.is-pre-game .side-chat .chat-win { min-height: 360px; }
+}
+
+/* Touch devices: three oversized aurora blobs over a tall viewport are the most
+ * expensive layer to composite. Shrink them on coarse pointers only. */
+@media (pointer: coarse) {
+  .fx-blob-a { width: 62vmax; height: 62vmax; left: -20vmax; top: -28vmax; }
+  .fx-blob-b { width: 54vmax; height: 54vmax; right: -18vmax; top: 4vmax; }
+  .fx-blob-c { width: 42vmax; height: 42vmax; left: 3vmax; bottom: -16vmax; }
+}

@@ -59,6 +59,9 @@ function build() {
   document.querySelectorAll(".fx-atmo").forEach((n) => n.remove());
   if (reduced.matches) return;
   const lobby = document.body.classList.contains("lobby");
+  // Touch devices pay for every composited layer: keep the atmosphere, cut the
+  // node count roughly to a third. Desktop counts stay exactly as before.
+  const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
   const root = document.createElement("div");
   root.className = "fx-atmo";
   root.setAttribute("aria-hidden", "true");
@@ -66,8 +69,8 @@ function build() {
   root.appendChild(fx("fx-blob fx-blob-b"));
   root.appendChild(fx("fx-blob fx-blob-c"));
   root.appendChild(fx("fx-orb"));
-  buildStars(root, lobby ? 54 : 24);
-  if (lobby) buildMotes(root, 14);
+  buildStars(root, coarse ? (lobby ? 18 : 8) : lobby ? 54 : 24);
+  if (lobby) buildMotes(root, coarse ? 5 : 14);
   document.body.prepend(root);
 }
 

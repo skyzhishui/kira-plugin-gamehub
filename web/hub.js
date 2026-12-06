@@ -13,7 +13,7 @@ import { api, readSessionToken, writeSessionToken, PLUGIN_ID } from "./shared/ap
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
 import { fetchIdentity, saveIdentity } from "./shared/chat.js?v=k18";
-import { initOnlineHub } from "./online-hub.js?v=k73";
+import { initOnlineHub } from "./online-hub.js?v=k75";
 import {
   parseActiveMatches,
   isControllable,
@@ -59,7 +59,7 @@ import {
 } from "./shared/mode.js?v=k19";
 import { cardCoverCandidates } from "./games/registry.js?v=k18";
 import { onRadioKey, applyRadioState } from "./shared/radiogroup.js";
-import "./shared/atmo.js";
+import "./shared/atmo.js?v=k1";
 
 const $ = (id) => document.getElementById(id);
 
