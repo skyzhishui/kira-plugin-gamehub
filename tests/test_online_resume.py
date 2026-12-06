@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 from aiohttp import WSMsgType
+
 from online import EgressPolicy, OnlineLink, _read_resume, _write_local_json
 
 ROOM = "a" * 16

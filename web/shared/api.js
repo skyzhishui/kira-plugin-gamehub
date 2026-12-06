@@ -8,7 +8,7 @@
  *   握手只认 query（token=宿主口令，t=座位口令），浏览器 WebSocket 无法带请求头
  */
 
-import { spectatorMode, spectatorCredential } from "./spectator.js?v=k18";
+import { spectatorMode, spectatorCredential } from "./spectator.js?v=k19";
 
 export const PLUGIN_ID = "kira-plugin-gamehub";
 export const API_BASE = `/api/plugin/${PLUGIN_ID}`;
@@ -19,12 +19,14 @@ export const WS_BASE = `/ws/plugin/${PLUGIN_ID}`;
 export const HOST_TOKEN_KEY = "jwt_token";
 
 export class ApiError extends Error {
-  constructor(message, status = 0, code = "") {
+  constructor(message, status = 0, code = "", reason = "") {
     super(message);
     this.name = "ApiError";
     this.status = status;
     /** 稳定错误码（服务端信封的 code），供 shared/i18n.js 本地化。 */
     this.code = code || "";
+    /** Stable reason code (e.g. a local secure-storage failure); the UI maps it to its own copy. */
+    this.reason = typeof reason === "string" ? reason : "";
   }
 }
 
@@ -95,7 +97,12 @@ export async function api(path, { method = "GET", body, token, timeoutMs = 12000
     }
     if (!resp.ok || !payload || payload.ok === false) {
       const msg = payload && payload.error ? payload.error : `请求失败（HTTP ${resp.status}）`;
-      throw new ApiError(msg, resp.status, (payload && payload.code) || "");
+      throw new ApiError(
+        msg,
+        resp.status,
+        (payload && payload.code) || "",
+        (payload && payload.reason) || "",
+      );
     }
     return payload.data;
   } catch (err) {

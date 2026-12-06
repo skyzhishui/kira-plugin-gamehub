@@ -17,13 +17,13 @@
  *   POST /online/agent/control，浏览器永远拿不到 agent 的会话凭据。
  */
 
-import { API_BASE, WS_BASE, api, hostApi, localToken } from "./shared/api.js?v=k18";
+import { API_BASE, WS_BASE, api, hostApi, localToken } from "./shared/api.js?v=k19";
 import { toast } from "./shared/toast.js";
 import { GAME_NAMES } from "./shared/matches.js?v=k18";
 import { confettiBurst } from "./shared/confetti.js";
 // 在线房间与本地对局页共用同一套渲染核心与聊天面板。
 import { createMatchRender, delegateWord, turnVerb } from "./shared/match-render.js?v=k23";
-import { createChatPanel } from "./chat-panel.js?v=k24";
+import { createChatPanel } from "./chat-panel.js?v=k25";
 import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
 import {
   chatLineMessage,
@@ -39,7 +39,7 @@ import {
   roomSeatChips,
   roomStatusOverride,
   settledText,
-} from "./online-room.js?v=k16";
+} from "./online-room.js?v=k17";
 import {
   BOARD_KINDS,
   MAX_CHAT_MENTIONS,
@@ -75,8 +75,8 @@ import {
   shortUid,
   stateLabel,
   waitingReadiness,
-} from "./shared/online-core.js?v=k46";
-import { createArmConfirm, createOnlineLinkControl } from "./online-link-control.js?v=k9";
+} from "./shared/online-core.js?v=k47";
+import { createArmConfirm, createOnlineLinkControl } from "./online-link-control.js?v=k10";
 import {
   ackMsgId,
   chatSocketUrl,
@@ -251,11 +251,14 @@ function onlineErrorText(err) {
   const code = String((err && err.code) || "");
   const status = Number(err && err.status) || 0;
   const raw = String((err && err.message) || "");
+  // Local secure-storage failures carry a stable reason code; the copy stays
+  // front-end owned and is never echoed from the response.
+  const reason = String((err && err.reason) || "");
   // 这是「浏览器 ↔ 本机插件」没通，不是在线服务器的问题，文案别指错方向
   if (code === "network" || code === "timeout" || status === 0) {
     return "没连上本机插件，稍后再试；本机棋桌不受影响。";
   }
-  return errorCopy(code || ONLINE_BY_STATUS[status] || "", raw);
+  return errorCopy(code || ONLINE_BY_STATUS[status] || "", raw, "", reason);
 }
 
 function showOnlineError(id, message) {
@@ -709,6 +712,9 @@ function startProfileEdit(row, person) {
       }
       toast("大厅称呼已更新", "ok");
       await loadOnline({ quiet: true });
+      // A no-op save leaves the profile card unchanged, so the memoized
+      // re-render would keep the editor open; close it explicitly instead.
+      stop();
     } catch (err) {
       if (session !== onlineSession) return;
       // 后端还没实现该端点时，别让人以为已经改好了
@@ -2699,10 +2705,15 @@ function renderAgentRoom() {
   }
   const active = document.activeElement;
   if (active && slot.contains(active) && /^(INPUT|SELECT)$/.test(active.tagName)) return;
+  const agent = data.profiles && data.profiles.agent;
   const key = JSON.stringify([
     data.agentRoom, data.writable, ONLINE.agentControlBusy, ONLINE.agentStart,
     ONLINE.agentJoinId, ONLINE.privateJoinOpen, ONLINE.pairedJoinRoom,
     ONLINE.takeoverBusy, takeoverOfferNow(), capability("agentControl"),
+    // The panel headline and takeover label use this profile, and the join
+    // buttons depend on whether a spectator room is already open.
+    agent ? [agent.identity_id, agent.display] : null,
+    data.spectatorRoom ? 1 : 0,
     data.room ? [data.room.id, data.room.status, data.room.agentDriving, data.room.seat] : null,
     slot.firstChild ? 1 : 0,
   ]);

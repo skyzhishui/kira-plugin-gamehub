@@ -848,6 +848,10 @@ class OnlineLink:
                 raise OnlineError("invalid_token")
             try:
                 secure_store.platform_capability()
+                # Prove the store works before registering with the authority:
+                # an enrollment that cannot be saved leaves an orphaned
+                # installation and hides the real failure behind a retry.
+                secure_store.check_writable(self._path)
             except OSError as exc:
                 raise _storage_failure(exc) from None
             resolver = await self._policy.pin(origin)

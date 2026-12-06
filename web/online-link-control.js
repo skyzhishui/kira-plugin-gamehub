@@ -13,7 +13,7 @@
  * lifecycle stays testable without a framework.
  */
 
-import { resolveState } from "./shared/online-core.js?v=k46";
+import { resolveState } from "./shared/online-core.js?v=k47";
 
 /**
  * Two-step click confirmation for destructive actions.

@@ -19,10 +19,10 @@
  *   入口，打开后是贴底抽屉，从不全屏。
  */
 
-import { api } from "./shared/api.js?v=k18";
+import { api } from "./shared/api.js?v=k19";
 import { errorText } from "./shared/i18n.js";
-import { disposeChatMedia, mountChatMedia, normalizeChatMedia } from "./shared/kira-media.js?v=k2";
-import { spectatorMode } from "./shared/spectator.js?v=k18";
+import { disposeChatMedia, mountChatMedia, normalizeChatMedia } from "./shared/kira-media.js?v=k3";
+import { spectatorMode } from "./shared/spectator.js?v=k19";
 
 /* ---------------- 常量 ---------------- */
 

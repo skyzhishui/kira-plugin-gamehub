@@ -491,6 +491,43 @@ async def test_login_and_preference_report_unsupported_storage_without_enrolling
 
 
 @pytest.mark.asyncio
+async def test_login_probes_the_store_before_enrolling(tmp_path, authority, monkeypatch):
+    link = OnlineLink(tmp_path, authority)
+    probe = Mock(side_effect=online.secure_store.StorageError("permissions"))
+    monkeypatch.setattr(online.secure_store, "check_writable", probe)
+    try:
+        with pytest.raises(OnlineError, match="^credential_storage$") as error:
+            await link.login(ORIGIN, FIXED)
+        assert (error.value.status, error.value.reason) == (503, "permissions")
+        probe.assert_called_once_with(link._path)
+        authority.pin.assert_not_awaited()
+        assert authority.calls == [] and not list(tmp_path.iterdir())
+    finally:
+        await link.close()
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="POSIX permission semantics"
+)
+@pytest.mark.asyncio
+async def test_login_reports_an_unwritable_data_directory_before_enrolling(
+    tmp_path, authority
+):
+    tmp_path.chmod(0o500)
+    link = OnlineLink(tmp_path, authority)
+    try:
+        with pytest.raises(OnlineError, match="^credential_storage$") as error:
+            await link.login(ORIGIN, FIXED)
+        assert error.value.status == 503
+        assert error.value.reason in {"permissions", "io"}
+        authority.pin.assert_not_awaited()
+        assert authority.calls == []
+    finally:
+        tmp_path.chmod(0o700)
+        await link.close()
+
+
+@pytest.mark.asyncio
 async def test_enrollment_failure_not_masked_by_failed_transport_close(tmp_path, authority, monkeypatch):
     class BrokenTransport:
         def __init__(self, *_):

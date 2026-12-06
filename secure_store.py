@@ -174,46 +174,62 @@ def _posix_directory(path: Path, *, create: bool = False):
             if info.st_mode & 0o022 and (last or not info.st_mode & stat.S_ISVTX):
                 if info.st_uid != uid or info.st_mode & stat.S_ISVTX:
                     raise StorageError("permissions")
-                # Tighten only our open directory, before looking up children.
-                try:
-                    os.fchmod(fd, stat.S_IMODE(info.st_mode) & ~0o022)
-                except OSError:
-                    raise StorageError("permissions") from None
-                info = os.fstat(fd)
-                if info.st_uid != uid:
-                    raise StorageError("owner_mismatch")
-                if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022:
-                    raise StorageError("permissions")
-                _check_macos_acl(fd)
+                if last:
+                    # Tighten only the store's own directory, before looking up
+                    # children. Ancestors are inspected, never rewritten: they
+                    # belong to the user or host, and a group-writable directory
+                    # owned by this account is the default on common Linux systems.
+                    try:
+                        os.fchmod(fd, stat.S_IMODE(info.st_mode) & ~0o022)
+                    except OSError:
+                        raise StorageError("permissions") from None
+                    info = os.fstat(fd)
+                    if info.st_uid != uid:
+                        raise StorageError("owner_mismatch")
+                    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022:
+                        raise StorageError("permissions")
+                    _check_macos_acl(fd)
         yield fd
     finally:
         os.close(fd)
 
 
-def _private_mode(fd: int) -> None:
+def _owned_regular(fd: int) -> os.stat_result:
     info = os.fstat(fd)
     _posix_file(info)
     _check_macos_acl(fd)
-    if stat.S_IMODE(info.st_mode) != 0o600:
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            raise StorageError("permissions") from None
-        info = os.fstat(fd)
-        _posix_file(info)
-        _check_macos_acl(fd)
-        if stat.S_IMODE(info.st_mode) != 0o600:
-            raise StorageError("permissions")
+    return info
 
 
-def _posix_read(path: Path, limit: int) -> bytes:
+def _private_mode(fd: int, *, secret: bool = True, fresh: bool = False) -> None:
+    """Verify an open file. Only a file this call just created is repaired."""
+    mode = stat.S_IMODE(_owned_regular(fd).st_mode)
+    if secret:
+        if mode == 0o600:
+            return
+    elif not mode & 0o022:
+        # Advisory data is public; only its integrity has to stay ours.
+        return
+    if not fresh:
+        # An existing file with wider bits may already have been read or
+        # changed by another account. Refuse it instead of hiding that.
+        raise StorageError("permissions")
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        raise StorageError("permissions") from None
+    if stat.S_IMODE(_owned_regular(fd).st_mode) != 0o600:
+        raise StorageError("permissions")
+
+
+def _posix_read(path: Path, limit: int, *, secret: bool) -> bytes:
     with _posix_directory(path.parent) as parent:
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         # Avoid opening a pre-existing FIFO or device, and then independently
-        # check the opened descriptor before chmod or reading any bytes.
+        # check the opened descriptor before reading any bytes.
         _posix_file(os.stat(path.name, dir_fd=parent, follow_symlinks=False))
         with os.fdopen(os.open(path.name, flags, dir_fd=parent), "rb") as stream:
-            _private_mode(stream.fileno())
+            _private_mode(stream.fileno(), secret=secret)
             return stream.read(limit + 1)
 
 
@@ -226,7 +242,7 @@ def _posix_write(path: Path, raw: bytes) -> None:
         fd = os.open(temp, flags, 0o600, dir_fd=parent)
         try:
             with os.fdopen(fd, "wb") as out:
-                _private_mode(out.fileno())
+                _private_mode(out.fileno(), fresh=True)
                 out.write(raw)
                 out.flush()
                 os.fsync(out.fileno())
@@ -842,7 +858,7 @@ def _read(path: Path, *, secret: bool) -> dict | None:
         raw = (
             _windows_read(path, limit, secret=secret)
             if windows
-            else _posix_read(path, limit)
+            else _posix_read(path, limit, secret=secret)
         )
         result = _json_dict(raw, limit)
         if windows and secret:
@@ -862,10 +878,10 @@ def _read(path: Path, *, secret: bool) -> dict | None:
                 raise StorageError("corrupt") from None
             if not 0 < len(blob) <= _MAX_BLOB:
                 raise StorageError("corrupt")
-            machine = result["alg"] == _MACHINE_ALG
-            plaintext = _dpapi(blob, decrypt=True, machine=machine)
-            if plaintext is None:
-                plaintext = _dpapi(blob, decrypt=True, machine=not machine)
+            # The labelled scope alone selects the optional context. A blob that
+            # only decrypts under the other scope is not the file this store
+            # wrote, so a mislabelled envelope is corruption, never a fallback.
+            plaintext = _dpapi(blob, decrypt=True, machine=result["alg"] == _MACHINE_ALG)
             if plaintext is None:
                 raise StorageError("corrupt")
             result = _json_dict(plaintext, _MAX_PAYLOAD)
@@ -932,5 +948,31 @@ def remove_local_file(path: Path) -> None:
                 os.unlink(path.name, dir_fd=parent)
     except FileNotFoundError:
         return
+    except OSError as exc:
+        raise StorageError(storage_reason(exc)) from None
+
+
+def check_writable(path: Path) -> None:
+    """Prove the store works beside ``path`` before a caller commits to it."""
+    probe = path.with_name(f".{path.stem}-check-{uuid4().hex}")
+    write_secret_json(probe, {"check": True})
+    try:
+        readable = read_secret_json(probe) == {"check": True}
+    finally:
+        remove_local_file(probe)
+    if not readable:
+        raise StorageError("io")
+
+
+def read_local_file(path: Path, limit: int) -> bytes:
+    """Read one regular local file without following links.
+
+    Returns at most ``limit + 1`` bytes, so a caller can detect a larger file.
+    Windows only: other platforms open relative to a verified directory instead.
+    """
+    if sys.platform != "win32" or type(limit) is not int or limit < 0:
+        raise StorageError("unsupported")
+    try:
+        return _windows_read(_path(path), limit, secret=False)
     except OSError as exc:
         raise StorageError(storage_reason(exc)) from None

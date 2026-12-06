@@ -9,11 +9,11 @@
  * 人设名可配置：/games 的 agent_name 决定 game_agent 渲染成什么名字（默认配置标识 nori）。
  */
 
-import { api, readSessionToken, writeSessionToken, PLUGIN_ID } from "./shared/api.js?v=k18";
+import { api, readSessionToken, writeSessionToken, PLUGIN_ID } from "./shared/api.js?v=k19";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
-import { fetchIdentity, saveIdentity } from "./shared/chat.js?v=k18";
-import { initOnlineHub } from "./online-hub.js?v=k75";
+import { fetchIdentity, saveIdentity } from "./shared/chat.js?v=k19";
+import { initOnlineHub } from "./online-hub.js?v=k76";
 import {
   parseActiveMatches,
   isControllable,

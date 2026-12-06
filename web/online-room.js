@@ -19,11 +19,11 @@ import {
   movesToLog,
   roomToMatchView,
   seatOccupied,
-} from "./shared/online-core.js?v=k46";
-import { normalizeChatMedia, mountChatMedia, disposeChatMedia } from "./shared/kira-media.js?v=k2";
-import { normalizeLobbyMedia, mountLobbyMedia, disposeLobbyMedia } from "./lobby-media.js?v=k46";
+} from "./shared/online-core.js?v=k47";
+import { normalizeChatMedia, mountChatMedia, disposeChatMedia } from "./shared/kira-media.js?v=k3";
+import { normalizeLobbyMedia, mountLobbyMedia, disposeLobbyMedia } from "./lobby-media.js?v=k47";
 import { delegateWord, emptyLogText } from "./shared/match-render.js?v=k23";
-import { API_BASE, localToken } from "./shared/api.js?v=k18";
+import { API_BASE, localToken } from "./shared/api.js?v=k19";
 
 /** 座位显示顺序：从自己的座位起环绕，结构与对端对称；观战/无座位按服务端顺序。 */
 export function seatOrderFromViewer(room, count = 0) {

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
 import secure_store as store
 
 posix = pytest.mark.skipif(os.name != "posix", reason="POSIX file semantics")
@@ -135,16 +136,17 @@ def test_windows_file_disposition_passes_a_single_byte_boolean():
 
 
 @posix
-@pytest.mark.parametrize("location", ["leaf", "intermediate"])
 @pytest.mark.parametrize("operation", ["read", "write", "remove"])
-def test_posix_heals_own_group_writable_directories(tmp_path, location, operation):
+def test_posix_tightens_only_the_store_directory(tmp_path, monkeypatch, operation):
     intermediate = tmp_path / "parent"
     parent = intermediate / "data"
     parent.mkdir(parents=True)
     path = parent / "install.json"
     store.write_secret_json(path, {"original": True})
-    affected = parent if location == "leaf" else intermediate
-    affected.chmod(0o775)
+    intermediate.chmod(0o775)
+    parent.chmod(0o775)
+    chmod = Mock(wraps=os.fchmod)
+    monkeypatch.setattr(os, "fchmod", chmod)
 
     if operation == "read":
         assert store.read_secret_json(path) == {"original": True}
@@ -153,7 +155,11 @@ def test_posix_heals_own_group_writable_directories(tmp_path, location, operatio
     else:
         store.remove_local_file(path)
 
-    assert stat.S_IMODE(affected.stat().st_mode) == 0o755
+    # Only the directory holding the store is tightened. An ancestor keeps the
+    # mode its owner gave it, and is never opened for a permission change.
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o755
+    assert stat.S_IMODE(intermediate.stat().st_mode) == 0o775
+    assert [call.args[1] for call in chmod.call_args_list] == [0o755]
     if operation == "write":
         assert store.read_secret_json(path) == {"original": False}
     elif operation == "remove":
@@ -161,17 +167,15 @@ def test_posix_heals_own_group_writable_directories(tmp_path, location, operatio
 
 
 @posix
-@pytest.mark.parametrize("location", ["leaf", "intermediate"])
 @pytest.mark.parametrize("failure", ["raises", "noop"])
-def test_posix_refuses_unhealed_group_writable_directories(
-    tmp_path, monkeypatch, location, failure
+def test_posix_refuses_a_store_directory_that_cannot_be_tightened(
+    tmp_path, monkeypatch, failure
 ):
-    intermediate = tmp_path / "parent"
-    parent = intermediate / "data"
+    parent = tmp_path / "data"
+    parent.mkdir()
     path = parent / "install.json"
     store.write_secret_json(path, {"original": True})
-    affected = parent if location == "leaf" else intermediate
-    affected.chmod(0o775)
+    parent.chmod(0o775)
     chmod = Mock(side_effect=PermissionError if failure == "raises" else None)
     monkeypatch.setattr(os, "fchmod", chmod)
 
@@ -183,7 +187,7 @@ def test_posix_refuses_unhealed_group_writable_directories(
         with pytest.raises(store.StorageError, match="^permissions$"):
             operation(path)
     assert chmod.call_count == 3
-    assert stat.S_IMODE(affected.stat().st_mode) == 0o775
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o775
     assert json.loads(path.read_bytes()) == {"original": True}
 
 
@@ -242,6 +246,8 @@ def test_absence_does_not_require_platform_apis(tmp_path, monkeypatch):
     unavailable.assert_not_called()
     with pytest.raises(store.StorageError, match="^unsupported$"):
         store.write_secret_json(path, {"secret": "token"})
+    with pytest.raises(store.StorageError, match="^unsupported$"):
+        store.check_writable(path)
     assert not path.parent.exists()
 
 
@@ -254,6 +260,12 @@ def fake_windows(monkeypatch):
     )
     monkeypatch.setattr(
         store, "_windows_write", lambda path, raw: path.write_bytes(raw)
+    )
+    # Removal is the one Windows primitive these tests exercise end to end.
+    monkeypatch.setattr(
+        store,
+        "_WindowsFiles",
+        lambda: SimpleNamespace(remove=lambda path: path.unlink()),
     )
 
     # Model DPAPI expansion and integrity without depending on a Windows DLL.
@@ -338,25 +350,67 @@ def test_windows_reports_unsupported_if_both_protection_scopes_fail(
     ]
 
 
-@pytest.mark.parametrize("machine", [False, True])
-def test_windows_tries_other_scope_then_rejects_tampering(
-    tmp_path, fake_windows, machine
+def test_check_writable_round_trips_a_probe_and_leaves_nothing(tmp_path, fake_windows):
+    target = tmp_path / "online-install.json"
+    store.check_writable(target)
+    assert list(tmp_path.iterdir()) == []
+    assert [call.kwargs["decrypt"] for call in fake_windows.call_args_list] == [
+        False,
+        True,
+    ]
+
+
+def test_check_writable_reports_the_first_failure_without_a_leftover(
+    tmp_path, fake_windows
 ):
+    target = tmp_path / "online-install.json"
+    original = fake_windows.side_effect
+    fake_windows.side_effect = (
+        lambda raw, *, decrypt, machine: (
+            None if decrypt else original(raw, decrypt=decrypt, machine=machine)
+        )
+    )
+    with pytest.raises(store.StorageError, match="^corrupt$"):
+        store.check_writable(target)
+    assert list(tmp_path.iterdir()) == []
+
+
+@posix
+def test_read_local_file_is_windows_only(tmp_path):
+    path = tmp_path / "digest"
+    path.write_bytes(b"data")
+    with pytest.raises(store.StorageError, match="^unsupported$"):
+        store.read_local_file(path, 4)
+
+
+@pytest.mark.parametrize("machine", [False, True])
+def test_windows_decrypts_under_the_labelled_scope_only(tmp_path, fake_windows, machine):
     path = tmp_path / "install.json"
     blob = fake_windows(b'{"ok":true}', decrypt=False, machine=machine)
     envelope = {
         "v": 1,
-        "alg": store._ALG if machine else store._MACHINE_ALG,
+        "alg": store._MACHINE_ALG if machine else store._ALG,
         "data": base64.b64encode(blob).decode("ascii"),
     }
     path.write_text(json.dumps(envelope))
-    attempts = [
-        {"decrypt": True, "machine": not machine},
-        {"decrypt": True, "machine": machine},
-    ]
     fake_windows.reset_mock()
     assert store.read_secret_json(path) == {"ok": True}
-    assert [call.kwargs for call in fake_windows.call_args_list] == attempts
+    assert [call.kwargs for call in fake_windows.call_args_list] == [
+        {"decrypt": True, "machine": machine},
+    ]
+
+    # A blob that only opens under the other scope was not written by this
+    # store; the label is authoritative and a mismatch is corruption.
+    envelope["alg"] = store._ALG if machine else store._MACHINE_ALG
+    path.write_text(json.dumps(envelope))
+    fake_windows.reset_mock()
+    with pytest.raises(store.StorageError, match="^corrupt$"):
+        store.read_secret_json(path)
+    assert [call.kwargs for call in fake_windows.call_args_list] == [
+        {"decrypt": True, "machine": not machine},
+    ]
+
+    envelope["alg"] = store._MACHINE_ALG if machine else store._ALG
     envelope["data"] = base64.b64encode(blob[:-1] + bytes([blob[-1] ^ 1])).decode(
         "ascii"
     )
@@ -364,7 +418,9 @@ def test_windows_tries_other_scope_then_rejects_tampering(
     fake_windows.reset_mock()
     with pytest.raises(store.StorageError, match="^corrupt$"):
         store.read_secret_json(path)
-    assert [call.kwargs for call in fake_windows.call_args_list] == attempts
+    assert [call.kwargs for call in fake_windows.call_args_list] == [
+        {"decrypt": True, "machine": machine},
+    ]
 
 
 @pytest.mark.parametrize(
@@ -415,21 +471,52 @@ def test_windows_never_accepts_plaintext_or_malformed_envelope(tmp_path, fake_wi
 
 
 @posix
-@pytest.mark.parametrize("failure", [None, "raises", "noop"])
-def test_posix_heals_only_after_verifying_mode(tmp_path, monkeypatch, failure):
+def test_posix_honours_a_restrictive_umask_for_new_files(tmp_path):
+    previous = os.umask(0o277)
+    try:
+        store.write_secret_json(tmp_path / "install.json", {"ok": True})
+        store.write_advisory_json(tmp_path / "resume.json", {})
+    finally:
+        os.umask(previous)
+    assert store.read_secret_json(tmp_path / "install.json") == {"ok": True}
+    for name in ("install.json", "resume.json"):
+        assert stat.S_IMODE((tmp_path / name).stat().st_mode) == 0o600
+
+
+@posix
+def test_posix_refuses_an_existing_secret_that_is_not_private(tmp_path, monkeypatch):
     path = tmp_path / "install.json"
     path.write_text('{"ok":true}')
-    path.chmod(0o644)
-    if failure is None:
-        assert store.read_secret_json(path) == {"ok": True}
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    else:
-        chmod = Mock(side_effect=PermissionError if failure == "raises" else None)
-        monkeypatch.setattr(os, "fchmod", chmod)
+    chmod = Mock()
+    monkeypatch.setattr(os, "fchmod", chmod)
+    # A credential that was exposed once is reported, never repaired on a read.
+    for mode in (0o644, 0o640, 0o660, 0o700, 0o400):
+        path.chmod(mode)
         with pytest.raises(store.StorageError, match="^permissions$"):
             store.read_secret_json(path)
-        assert stat.S_IMODE(path.stat().st_mode) == 0o644
-        chmod.assert_called_once()
+        assert stat.S_IMODE(path.stat().st_mode) == mode
+    chmod.assert_not_called()
+    path.chmod(0o600)
+    assert store.read_secret_json(path) == {"ok": True}
+
+
+@posix
+def test_posix_advisory_file_keeps_its_mode_but_must_stay_unwritable_by_others(
+    tmp_path,
+):
+    path = tmp_path / "resume.json"
+    path.write_text('{"rooms":{}}')
+    path.chmod(0o644)
+    # Advisory data from an older version is read as is, never rewritten.
+    assert store.read_advisory_json(path) == {"rooms": {}}
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644
+    for mode in (0o664, 0o666):
+        path.chmod(mode)
+        with pytest.raises(store.StorageError, match="^permissions$"):
+            store.read_advisory_json(path)
+        assert stat.S_IMODE(path.stat().st_mode) == mode
+    store.write_advisory_json(path, {"rooms": {}})
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 @posix
@@ -529,3 +616,29 @@ def test_native_windows_round_trip_tamper_replacement_and_removal(tmp_path):
         store.read_secret_json(path)
     store.remove_local_file(path)
     assert store.read_secret_json(path) is None
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="requires native Win32 DPAPI and file ACLs"
+)
+def test_native_windows_probe_and_bounded_archive_read(tmp_path):
+    target = tmp_path / "injected" / "online-install.json"
+    store.check_writable(target)
+    assert target.parent.is_dir() and not list(target.parent.iterdir())
+    data = b"GIF89a-archived"
+    media = target.parent / "media" / "archive" / ("c" * 64)
+    media.parent.mkdir(parents=True)
+    media.write_bytes(data)
+    assert store.read_local_file(media, len(data)) == data
+    # One extra byte comes back so a caller can detect a larger file.
+    assert store.read_local_file(media, 3) == data[:4]
+    with pytest.raises(store.StorageError, match="^io$"):
+        store.read_local_file(target.parent / "absent", 1)
+    link = media.parent / ("d" * 64)
+    try:
+        link.symlink_to(media)
+    except OSError:
+        link = None
+    if link is not None:
+        with pytest.raises(store.StorageError, match="^unsafe_path$"):
+            store.read_local_file(link, 1)

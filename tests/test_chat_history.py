@@ -10,6 +10,8 @@ import pytest
 from chat_history import (
     HistoryRequestInvalid,
     HistoryUnavailable,
+    _media_of,
+    _seed_history_media,
     history_payload,
     line_from_event,
     parse_limit,
@@ -234,6 +236,44 @@ async def test_media_projection_uses_local_cache_url():
     assert media["url"].endswith(f"/online/chat/media/image/{digest}")
 
 
+@pytest.mark.parametrize("separator", ["/", "\\"])
+def test_media_projection_reads_the_digest_leaf_on_either_separator(separator):
+    # The host restores archive paths with the native separator; both forms
+    # must yield the same media reference.
+    digest = "c" * 64
+    path = separator.join(["", "srv", "kiraai", "data", "media", "archive", digest])
+    media = _media_of([
+        SimpleNamespace(type=SimpleNamespace(value="sticker"), file=path, file_type="path"),
+    ])
+    assert media == {
+        "kind": "image", "media_id": digest,
+        "url": f"/api/plugin/kira-plugin-gamehub/online/chat/media/image/{digest}",
+    }
+
+
+def test_seeding_never_reads_a_directory_named_like_a_digest(tmp_path, monkeypatch):
+    import chat_history
+
+    digest = "d" * 64
+    archive = tmp_path / "media" / "archive"
+    archive.mkdir(parents=True)
+    (archive / digest).mkdir()
+
+    class Store:
+        cached = {}
+
+        def locate(self, kind, media_id):
+            return None
+
+        def cache(self, kind, media_id, data):
+            self.cached[(kind, media_id)] = data
+
+    monkeypatch.setattr(chat_history, "host_data_root", lambda: tmp_path)
+    store = Store()
+    _seed_history_media(store, {("image", digest): str(archive / digest)})
+    assert store.cached == {}
+
+
 @pytest.mark.asyncio
 async def test_json_media_reference_survives_until_cache_is_ready():
     digest = "e" * 64
@@ -249,6 +289,7 @@ async def test_json_media_reference_survives_until_cache_is_ready():
 @pytest.mark.parametrize("scope", ["lobby", "room"])
 async def test_legacy_sticker_history_seeds_only_verified_host_archive(scope, tmp_path, monkeypatch):
     from core.chat import message_history as host_history
+
     import chat_history
 
     data = b"GIF89a" + b"animated sticker"

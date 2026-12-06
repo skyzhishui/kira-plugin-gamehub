@@ -284,32 +284,33 @@ export function stateLabel(state) {
   return STATE_LABEL[state] || STATE_LABEL.idle;
 }
 
-/* Local credential-storage failures are the one case where the host backend adds
- * an actionable reason. Accept only the exact local adapter shape (prefix +
- * allowlisted reason), never arbitrary remote error text. */
+/* Local credential-storage failures are the one case where the host backend
+ * reports a machine-readable reason code. Only that code crosses into the
+ * page: the text always comes from this table, so backend wording can change
+ * without silently demoting the message to the generic one. */
 const CREDENTIAL_STORAGE_PREFIX = "本机无法安全读取或保存在线大厅凭据。";
-const CREDENTIAL_STORAGE_REASONS = new Set([
-  "当前系统缺少安全存储支持；Windows 请确认运行账户可使用 DPAPI。",
-  "请让插件以匹配的账户或容器 UID 运行，或让管理员修正挂载目录和文件的属主。",
-  "请使用插件账户控制的实际目录和普通文件，不要使用链接、重解析点或共享可写路径。",
-  "请检查插件数据目录的访问权限；类 Unix 凭据需为当前账户独占的 0600 文件。",
-  "请检查插件数据目录是否可读写、磁盘空间是否充足。",
-  "本机凭据损坏或无法解密；请使用原 Windows 账户，或确认后忘记本机登记并重新登录。",
-  "Windows 不会读取旧明文凭据；请忘记本机登记后重新登录。",
-]);
+const CREDENTIAL_STORAGE_REASONS = {
+  unsupported: "当前系统缺少安全存储支持；Windows 请确认运行账户可使用 DPAPI。",
+  owner_mismatch: "请让插件以匹配的账户或容器 UID 运行，或让管理员修正挂载目录和文件的属主。",
+  unsafe_path: "请使用插件账户控制的实际目录和普通文件，不要使用链接、重解析点或共享可写路径。",
+  permissions: "请检查插件数据目录的访问权限；类 Unix 凭据需为当前账户独占的 0600 文件。",
+  io: "请检查插件数据目录是否可读写、磁盘空间是否充足。",
+  corrupt: "本机凭据损坏或无法解密；请使用原 Windows 账户，或确认后忘记本机登记并重新登录。",
+  legacy_plaintext: "Windows 不会读取旧明文凭据；请忘记本机登记后重新登录。",
+};
 
-function credentialStorageText(fallback, secret) {
-  const text = scrubSecret(String(fallback == null ? "" : fallback).trim(), secret);
-  if (!text.startsWith(CREDENTIAL_STORAGE_PREFIX)) return "";
-  const reason = text.slice(CREDENTIAL_STORAGE_PREFIX.length).trim();
-  return CREDENTIAL_STORAGE_REASONS.has(reason) ? text : "";
+function credentialStorageText(table, reason) {
+  const key = typeof reason === "string" ? reason : "";
+  if (Object.prototype.hasOwnProperty.call(CREDENTIAL_STORAGE_REASONS, key)) {
+    return CREDENTIAL_STORAGE_PREFIX + CREDENTIAL_STORAGE_REASONS[key];
+  }
+  return table.credential_storage;
 }
 
 /** 错误码 → 中文（Nori 文案表；未知码直接回服务端文案，仍先过 scrubSecret）。 */
-export function errorCopyNori(code, fallback = "", secret = "") {
+export function errorCopyNori(code, fallback = "", secret = "", reason = "") {
   if (code === "credential_storage") {
-    const local = credentialStorageText(fallback, secret);
-    if (local) return local;
+    return credentialStorageText(ERROR_TEXT_NORI, reason);
   }
   const text = ERROR_TEXT_NORI[code];
   if (text) return text;
@@ -317,10 +318,9 @@ export function errorCopyNori(code, fallback = "", secret = "") {
 }
 
 /** 错误码 → 中文（Kira 文案表；未知码直接回服务端文案，仍先过 scrubSecret）。 */
-export function errorCopyKira(code, fallback = "", secret = "") {
+export function errorCopyKira(code, fallback = "", secret = "", reason = "") {
   if (code === "credential_storage") {
-    const local = credentialStorageText(fallback, secret);
-    if (local) return local;
+    return credentialStorageText(ERROR_TEXT_KIRA, reason);
   }
   const text = ERROR_TEXT_KIRA[code];
   if (text) return text;

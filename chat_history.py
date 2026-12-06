@@ -22,7 +22,9 @@ import hashlib
 import os
 import re
 import stat
+import sys
 from collections.abc import Iterable
+from contextlib import contextmanager
 from pathlib import Path
 
 try:
@@ -33,9 +35,11 @@ except ImportError:  # Standalone plugin tests.
     from host.session import LOBBY_SID, ONLINE_ROOM_SID, PAGE_USER_ID
 
 try:
+    from . import secure_store
     from .live_chat import MSG_ID, Cursor, room_store_key
     from .online_media import DOWNLOAD_MAX_BYTES, media_url
 except ImportError:  # Standalone plugin tests.
+    import secure_store
     from live_chat import MSG_ID, Cursor, room_store_key
     from online_media import DOWNLOAD_MAX_BYTES, media_url
 
@@ -185,7 +189,9 @@ def _media_of(chain: Iterable, archives: dict | None = None) -> dict | None:
         source = getattr(element, "file", None)
         if not isinstance(source, str) or not source:
             continue
-        digest = source.rsplit("/", 1)[-1]
+        # The host archives absolute paths, so the leaf uses the native
+        # separator on Windows; accept both and let the digest validate it.
+        digest = source.replace("\\", "/").rsplit("/", 1)[-1]
         if _DIGEST.fullmatch(digest) is None:
             continue
         media_kind = "voice" if kind == "record" else "image"
@@ -300,46 +306,98 @@ async def _read_newest(ctx, sid: str, limit: int) -> list:
     return rows
 
 
-def _seed_history_media(store, archives: dict) -> None:
-    """Backfill only files already restored from the host's history archive."""
-    from core.chat.message_history import MEDIA_ROOT_NAME
+@contextmanager
+def _archive_reader(archive: Path):
+    """Yield ``read(digest, budget) -> (bytes, recorded size) | None``.
 
-    root = host_data_root()
-    if root is None or not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
+    Only a regular file at the verified archive path is readable: POSIX opens
+    the directory chain without following links and reads relative to it, and
+    Windows reuses the store's no-follow regular-file primitive. Everything
+    else reads as None, so a spoofed history entry can never seed the cache.
+    The archive directory is opened once for the whole backfill.
+    """
+    if sys.platform == "win32":
+
+        def read(digest: str, budget: int) -> tuple[bytes, int] | None:
+            try:
+                info = os.stat(archive / digest, follow_symlinks=False)
+                if not 0 < info.st_size < budget:
+                    return None
+                data = secure_store.read_local_file(archive / digest, info.st_size)
+            except OSError:
+                return None
+            return data, info.st_size
+
+        yield read
+        return
+    if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
+        yield lambda digest, budget: None
         return
     try:
-        root = root.resolve()
         directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        media_dir = os.open(root / MEDIA_ROOT_NAME, directory_flags)
+        media_dir = os.open(archive.parent, directory_flags)
         try:
             archive_dir = os.open("archive", directory_flags, dir_fd=media_dir)
         finally:
             os.close(media_dir)
     except (OSError, RuntimeError):
+        yield lambda digest, budget: None
+        return
+
+    def read(digest: str, budget: int) -> tuple[bytes, int] | None:
+        try:
+            fd = os.open(
+                digest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=archive_dir
+            )
+        except OSError:
+            return None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size < budget:
+                return None
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1  # the file object owns the descriptor from here on
+                return handle.read(info.st_size + 1), info.st_size
+        except OSError:
+            return None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+    try:
+        yield read
+    finally:
+        os.close(archive_dir)
+
+
+def _seed_history_media(store, archives: dict) -> None:
+    """Backfill only files already restored from the host's history archive."""
+    from core.chat.message_history import MEDIA_ROOT_NAME
+
+    root = host_data_root()
+    if root is None:
         return
     try:
+        root = root.resolve()
+    except (OSError, RuntimeError):
+        return
+    archive = root / MEDIA_ROOT_NAME / "archive"
+    with _archive_reader(archive) as read:
         budget = DOWNLOAD_MAX_BYTES
         for (kind, digest), source in reversed(archives.items()):
-            if Path(source) != root / MEDIA_ROOT_NAME / "archive" / digest or store.locate(kind, digest) is not None:
+            if Path(source) != archive / digest or store.locate(kind, digest) is not None:
                 continue
-            try:
-                fd = os.open(digest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=archive_dir)
-                with os.fdopen(fd, "rb") as handle:
-                    info = os.fstat(handle.fileno())
-                    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size < budget:
-                        continue
-                    data = handle.read(info.st_size + 1)
-                budget -= len(data)
-            except OSError:
+            found = read(digest, budget)
+            if found is None:
                 continue
+            data, size = found
+            budget -= len(data)
             mime = sniff_media_type(data[:64])
             prefix = "audio/" if kind == "voice" else "image/"
-            if len(data) == info.st_size and mime.startswith(prefix) and hashlib.sha256(data).hexdigest() == digest:
+            if len(data) == size and mime.startswith(prefix) and hashlib.sha256(data).hexdigest() == digest:
                 store.cache(kind, digest, data)
             if budget <= 0:
                 break
-    finally:
-        os.close(archive_dir)
 
 
 async def history_payload(plugin, *, scope: str, room: str | None = None, limit_raw=None) -> dict:
