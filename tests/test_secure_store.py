@@ -1,9 +1,11 @@
 import base64
 import ctypes
+import hashlib
 import json
 import os
 import stat
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,6 +13,112 @@ import pytest
 import secure_store as store
 
 posix = pytest.mark.skipif(os.name != "posix", reason="POSIX file semantics")
+
+
+@pytest.mark.parametrize("owner", ["user", "token_owner", "foreign"])
+@pytest.mark.parametrize(
+    "kind", ["legacy", "advisory", "envelope", "private_envelope", "wrong_ace"]
+)
+def test_windows_existing_file_owner_and_acl(tmp_path, monkeypatch, owner, kind):
+    path = tmp_path / "install.json"
+    user_sid, default_sid, foreign_sid = 101, 202, 303
+    owner_sid = {"user": user_sid, "token_owner": default_sid, "foreign": foreign_sid}[
+        owner
+    ]
+    private = kind in {"private_envelope", "wrong_ace"}
+    envelope = kind in {"envelope", "private_envelope", "wrong_ace"}
+    raw = (
+        b'{"v":1,"alg":"dpapi:user:v1","data":"YQ=="}' if envelope else b'{"old":true}'
+    )
+    path.write_bytes(raw)
+    ptr, dword = ctypes.c_void_p, ctypes.c_uint32
+    ace = (dword * 3)(
+        0, store._FILE_ALL_ACCESS, default_sid if kind == "wrong_ace" else user_sid
+    )
+
+    def put(out, value, ctype=ptr):
+        ctypes.cast(out, ctypes.POINTER(ctype))[0] = value
+
+    def token_info(_token, info_class, buffer, _size, _length):
+        put(buffer, {1: user_sid, 4: default_sid}[info_class])
+        return 1
+
+    def security_info(
+        _handle, _object_type, flags, out_owner, _group, out_acl, _sacl, descriptor
+    ):
+        put(out_owner, owner_sid)
+        if flags & 4:
+            put(out_acl, 404 if private else None)
+        put(descriptor, 505)
+        return 0
+
+    def equal_sid(lhs, rhs):
+        address = lhs.value if isinstance(lhs, ptr) else lhs
+        return (ace[2] if address == ctypes.addressof(ace) + 8 else address) == rhs
+
+    def read(_handle, buffer, size, transferred, _overlapped):
+        data = path.read_bytes()[:size]
+        ctypes.memmove(buffer, data, len(data))
+        put(transferred, len(data), dword)
+        return 1
+
+    files = store._WindowsFiles.__new__(store._WindowsFiles)
+    files.kernel = SimpleNamespace(
+        GetCurrentProcess=Mock(return_value=42), ReadFile=Mock(side_effect=read)
+    )
+    files.security = SimpleNamespace(
+        OpenProcessToken=Mock(side_effect=lambda _p, _a, out: put(out, 77) or 1),
+        GetTokenInformation=Mock(side_effect=token_info),
+        GetSecurityInfo=Mock(side_effect=security_info),
+        EqualSid=Mock(side_effect=equal_sid),
+        GetSecurityDescriptorControl=Mock(
+            side_effect=lambda _d, out, _r: put(out, 0x1000, ctypes.c_ushort) or 1
+        ),
+        GetAclInformation=Mock(
+            side_effect=lambda _a, out, _s, _c: put(out, 1, dword) or 1
+        ),
+        GetAce=Mock(
+            side_effect=lambda _a, _i, out: put(out, ctypes.addressof(ace)) or 1
+        ),
+    )
+    files.directory = lambda _: nullcontext(1)
+    files._open = Mock(return_value=2)
+    files._check_type = Mock()
+    files._free = Mock()
+    files._close = Mock()
+    files._remove_open = Mock(side_effect=lambda _: path.unlink())
+    monkeypatch.setattr(store, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(store, "_WindowsFiles", lambda: files)
+    monkeypatch.setattr(store, "_dpapi_functions", lambda: (None, None))
+    decrypt = Mock(return_value=b'{"ok":true}')
+    monkeypatch.setattr(store, "_dpapi", decrypt)
+
+    load = store.read_advisory_json if kind == "advisory" else store.read_secret_json
+    if owner == "foreign" or kind in {"legacy", "envelope", "wrong_ace"}:
+        reason = (
+            "owner_mismatch"
+            if owner == "foreign"
+            else ("legacy_plaintext" if kind == "legacy" else "permissions")
+        )
+        with pytest.raises(store.StorageError, match=f"^{reason}$"):
+            load(path)
+        decrypt.assert_not_called()
+    else:
+        assert load(path) == ({"old": True} if kind == "advisory" else {"ok": True})
+    token_classes = [
+        call.args[1] for call in files.security.GetTokenInformation.call_args_list
+    ]
+    assert token_classes == ([1] if owner == "user" else [1, 4])
+
+    if owner == "foreign":
+        with pytest.raises(store.StorageError, match="^owner_mismatch$"):
+            store.remove_local_file(path)
+        assert path.exists()
+        files._remove_open.assert_not_called()
+    else:
+        store.remove_local_file(path)
+        assert not path.exists()
+        files._remove_open.assert_called_once_with(2)
 
 
 def test_windows_file_disposition_passes_a_single_byte_boolean():
@@ -147,16 +255,22 @@ def fake_windows(monkeypatch):
     monkeypatch.setattr(
         store, "_windows_write", lambda path, raw: path.write_bytes(raw)
     )
-    # Model DPAPI expansion and integrity without depending on a Windows DLL.
-    prefix = bytes(512)
 
-    def crypt(raw, *, decrypt):
+    # Model DPAPI expansion and integrity without depending on a Windows DLL.
+    def crypt(raw, *, decrypt, machine):
+        prefix = bytes([machine]) * 512
         if decrypt:
-            if not raw.startswith(prefix):
-                raise store.StorageError("corrupt")
-            raw = raw[len(prefix) :]
+            if not raw.startswith(prefix) or len(raw) < len(prefix) + 32:
+                return None
+            digest, raw = raw[len(prefix) : len(prefix) + 32], raw[len(prefix) + 32 :]
+            if digest != hashlib.sha256(raw).digest():
+                return None
         transformed = bytes(byte ^ 0x25 for byte in raw)
-        return transformed if decrypt else prefix + transformed
+        return (
+            transformed
+            if decrypt
+            else prefix + hashlib.sha256(transformed).digest() + transformed
+        )
 
     dpapi = Mock(side_effect=crypt)
     monkeypatch.setattr(store, "_dpapi", dpapi)
@@ -177,6 +291,10 @@ def test_windows_routes_through_dpapi_with_separate_size_caps(tmp_path, fake_win
         False,
         True,
     ]
+    assert [call.kwargs["machine"] for call in fake_windows.call_args_list] == [
+        False,
+        False,
+    ]
     before = path.read_bytes()
     with pytest.raises(store.StorageError, match="^corrupt$"):
         store.write_secret_json(path, {"secret": payload["secret"] + "x"})
@@ -185,6 +303,92 @@ def test_windows_routes_through_dpapi_with_separate_size_caps(tmp_path, fake_win
     fake_windows.return_value = b" " * (store._MAX_PAYLOAD + 1)
     with pytest.raises(store.StorageError, match="^corrupt$"):
         store.read_secret_json(path)
+
+
+def test_windows_falls_back_to_machine_scope_and_records_it(tmp_path, fake_windows):
+    path = tmp_path / "install.json"
+    original = fake_windows.side_effect
+    fake_windows.side_effect = lambda raw, *, decrypt, machine: (
+        original(raw, decrypt=decrypt, machine=machine) if decrypt or machine else None
+    )
+    assert store.write_secret_json(path, {"ok": True}) is None
+    assert json.loads(path.read_bytes())["alg"] == store._MACHINE_ALG
+    assert store.read_secret_json(path) == {"ok": True}
+    assert [call.kwargs for call in fake_windows.call_args_list] == [
+        {"decrypt": False, "machine": False},
+        {"decrypt": False, "machine": True},
+        {"decrypt": True, "machine": True},
+    ]
+
+
+def test_windows_reports_unsupported_if_both_protection_scopes_fail(
+    tmp_path, fake_windows
+):
+    path = tmp_path / "install.json"
+    store.write_secret_json(path, {"original": True})
+    before = path.read_bytes()
+    fake_windows.reset_mock(side_effect=True, return_value=True)
+    fake_windows.return_value = None
+    with pytest.raises(store.StorageError, match="^unsupported$"):
+        store.write_secret_json(path, {"original": False})
+    assert path.read_bytes() == before
+    assert [call.kwargs for call in fake_windows.call_args_list] == [
+        {"decrypt": False, "machine": False},
+        {"decrypt": False, "machine": True},
+    ]
+
+
+@pytest.mark.parametrize("machine", [False, True])
+def test_windows_tries_other_scope_then_rejects_tampering(
+    tmp_path, fake_windows, machine
+):
+    path = tmp_path / "install.json"
+    blob = fake_windows(b'{"ok":true}', decrypt=False, machine=machine)
+    envelope = {
+        "v": 1,
+        "alg": store._ALG if machine else store._MACHINE_ALG,
+        "data": base64.b64encode(blob).decode("ascii"),
+    }
+    path.write_text(json.dumps(envelope))
+    attempts = [
+        {"decrypt": True, "machine": not machine},
+        {"decrypt": True, "machine": machine},
+    ]
+    fake_windows.reset_mock()
+    assert store.read_secret_json(path) == {"ok": True}
+    assert [call.kwargs for call in fake_windows.call_args_list] == attempts
+    envelope["data"] = base64.b64encode(blob[:-1] + bytes([blob[-1] ^ 1])).decode(
+        "ascii"
+    )
+    path.write_text(json.dumps(envelope))
+    fake_windows.reset_mock()
+    with pytest.raises(store.StorageError, match="^corrupt$"):
+        store.read_secret_json(path)
+    assert [call.kwargs for call in fake_windows.call_args_list] == attempts
+
+
+@pytest.mark.parametrize(
+    ("decrypt", "machine", "flags"),
+    [(False, False, 1), (False, True, 5), (True, False, 1), (True, True, 1)],
+)
+def test_dpapi_native_flags_and_optional_context(monkeypatch, decrypt, machine, flags):
+    def crypt(
+        _source, _description, context, _reserved, _prompt, actual_flags, _target
+    ):
+        assert actual_flags == flags
+        if machine:
+            assert ctypes.cast(context, ctypes.POINTER(store._Blob)).contents.size > 0
+        else:
+            assert context is None
+        return 0  # Win32 BOOL failure, regardless of the last-error value.
+
+    native = Mock(side_effect=crypt)
+    monkeypatch.setattr(store, "_dpapi_functions", lambda: (native, native))
+    monkeypatch.setattr(
+        store, "_windows_library", lambda _: SimpleNamespace(LocalFree=Mock())
+    )
+    assert store._dpapi(b"payload", decrypt=decrypt, machine=machine) is None
+    native.assert_called_once()
 
 
 def test_windows_never_accepts_plaintext_or_malformed_envelope(tmp_path, fake_windows):
@@ -202,6 +406,11 @@ def test_windows_never_accepts_plaintext_or_malformed_envelope(tmp_path, fake_wi
         path.write_text(json.dumps({"v": version, "alg": algorithm, "data": data}))
         with pytest.raises(store.StorageError, match="^corrupt$"):
             store.read_secret_json(path)
+    path.write_text(
+        json.dumps({"v": 1, "alg": store._MACHINE_ALG, "data": "YQ==", "extra": True})
+    )
+    with pytest.raises(store.StorageError, match="^corrupt$"):
+        store.read_secret_json(path)
     fake_windows.assert_not_called()
 
 

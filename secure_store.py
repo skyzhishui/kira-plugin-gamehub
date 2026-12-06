@@ -18,6 +18,10 @@ _MAX_BLOB = 16 * 1024
 _MAX_ENVELOPE = 4 * ((_MAX_BLOB + 2) // 3) + 128
 _MAX_ADVISORY = 65536
 _ALG = "dpapi:user:v1"
+_MACHINE_ALG = "dpapi:machine:v1"
+_UI_FORBIDDEN = 0x01
+_LOCAL_MACHINE = 0x04
+_MACHINE_CONTEXT = b"GameHub secure store: dpapi:machine:v1"
 REASON_TEXT = {
     "unsupported": "当前系统缺少安全存储支持；Windows 请确认运行账户可使用 DPAPI。",
     "owner_mismatch": "请让插件以匹配的账户或容器 UID 运行，或让管理员修正挂载目录和文件的属主。",
@@ -264,17 +268,30 @@ def _dpapi_functions():
         raise StorageError("unsupported") from None
 
 
-def _dpapi(raw: bytes, *, decrypt: bool) -> bytes:
+def _dpapi(raw: bytes, *, decrypt: bool, machine: bool) -> bytes | None:
     functions = _dpapi_functions()
     free = _bind(_windows_library("kernel32.dll"), "LocalFree", C.c_void_p, C.c_void_p)
     buffer = C.create_string_buffer(raw)
     source, target = _Blob(len(raw), C.addressof(buffer)), _Blob()
+    # CryptUnprotectData selects the native scope from the blob, not a flag.
+    # Optional context makes the two envelope variants distinct on read; it
+    # is public, not a key. Keep the original user format without context.
+    context_buffer = C.create_string_buffer(_MACHINE_CONTEXT) if machine else None
+    context = (
+        _Blob(len(_MACHINE_CONTEXT), C.addressof(context_buffer)) if machine else None
+    )
+    flags = _UI_FORBIDDEN | (_LOCAL_MACHINE if machine and not decrypt else 0)
     try:
-        # UI_FORBIDDEN only: never set LOCAL_MACHINE, and never prompt a service.
         if not functions[decrypt](
-            C.byref(source), None, None, None, None, 1, C.byref(target)
+            C.byref(source),
+            None,
+            C.byref(context) if context is not None else None,
+            None,
+            None,
+            flags,
+            C.byref(target),
         ):
-            raise StorageError("corrupt" if decrypt else "permissions")
+            return None
         if not target.data or not 0 < target.size <= (
             _MAX_PAYLOAD if decrypt else _MAX_BLOB
         ):
@@ -476,7 +493,7 @@ class _WindowsFiles:
                 self._check_type(handle, directory=True)
             yield handle
 
-    def _user_sid(self):
+    def _token_sid(self, info_class=1):  # TokenUser by default.
         ptr, dword = C.c_void_p, C.c_uint32
         token, length = ptr(), dword()
         process = _bind(self.kernel, "GetCurrentProcess", ptr)()
@@ -495,13 +512,11 @@ class _WindowsFiles:
         )
         buffer = C.create_string_buffer(
             256
-        )  # TOKEN_USER contains one SID (maximum 68 bytes).
+        )  # TOKEN_USER and TOKEN_OWNER both start with a pointer to one SID.
         if not get_token(process, 8, C.byref(token)):  # TOKEN_QUERY
             raise C.WinError()
         try:
-            if not get_info(
-                token, 1, buffer, len(buffer), C.byref(length)
-            ):  # TokenUser
+            if not get_info(token, info_class, buffer, len(buffer), C.byref(length)):
                 raise C.WinError()
             return buffer, C.cast(buffer, C.POINTER(ptr))[0]
         finally:
@@ -510,7 +525,7 @@ class _WindowsFiles:
     @contextmanager
     def _private_descriptor(self):
         ptr, dword = C.c_void_p, C.c_uint32
-        _buffer, sid = self._user_sid()
+        _buffer, sid = self._token_sid()
         sid_text, descriptor = C.c_wchar_p(), ptr()
         sid_string = _bind(
             self.security,
@@ -546,7 +561,7 @@ class _WindowsFiles:
 
     def _check_owner(self, handle, *, private=False):
         ptr, dword = C.c_void_p, C.c_uint32
-        _buffer, sid = self._user_sid()
+        _buffer, sid = self._token_sid()
         owner, acl, descriptor = ptr(), ptr(), ptr()
         get_security = _bind(
             self.security,
@@ -571,8 +586,14 @@ class _WindowsFiles:
             raise C.WinError(error)
         try:
             equal_sid = _bind(self.security, "EqualSid", C.c_int, ptr, ptr)
-            if not owner.value or not equal_sid(owner, sid):
+            if not owner.value:
                 raise StorageError("owner_mismatch")
+            if not equal_sid(owner, sid):
+                # Windows assigns the token owner by default. An Administrators-
+                # owned file can be exactly what this process would have created.
+                _owner_buffer, token_owner = self._token_sid(4)  # TokenOwner
+                if not equal_sid(owner, token_owner):
+                    raise StorageError("owner_mismatch")
             if not private:
                 return
             # Verify the protected, single-user DACL. DPAPI alone doesn't
@@ -662,7 +683,8 @@ class _WindowsFiles:
             )
             stack.callback(self._close, handle)
             self._check_type(handle)
-            self._check_owner(handle)
+            if not secret:
+                self._check_owner(handle)
             raw, transferred = C.create_string_buffer(limit + 1), C.c_uint32()
             read = _bind(
                 self.kernel,
@@ -680,8 +702,13 @@ class _WindowsFiles:
             if secret:
                 # Only inspect a legacy file for format discrimination; never
                 # trust a DPAPI envelope without also validating its DACL.
-                parsed = _json_dict(result, limit)
+                try:
+                    parsed = _json_dict(result, limit)
+                except StorageError:
+                    self._check_owner(handle)
+                    raise
                 if "alg" not in parsed:
+                    self._check_owner(handle)
                     raise StorageError("legacy_plaintext")
                 self._check_owner(handle, private=True)
             return result
@@ -825,7 +852,7 @@ def _read(path: Path, *, secret: bool) -> dict | None:
                 result.keys() != {"v", "alg", "data"}
                 or type(result["v"]) is not int
                 or result["v"] != 1
-                or result["alg"] != _ALG
+                or result["alg"] not in (_ALG, _MACHINE_ALG)
                 or not isinstance(result["data"], str)
             ):
                 raise StorageError("corrupt")
@@ -835,7 +862,13 @@ def _read(path: Path, *, secret: bool) -> dict | None:
                 raise StorageError("corrupt") from None
             if not 0 < len(blob) <= _MAX_BLOB:
                 raise StorageError("corrupt")
-            result = _json_dict(_dpapi(blob, decrypt=True), _MAX_PAYLOAD)
+            machine = result["alg"] == _MACHINE_ALG
+            plaintext = _dpapi(blob, decrypt=True, machine=machine)
+            if plaintext is None:
+                plaintext = _dpapi(blob, decrypt=True, machine=not machine)
+            if plaintext is None:
+                raise StorageError("corrupt")
+            result = _json_dict(plaintext, _MAX_PAYLOAD)
         return result
     except FileNotFoundError:
         return None
@@ -849,11 +882,20 @@ def _write(path: Path, payload: dict, *, secret: bool) -> None:
         windows = platform_capability() == "windows"
         raw = _json_bytes(payload, _MAX_PAYLOAD if secret else _MAX_ADVISORY)
         if windows and secret:
-            blob = _dpapi(raw, decrypt=False)
+            alg = _ALG
+            blob = _dpapi(raw, decrypt=False, machine=False)
+            if blob is None:
+                # Prefer user scope. Any local principal who can read a
+                # machine-scope blob can decrypt it, so the verified private
+                # single-user file DACL is the primary access control.
+                alg = _MACHINE_ALG
+                blob = _dpapi(raw, decrypt=False, machine=True)
+            if blob is None:
+                raise StorageError("unsupported")
             if not 0 < len(blob) <= _MAX_BLOB:
                 raise StorageError("corrupt")
             raw = _json_bytes(
-                {"v": 1, "alg": _ALG, "data": base64.b64encode(blob).decode("ascii")},
+                {"v": 1, "alg": alg, "data": base64.b64encode(blob).decode("ascii")},
                 _MAX_ENVELOPE,
             )
         (_windows_write if windows else _posix_write)(path, raw)
