@@ -482,17 +482,25 @@ export function createChatPanel({
     scroller.scrollTop = anchor.top;
   }
 
-  function messageRow(m, { fresh = false } = {}) {
-    const mine = m.mine ?? (!spectatorMode() && m.role === "player");
-    const row = el("div", `chat-win-msg ${mine ? "mine" : "theirs"}${fresh ? " is-new" : ""}`);
-    row.dataset.msgId = String(m.id == null ? "" : m.id);
-    const main = el("div", "chat-win-msg-main");
+  function messageMine(m) {
+    return m.mine ?? (!spectatorMode() && m.role === "player");
+  }
+
+  function messageMeta(m, mine) {
     const meta = el("div", "chat-win-meta");
     const who = m.sender || (mine ? CHAT_TEXT.me : String(getAgentName() || CHAT_TEXT.agent));
     meta.appendChild(el("span", "chat-win-who", who));
     const t = chatClock(m.ts);
     if (t) meta.appendChild(el("span", "chat-win-time", t));
-    main.appendChild(meta);
+    return meta;
+  }
+
+  function messageRow(m, { fresh = false } = {}) {
+    const mine = messageMine(m);
+    const row = el("div", `chat-win-msg ${mine ? "mine" : "theirs"}${fresh ? " is-new" : ""}`);
+    row.dataset.msgId = String(m.id == null ? "" : m.id);
+    const main = el("div", "chat-win-msg-main");
+    main.appendChild(messageMeta(m, mine));
     if (m.quote) {
       const quote = el("blockquote", "chat-win-quote");
       if (m.quote.missing === true) quote.classList.add("is-orphan");
@@ -578,7 +586,8 @@ export function createChatPanel({
 
   /** 追加一批消息（GET 回填 / POST 回包 / WS 帧共用）。backfill 不累计未读。 */
   function ingest(incoming, { backfill = false } = {}) {
-    const previousLength = list.length;
+    const previous = list;
+    const previousLength = previous.length;
     const merged = mergeMessages(list, incoming, mediaKit.normalize, { sort: !ordered });
     const added = merged.added.length;
     // mergeMessages bounds the window at CHAT_KEEP_MAX and trims the oldest rows.
@@ -587,15 +596,15 @@ export function createChatPanel({
     if (ordered) historyBoundary = Math.max(0, historyBoundary - (list.length + added - merged.list.length));
     list = merged.list;
     // 回填按「列表顺序」而不是服务端到达顺序渲染（契约是 ts 正序，但这里不信任）
-    if (backfill) {
+    if (backfill && added) {
       renderList();
       renderJump();
       if (!collapsed) scrollToLatest();
       return added;
     }
-    if (added) {
+    if (added || (list.length && list.some((m, i) => m !== previous[i]))) {
       // ordered 模式：历史窗口保持原序，只把实时尾按权威 ID 排一次序。
-      if (orderKey && list.length > historyBoundary + 1) {
+      if (added && orderKey && list.length > historyBoundary + 1) {
         const head = list.slice(0, historyBoundary);
         const tail = list.slice(historyBoundary);
         const before = tail.map((m) => m.id).join("\u0000");
@@ -621,14 +630,39 @@ export function createChatPanel({
       if (!canUpdateInPlace) {
         renderList();
       } else {
-        // Removing head rows shifts everything up. Capture the first visible
-        // message, then put it back at the same screen offset after the trim +
-        // append; do not rely on the browser's overflow anchoring.
-        const anchor = trimmed > 0 && !nearBottom ? captureVisibleAnchor() : null;
+        const corrections = [];
+        for (let i = 0; i < retained; i += 1) {
+          const old = previous[i + trimmed];
+          const message = list[i];
+          if (old === message) continue;
+          const mine = messageMine(message);
+          const replace = old.text !== message.text
+            || (old.quote !== message.quote && JSON.stringify(old.quote) !== JSON.stringify(message.quote))
+            || (old.media !== message.media && JSON.stringify(old.media) !== JSON.stringify(message.media));
+          if (replace || mine !== messageMine(old) || old.sender !== message.sender || old.ts !== message.ts) {
+            corrections.push({ i, message, mine, replace });
+          }
+        }
+        // Corrections and trimming can shift rows above the reader's anchor.
+        const anchor = !nearBottom && (trimmed || corrections.length) ? captureVisibleAnchor() : null;
         for (let i = 0; i < trimmed; i += 1) rows[0].remove();
-        list.slice(retained).forEach((m) => scroller.appendChild(messageRow(m, { fresh: true })));
+        for (const { i, message, mine, replace } of corrections) {
+          const row = rows[i];
+          if (replace) row.replaceWith(messageRow(message));
+          else {
+            // A metadata correction must not detach an active audio or video node.
+            row.classList.toggle("mine", mine);
+            row.classList.toggle("theirs", !mine);
+            row.children[0].children[0].replaceWith(messageMeta(message, mine));
+          }
+        }
+        for (let i = retained; i < list.length; i += 1) {
+          scroller.appendChild(messageRow(list[i], { fresh: true }));
+        }
         if (anchor) restoreVisibleAnchor(anchor);
       }
+    }
+    if (added) {
       unread = nextUnread({ unread, collapsed, addedCount: added, nearBottom });
       renderBadge();
       renderJump();
@@ -832,11 +866,8 @@ export function createChatPanel({
     }]) > 0;
   }
 
-  /** WS 重连后补拉（onLive 钩子）：只在新行真正到达时重绘，不打断滚动/未读。
-   * 与 load() 的区别：失败静默（下一次建连再试），不渲染加载失败提示。
-   * Refill goes through ingest(backfill) rather than bare renderList: a reconnect can
-   * deliver several rows at once, and repainting the table directly would skip the
-   * unread counter and the "jump to latest" button updates. */
+  /** Reconnect backfill merges missed rows and corrections without counting unread.
+   * Unlike load(), it fails silently so the next reconnect can retry. */
   async function refresh() {
     if (destroyed) return;
     try {
@@ -858,8 +889,8 @@ export function createChatPanel({
     }
   }
 
-  /** 页面把权威帧里的消息喂进来（在线房间轮询用）：只追加新行，
-   * 不重绘整表、不动阅读位置与未读。返回真正新增的条数。 */
+  /** Merge authoritative room messages, including corrections to existing rows.
+   * Only newly added rows count toward unread and the return value. */
   function sync(rows) {
     if (destroyed) return 0;
     return ingest(Array.isArray(rows) ? rows : [], { backfill: false });

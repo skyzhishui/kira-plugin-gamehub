@@ -147,6 +147,12 @@ class FakeEl {
     }
     this.parentElement = null;
   }
+  replaceWith(node) {
+    const parent = this.parentElement;
+    parent.children[parent.children.indexOf(this)] = node;
+    node.parentElement = parent;
+    this.parentElement = null;
+  }
 }
 
 function walk(node, out = []) {
@@ -396,7 +402,7 @@ test("i18n：对局聊天新增错误码都有 zh/en 且双语不同", () => {
 
 /* ---------------- 面板接线（假 DOM + 假 fetch） ---------------- */
 
-function mountPanel({ panelHost, chipHost, storage, handler, getAgentName } = {}) {
+function mountPanel({ panelHost, chipHost, storage, handler, getAgentName, ...panelOptions } = {}) {
   const dom = installDom();
   const net = installFetch(handler);
   const panel = createChatPanel({
@@ -405,6 +411,7 @@ function mountPanel({ panelHost, chipHost, storage, handler, getAgentName } = {}
     getAgentName,
     storage: storage || memoryStorage(),
     now: () => 1_700_000_010_000,
+    ...panelOptions,
   });
   panel.mount();
   return {
@@ -599,6 +606,75 @@ test("spectator panel aligns only its own rows and deduplicates POST, live and r
   }
 });
 
+test("room sync renders same-ID ACK sender and time corrections without remounting media", async () => {
+  const host = new FakeEl("div");
+  const ts = 1_700_000_000_000;
+  const voice = { kind: "voice", ref: "recording" };
+  const ack = { ...msg("2", ts + 60_000, "player", "Player", "Hello"), media: [voice], mine: true };
+  const history = msg("1", ts, "player", "Other", "Earlier");
+  let mediaMounts = 0;
+  const env = mountPanel({
+    panelHost: host,
+    ordered: true,
+    orderKey: (m) => m.id,
+    handler: (call) => call.method === "POST"
+      ? ok({ message: ack }) : ok({ enabled: true, messages: [history] }),
+    media: {
+      normalize: (raw) => raw?.map((item) => ({ ...item })) || [],
+      mount() { mediaMounts += 1; return new FakeEl("audio"); },
+    },
+  });
+  try {
+    await env.panel.load();
+    const input = byClass(host, "chat-win-text")[0];
+    input.value = ack.text;
+    byClass(host, "chat-win-input")[0].dispatch("submit");
+    await flush();
+    const [earlierRow, ackRow] = byClass(host, "chat-win-msg");
+    const audio = walk(ackRow).find((node) => node.tagName === "AUDIO");
+    assert.equal(byClass(ackRow, "chat-win-who")[0].textContent, "Player");
+    assert.equal(byClass(ackRow, "chat-win-time")[0].textContent, chatClock(ack.ts));
+    const scroller = byClass(host, "chat-win-list")[0];
+    scroller.scrollHeight = 80;
+    scroller.clientHeight = 20;
+    scroller.scrollTop = 5;
+    scroller.dispatch("scroll");
+    input.focus();
+    input.value = "Unsent draft";
+
+    const corrected = { ...ack, sender: "Authority Name", ts: ts + 120_000 };
+    assert.equal(env.panel.sync([corrected]), 0);
+    assert.equal(env.panel.state().list[1].sender, "Authority Name");
+    assert.deepEqual([
+      byClass(ackRow, "chat-win-who")[0].textContent,
+      byClass(ackRow, "chat-win-time")[0].textContent,
+    ], ["Authority Name", chatClock(corrected.ts)]);
+    assert.equal(env.panel.state().unread, 0);
+
+    const meta = byClass(ackRow, "chat-win-meta")[0];
+    assert.equal(env.panel.sync([history, corrected]), 0);
+    assert.equal(byClass(ackRow, "chat-win-meta")[0], meta, "identical polls leave the DOM untouched");
+
+    const mixed = { ...corrected, sender: "Final Name", ts: ts + 180_000 };
+    assert.equal(env.panel.sync([mixed, msg("3", ts + 240_000, "player", "Other", "New")]), 1);
+    const rows = byClass(host, "chat-win-msg");
+    assert.deepEqual(rows.map((row) => row.dataset.msgId), ["1", "2", "3"]);
+    assert.equal(rows[0], earlierRow);
+    assert.equal(rows[1], ackRow);
+    assert.equal(byClass(ackRow, "chat-win-who")[0].textContent, "Final Name");
+    assert.equal(byClass(ackRow, "chat-win-time")[0].textContent, chatClock(mixed.ts));
+    assert.equal(walk(ackRow).find((node) => node.tagName === "AUDIO"), audio);
+    assert.equal(mediaMounts, 1);
+    assert.equal(scroller.scrollTop, 5);
+    assert.equal(byClass(host, "chat-win-text")[0], input);
+    assert.equal(input.focused, 1);
+    assert.equal(input.value, "Unsent draft");
+    assert.equal(env.panel.state().unread, 1);
+  } finally {
+    env.restore();
+  }
+});
+
 test("面板：WS agent_message → agent 行，sender 用宿主主 agent 名，同文 2s 内去重", async () => {
   const host = new FakeEl("div");
   const env = mountPanel({
@@ -723,15 +799,15 @@ test("面板：refresh 无新行不重绘；请求失败静默（不打扰用户
   });
   try {
     await env.panel.load();
-    const rowsBefore = byClass(host, "chat-win-msg").length;
+    const [existing] = byClass(host, "chat-win-msg");
     assert.equal((await env.panel.refresh()).serverNowMs, undefined, "old backends provide no replay clock");
-    assert.equal(byClass(host, "chat-win-msg").length, rowsBefore, "无新行不重绘");
+    assert.equal(byClass(host, "chat-win-msg")[0], existing, "无新行不重绘");
     messages = [...messages, msg("8", 1_700_000_002_000, "agent", "汐祈", "下一手 B6")];
     await env.panel.refresh();
-    assert.equal(byClass(host, "chat-win-msg").length, rowsBefore + 1, "新行照常追加");
+    assert.equal(byClass(host, "chat-win-msg").length, 2, "新行照常追加");
     shouldFail = true;
     await env.panel.refresh();
-    assert.equal(byClass(host, "chat-win-msg").length, rowsBefore + 1, "失败保持原状");
+    assert.equal(byClass(host, "chat-win-msg").length, 2, "失败保持原状");
     assert.equal(env.panel.state().hintError, "", "补拉失败静默，不渲染失败提示");
   } finally {
     env.restore();

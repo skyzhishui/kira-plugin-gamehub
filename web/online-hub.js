@@ -23,7 +23,7 @@ import { GAME_NAMES } from "./shared/matches.js?v=k18";
 import { confettiBurst } from "./shared/confetti.js";
 // 在线房间与本地对局页共用同一套渲染核心与聊天面板。
 import { createMatchRender, delegateWord, turnVerb } from "./shared/match-render.js?v=k24";
-import { createChatPanel } from "./chat-panel.js?v=k26";
+import { createChatPanel } from "./chat-panel.js?v=k27";
 import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
 import {
   chatLineMessage,
@@ -3357,7 +3357,7 @@ function updateRoomShell(shell, room, ctx) {
     // arriving changes the room UI key but not the board; skip the redundant update.
     const boardKey = JSON.stringify([
       match.kind, match.view, match.me, room.status, ONLINE.moveBusy, shell.watch, room.agentDriving,
-      match.kind === "aeroplane" ? match.seats.map((seat) => seat.name) : null,
+      match.seats.map((seat) => seat.name),
     ]);
     if (boardKey === shell.boardKey) {
       // No visual board change.

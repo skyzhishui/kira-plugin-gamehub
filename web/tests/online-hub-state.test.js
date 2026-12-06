@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { chatClock } from "../chat-panel.js";
 import { playerName } from "../games/aeroplane/logic.js";
 import { normalizeRoom } from "../shared/online.js";
 
@@ -621,6 +622,48 @@ test("aeroplane board gets the renamed seat even when the game view is identical
   assert.deepEqual(names, ["Opponent", "New Name"]);
 });
 
+for (const [kind, nameClass, chipClass, view] of [
+  ["uno", ".uno-me-name", ".uno-player", { you: 0, current: 1, phase: "play", players: 2, hand: [] }],
+  ["doudizhu", ".dz-me-name", ".dz-role-chip", { you: 0, turn: 1, landlord: 0, phase: "play", hand: [] }],
+]) {
+  test(`${kind} table shows a rename from a room poll and keeps its nodes on an unchanged poll`, async (t) => {
+    const { ONLINE, loadOnline, fetch, nodes } = await setup(t);
+    mountOnlineSlots(nodes, ...hallSlots);
+    const state = roomState("playing", 3, 5);
+    const person = { identity_id: "id_me", kind: "human", display: "Original" };
+    Object.assign(state.room, { kind, viewer_role: "player", seat: 0,
+      chairs: [{ seat: 0, occupied: true, profile: person }] });
+    const poll = async () => {
+      fetch.mock.mockImplementationOnce(async () => reply(state));
+      await loadOnline();
+    };
+    await poll();
+    const { renderer, boardShell } = ONLINE.roomShell;
+    const board = renderer.board;
+    let update;
+    const renderBoard = t.mock.method(renderer, "board", (match) => (update = board(match)));
+    state.room.view = view;
+    await poll();
+    await update;
+    const name = boardShell.querySelector(nameClass);
+    assert.equal(name?.textContent, "Original", "the real table controller mounted");
+    assert.ok(boardShell.querySelector(chipClass));
+
+    person.display = "Renamed";
+    await poll();
+    await update;
+    assert.equal(boardShell.querySelector(nameClass), name);
+    assert.equal(name.textContent, "Renamed");
+    const chip = boardShell.querySelector(chipClass);
+    assert.match(chip.textContent, /Renamed/);
+    const calls = renderBoard.mock.callCount();
+    await poll();
+    assert.equal(renderBoard.mock.callCount(), calls);
+    assert.equal(boardShell.querySelector(chipClass), chip);
+    assert.equal(ONLINE.roomShell.boardShell, boardShell);
+  });
+}
+
 test("automatic room polls update turns while the chat composer stays focused, including after Enter", async (t) => {
   const { ONLINE, loadOnline, fetch, nodes, timers } = await setup(t);
   nodes["panel-online"] = document.createElement("div");
@@ -858,6 +901,9 @@ for (const existing of [false, true]) {
   test(`room polling ${existing ? "corrects the same-ID ACK row" : "restores a missing message with its sender"}`, async (t) => {
     const { ONLINE, loadOnline, fetch, nodes } = await setup(t, { roomChatStoreOnly: true });
     mountOnlineSlots(nodes, ...hallSlots);
+    const ackTime = 1764000900000;
+    const authorityTime = 1764000000100;
+    t.mock.method(Date, "now", () => ackTime);
     const state = { ...roomState("waiting", 3, 5), ...activeProfile("Player") };
     state.room.viewer_role = "player";
     const msgId = "m-1764000000000-00000001-abcd";
@@ -867,6 +913,7 @@ for (const existing of [false, true]) {
     };
     await poll();
     const panel = ONLINE.roomShell.chat;
+    const field = (cls) => panel.root.querySelector(`.chat-win-${cls}`)?.textContent;
     await new Promise((resolve) => setImmediate(resolve));
     if (existing) {
       fetch.mock.mockImplementationOnce(async () => reply({ applied: true, msg_id: msgId }));
@@ -874,14 +921,18 @@ for (const existing of [false, true]) {
       panel.root.querySelector(".chat-win-input").fire("submit", { preventDefault() {} });
       await new Promise((resolve) => setImmediate(resolve));
       assert.equal(panel.state().list[0].sender, "Player");
+      assert.equal(field("who"), "Player");
+      assert.equal(field("time"), chatClock(ackTime));
     }
-    state.room.chat = [{ msg_id: msgId, text: "Hello", ts: 1764000000100,
+    state.room.chat = [{ msg_id: msgId, text: "Hello", ts: authorityTime,
       role: "player", sender: { identity_id: existing ? "id_Player" : "id_other", display: "Authority Name" } }];
     await poll();
     assert.equal(ONLINE.roomShell.chat, panel);
     assert.deepEqual(panel.state().list.map(({ id, sender, ts }) => [id, sender, ts]), [
-      [`msg:${msgId}`, "Authority Name", 1764000000100],
+      [`msg:${msgId}`, "Authority Name", authorityTime],
     ]);
+    assert.equal(field("who"), "Authority Name");
+    assert.equal(field("time"), chatClock(authorityTime));
     await poll();
     assert.equal(panel.state().list.length, 1, "the next identical snapshot does not duplicate the row");
   });
