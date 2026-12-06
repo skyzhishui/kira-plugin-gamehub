@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { chatClock } from "../chat-panel.js";
+import { playerName } from "../games/aeroplane/logic.js";
 import { normalizeRoom } from "../shared/online.js";
 
 const hubUrl = new URL("../online-hub.js", import.meta.url);
@@ -14,18 +16,19 @@ const snapshot = (version, seq, rooms = [room]) => ({
 });
 const reply = (data) => ({ ok: true, json: async () => ({ ok: true, data }) });
 
-async function setup(t, { roomChat = false } = {}) {
+async function setup(t, { roomChat = false, roomChatStoreOnly = false } = {}) {
   const card = { dataset: {}, classList: { remove() {}, toggle() {} } };
   const panel = { classList: { contains: () => true, toggle() {} } };
   const element = (tag) => {
     const listeners = new Map();
     const classes = new Set();
-    const node = { children: [], dataset: {}, style: {}, attributes: {}, _text: "",
+    const node = { tagName: tag?.toUpperCase(), children: [], dataset: {}, style: {}, attributes: {}, _text: "",
       setAttribute(name, value) { this.attributes[name] = String(value); },
       getAttribute(name) { return this.attributes[name] ?? null; },
       hasAttribute(name) { return this.attributes[name] != null; },
       removeAttribute(name) { delete this.attributes[name]; },
       focus() { globalThis.document.activeElement = this; },
+      select() {},
       classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c),
         contains: (c) => classes.has(c), toggle: (c, on = !classes.has(c)) => (on ? classes.add(c) : classes.delete(c)) },
       getBoundingClientRect: () => ({ width: 0, height: 0 }),
@@ -33,13 +36,26 @@ async function setup(t, { roomChat = false } = {}) {
         // 只认房间重绘用到的两个选择器，其余交给用例自挂
         if (selector === ".online-chat") return this.children.find((n) => n.className === "online-chat") ?? null;
         if (selector === ".online-compose input") return this.children.find((n) => n.className === "online-compose")?.querySelector("input") ?? null;
-        return this.ownerQuery?.(selector) ?? null;
+        return this.ownerQuery?.(selector) ?? this.querySelectorAll(selector)[0] ?? null;
       },
+      querySelectorAll(selector) {
+        if (!/^(\.[\w-]+)+$/.test(selector)) return [];
+        const required = selector.slice(1).split(".");
+        return this.children.flatMap((child) => [
+          ...(required.every((cls) => child.className?.split(/\s+/).includes(cls)) ? [child] : []),
+          ...(child.querySelectorAll?.(selector) ?? []),
+        ]);
+      },
+      contains(child) { return this === child || this.children.some((node) => node.contains?.(child)); },
       get isConnected() { return this.parent === globalThis.document?.body; },
+      get parentNode() { return this.parent ?? null; },
+      get childNodes() { return this.children; },
       get firstElementChild() { return this.children[0]; },
       get firstChild() { return this.children[0] ?? null; },
       remove() { if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; },
-      appendChild(n) { n.parent = this; this.children.push(n); },
+      removeChild(n) { n.remove(); },
+      replaceWith(n) { this.parent?.insertBefore(n, this); this.remove(); },
+      appendChild(n) { n.remove?.(); n.parent = this; this.children.push(n); },
       prepend(n) { n.parent = this; this.children.unshift(n); },
       insertBefore(n, ref) { n.parent = this; this.children.splice(Math.max(0, this.children.indexOf(ref)), 0, n); },
       addEventListener(type, fn) { listeners.set(type, fn); },
@@ -50,7 +66,8 @@ async function setup(t, { roomChat = false } = {}) {
       get: () => node._text + node.children.map((child) => child.textContent || "").join(""),
       set: (value) => {
         node._text = String(value == null ? "" : value);
-        if (node._text === "") node.children = [];
+        for (const child of node.children) child.parent = null;
+        node.children = [];
       },
     });
     if (tag === "input" || tag === "textarea") node.value = "";
@@ -96,10 +113,13 @@ async function setup(t, { roomChat = false } = {}) {
   t.mock.method(globalThis, "clearTimeout", (id) => timers.delete(id));
   const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Unexpected fetch"); });
   // Exercise the real controller without exposing its internals in the browser module.
-  const code = `${source}\nstartLobbyChatLink = () => {}; ${roomChat ? "" : "startRoomChatLink = () => {};"}\nexport { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, pickMention, closeChatMenu,
+  const roomLink = roomChat ? "" : roomChatStoreOnly
+    ? "startRoomChatLink = (_shell, room) => roomChatEntry(room.id);"
+    : "startRoomChatLink = () => {};";
+  const code = `${source}\nstartLobbyChatLink = () => {}; ${roomLink}\nexport { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, pickMention, closeChatMenu,
     joinPairedRoom, roomChatEnabled, agentSeated, ensureLobbyChatView,
     mentionFromRoster, openChatMenu, publishAgentAvatar, resignButton, renderRoom, roomSeatAvatar, stopRoomChatLink,
-    loadMoveHistory, ensureMoveLog, resetMoveLog, resultGlass, resetOnlineSession };\n// ${t.name}`;
+    loadMoveHistory, ensureMoveLog, resetMoveLog, resultGlass, resetOnlineSession, lobbyBlocksKey, avatarNode, roomLogKey };\n// ${t.name}`;
   const hub = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
   const toasts = () => document.body.children.find((node) => node.className === "toast-root")?.children ?? [];
   return { ...hub, fetch, nodes, timers, toasts };
@@ -451,6 +471,199 @@ const roomState = (status, version, seq) => ({
   room: { room_id: room, kind: "gomoku", status, version, seq, chat: [], seat: null, host_identity: "id_host" },
 });
 
+function mountOnlineSlots(nodes, ...ids) {
+  nodes["panel-online"] = document.createElement("div");
+  for (const id of ids) {
+    nodes[id] = document.createElement("div");
+    document.body.appendChild(nodes[id]);
+  }
+}
+
+const hallSlots = ["online-hall", "online-lobby", "online-room", "hall-title", "hall-count"];
+const activeProfile = (display) => ({
+  configured: true, connected: true,
+  profiles: { human: { identity_id: `id_${display}`, kind: "human", display } },
+});
+
+test("nickname save closes its own editor, but not one opened during its refresh in a new session", async (t) => {
+  const { nodes, fetch, loadOnline, forgetOnline } = await setup(t);
+  mountOnlineSlots(nodes, "online-profiles");
+  const slot = nodes["online-profiles"];
+  const load = async (data) => {
+    fetch.mock.mockImplementationOnce(async () => reply(data));
+    await loadOnline();
+  };
+  const edit = () => {
+    slot.firstChild.children.at(-1).fire("click");
+    return slot.querySelector(".online-name-input");
+  };
+  const save = () => slot.querySelector(".online-name-actions").firstChild.fire("click");
+  const nextFetch = (fn, offset = 0) => fetch.mock.mockImplementationOnce(fn, fetch.mock.callCount() + offset);
+  const original = activeProfile("Original");
+  await load(original);
+  edit();
+  nextFetch(async () => reply({}));
+  nextFetch(async () => reply(original), 1);
+  await save();
+  assert.equal(slot.querySelector(".online-name-input"), null, "a same-session no-op save still closes");
+
+  edit().value = "Edited";
+  let finishRefresh;
+  nextFetch(async () => reply({}));
+  const refreshing = new Promise((resolve) => nextFetch((url) => new Promise((finish) => {
+    assert.match(String(url), /\/online$/);
+    finishRefresh = finish;
+    resolve();
+  }), 1));
+  const saving = save();
+  await refreshing;
+  const offline = { configured: false, connected: false };
+  nextFetch(async () => reply(offline));
+  nextFetch(async () => reply(offline), 1);
+  await forgetOnline();
+  await load(activeProfile("New"));
+  const input = edit();
+  input.value = "New session draft";
+  finishRefresh(reply(original));
+  await saving;
+  assert.equal(slot.querySelector(".online-name-input") === input, true);
+  assert.equal(input.value, "New session draft");
+});
+
+for (const [id, selector] of [["online-profiles", ".online-person"], ["online-agent-room", ".agent-panel"]]) {
+  test(`${id} preserves nodes on the first unchanged poll and restores an empty slot`, async (t) => {
+    const { nodes, fetch, loadOnline } = await setup(t);
+    mountOnlineSlots(nodes, id);
+    const slot = nodes[id];
+    const state = activeProfile("Player");
+    state.profiles.agent = { identity_id: "id_agent", kind: "agent", display: "Teammate" };
+    const poll = () => {
+      fetch.mock.mockImplementationOnce(async () => reply(state));
+      return loadOnline();
+    };
+    await poll();
+    const original = slot.querySelector(selector);
+    assert.ok(original);
+    const button = id === "online-profiles" ? original.children.at(-1) : original.querySelector(".online-create").firstChild;
+    button.focus();
+    await poll();
+    assert.equal(slot.querySelector(selector) === original, true, "an identical first poll must not remove the focused button");
+    assert.equal(slot.contains(button), true);
+    slot.textContent = "";
+    await poll();
+    assert.ok(slot.querySelector(selector));
+    assert.notEqual(slot.querySelector(selector), original);
+  });
+}
+
+test("expired avatar failures retry within unchanged profiles and roster without remounting other nodes", async (t) => {
+  const { nodes, fetch, loadOnline, ONLINE } = await setup(t);
+  mountOnlineSlots(nodes, "online-profiles", ...hallSlots);
+  let now = 1764000000000;
+  t.mock.method(Date, "now", () => now);
+  const state = activeProfile("Player");
+  const broken = { ...state.profiles.human, avatar_url: "https://test.invalid/broken.png" };
+  const good = { identity_id: "id_agent", kind: "agent", display: "AI", avatar_url: "https://test.invalid/good.png" };
+  state.profiles = { human: broken, agent: good };
+  state.lobby = { roster: [broken, good] };
+  const poll = () => {
+    fetch.mock.mockImplementationOnce(async () => reply(state));
+    return loadOnline();
+  };
+  await poll();
+  await poll();
+  const profiles = nodes["online-profiles"];
+  const roster = nodes["online-lobby"].querySelector(".roster-block");
+  const chat = ONLINE.lobbyChat.col;
+  const box = (root, cls) => root.querySelector(`.online-avatar.${cls}`);
+  const rows = [profiles, roster].map((root) => ({
+    broken: box(root, "is-human"), good: box(root, "is-agent"),
+  }));
+  for (const row of rows) {
+    row.goodImage = row.good.children.find((n) => n.tagName === "IMG");
+    row.goodImage.fire("load");
+    row.broken.children.find((n) => n.tagName === "IMG").fire("error");
+  }
+  now += 5 * 60 * 1000 - 1;
+  await poll();
+  for (const row of rows) assert.equal(row.broken.children.some((n) => n.tagName === "IMG"), false);
+  now += 1;
+  await poll();
+  for (const row of rows) {
+    assert.ok(row.broken.children.find((n) => n.tagName === "IMG"), "retry only the failed image after TTL");
+    assert.equal(row.good.firstChild, row.goodImage);
+  }
+  assert.equal(nodes["online-lobby"].querySelector(".roster-block"), roster);
+  assert.equal(chat.parentNode, nodes["online-lobby"]);
+  assert.equal(ONLINE.lobbyChat.col, chat);
+});
+
+test("aeroplane board gets the renamed seat even when the game view is identical", async (t) => {
+  const { ONLINE, renderRoom } = await setup(t);
+  const slot = document.createElement("div");
+  const initial = normalizeRoom({
+    ...roomState("playing", 3, 5).room, kind: "aeroplane", viewer_role: "player", seat: 0,
+    chairs: [
+      { seat: 0, occupied: true, profile: { identity_id: "id_me", kind: "human", display: "Me" } },
+      { seat: 1, occupied: true, profile: { identity_id: "id_opponent", kind: "human", display: "Opponent" } },
+    ],
+  });
+  ONLINE.data = { room: initial, writable: true, profiles: {} };
+  renderRoom(slot, initial);
+  const shell = ONLINE.roomShell;
+  const names = [];
+  t.mock.method(shell.renderer, "board", (match) => names.push(playerName(match, 1)));
+  const board = { ...initial, view: { you: 0 } };
+  renderRoom(slot, board);
+  const [mine, opponent] = board.seats;
+  const renamed = { ...board, seats: [mine, { ...opponent, person: { ...opponent.person, display: "New Name" } }] };
+  renderRoom(slot, renamed);
+  assert.equal(ONLINE.roomShell, shell);
+  assert.deepEqual(names, ["Opponent", "New Name"]);
+});
+
+for (const [kind, nameClass, chipClass, view] of [
+  ["uno", ".uno-me-name", ".uno-player", { you: 0, current: 1, phase: "play", players: 2, hand: [] }],
+  ["doudizhu", ".dz-me-name", ".dz-role-chip", { you: 0, turn: 1, landlord: 0, phase: "play", hand: [] }],
+]) {
+  test(`${kind} table shows a rename from a room poll and keeps its nodes on an unchanged poll`, async (t) => {
+    const { ONLINE, loadOnline, fetch, nodes } = await setup(t);
+    mountOnlineSlots(nodes, ...hallSlots);
+    const state = roomState("playing", 3, 5);
+    const person = { identity_id: "id_me", kind: "human", display: "Original" };
+    Object.assign(state.room, { kind, viewer_role: "player", seat: 0,
+      chairs: [{ seat: 0, occupied: true, profile: person }] });
+    const poll = async () => {
+      fetch.mock.mockImplementationOnce(async () => reply(state));
+      await loadOnline();
+    };
+    await poll();
+    const { renderer, boardShell } = ONLINE.roomShell;
+    const board = renderer.board;
+    let update;
+    const renderBoard = t.mock.method(renderer, "board", (match) => (update = board(match)));
+    state.room.view = view;
+    await poll();
+    await update;
+    const name = boardShell.querySelector(nameClass);
+    assert.equal(name?.textContent, "Original", "the real table controller mounted");
+    assert.ok(boardShell.querySelector(chipClass));
+
+    person.display = "Renamed";
+    await poll();
+    await update;
+    assert.equal(boardShell.querySelector(nameClass), name);
+    assert.equal(name.textContent, "Renamed");
+    const chip = boardShell.querySelector(chipClass);
+    assert.match(chip.textContent, /Renamed/);
+    const calls = renderBoard.mock.callCount();
+    await poll();
+    assert.equal(renderBoard.mock.callCount(), calls);
+    assert.equal(boardShell.querySelector(chipClass), chip);
+    assert.equal(ONLINE.roomShell.boardShell, boardShell);
+  });
+}
+
 test("automatic room polls update turns while the chat composer stays focused, including after Enter", async (t) => {
   const { ONLINE, loadOnline, fetch, nodes, timers } = await setup(t);
   nodes["panel-online"] = document.createElement("div");
@@ -683,6 +896,47 @@ test("GAME ROOM merges local history with a bounded live tail without appending 
   assert.deepEqual(messages().slice(-2), ["7", "echo 8"], "late ACK removes optimistic row without overriding the echo");
   assert.equal(fetch.mock.calls.length, fetchesBeforeAck, "ACK（无 rid）已带完整结果，不再额外 GET /online");
 });
+
+for (const existing of [false, true]) {
+  test(`room polling ${existing ? "corrects the same-ID ACK row" : "restores a missing message with its sender"}`, async (t) => {
+    const { ONLINE, loadOnline, fetch, nodes } = await setup(t, { roomChatStoreOnly: true });
+    mountOnlineSlots(nodes, ...hallSlots);
+    const ackTime = 1764000900000;
+    const authorityTime = 1764000000100;
+    t.mock.method(Date, "now", () => ackTime);
+    const state = { ...roomState("waiting", 3, 5), ...activeProfile("Player") };
+    state.room.viewer_role = "player";
+    const msgId = "m-1764000000000-00000001-abcd";
+    const poll = () => {
+      fetch.mock.mockImplementationOnce(async () => reply(state));
+      return loadOnline();
+    };
+    await poll();
+    const panel = ONLINE.roomShell.chat;
+    const field = (cls) => panel.root.querySelector(`.chat-win-${cls}`)?.textContent;
+    await new Promise((resolve) => setImmediate(resolve));
+    if (existing) {
+      fetch.mock.mockImplementationOnce(async () => reply({ applied: true, msg_id: msgId }));
+      panel.root.querySelector(".chat-win-text").value = "Hello";
+      panel.root.querySelector(".chat-win-input").fire("submit", { preventDefault() {} });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(panel.state().list[0].sender, "Player");
+      assert.equal(field("who"), "Player");
+      assert.equal(field("time"), chatClock(ackTime));
+    }
+    state.room.chat = [{ msg_id: msgId, text: "Hello", ts: authorityTime,
+      role: "player", sender: { identity_id: existing ? "id_Player" : "id_other", display: "Authority Name" } }];
+    await poll();
+    assert.equal(ONLINE.roomShell.chat, panel);
+    assert.deepEqual(panel.state().list.map(({ id, sender, ts }) => [id, sender, ts]), [
+      [`msg:${msgId}`, "Authority Name", authorityTime],
+    ]);
+    assert.equal(field("who"), "Authority Name");
+    assert.equal(field("time"), chatClock(authorityTime));
+    await poll();
+    assert.equal(panel.state().list.length, 1, "the next identical snapshot does not duplicate the row");
+  });
+}
 
 test("a restart that rewinds the room version is accepted when the durable seq moves forward", async (t) => {
   const { ONLINE, loadOnline, fetch } = await setup(t);
@@ -1089,4 +1343,57 @@ test("online result glass renders no lose sticker for a draw", async (t) => {
     seats: [],
   });
   assert.equal(win?.children[0]?.className, "result-sticker win");
+});
+
+test("lobbyBlocksKey：每个可见字段变化都会产生新 key，聊天不参与", async (t) => {
+  const { ONLINE, lobbyBlocksKey } = await setup(t);
+  const roster = [{
+    identity_id: "u1", kind: "human", display: "阿空", avatar_url: "/a.png", client_family: "web",
+  }];
+  const rooms = [{
+    id: room, title: "", kind: "gomoku", status: "waiting", visibility: "public",
+    count: 1, capacity: 2, host: "u1", joinable: true,
+  }];
+  const base = lobbyBlocksKey(roster, rooms);
+  assert.equal(lobbyBlocksKey([{ ...roster[0] }], [{ ...rooms[0] }]), base, "相同内容命中同一 key");
+  assert.notEqual(lobbyBlocksKey([{ ...roster[0], display: "改名" }], rooms), base);
+  assert.notEqual(lobbyBlocksKey([{ ...roster[0], avatar_url: "/b.png" }], rooms), base);
+  assert.notEqual(lobbyBlocksKey(roster, [{ ...rooms[0], status: "playing" }]), base);
+  assert.notEqual(lobbyBlocksKey(roster, [{ ...rooms[0], count: 2 }]), base);
+  ONLINE.selectedRoom = room;
+  assert.notEqual(lobbyBlocksKey(roster, rooms), base, "选中态变化也要重画");
+});
+
+test("avatarNode：load 后保留 img、移除首字兜底；error 后移除 img 并恢复兜底", async (t) => {
+  const { avatarNode } = await setup(t);
+  const person = {
+    identity_id: "avatar-user", display: "阿空", kind: "human",
+    avatar_url: "https://test.invalid/avatar-a.png",
+  };
+  const box = avatarNode(person);
+  const img = box.children.find((node) => "src" in node);
+  const fallback = box.children.find((node) => node.className === "online-avatar-fallback");
+  assert.ok(img, "有头像地址时挂 img");
+  assert.ok(fallback, "加载前先画首字兜底");
+  img.fire("load");
+  assert.ok(box.children.includes(img), "load 不能把 img 自己删掉");
+  assert.equal(box.children.includes(fallback), false, "load 后只移除首字兜底");
+
+  const broken = avatarNode({ ...person, avatar_url: "https://test.invalid/avatar-broken.png" });
+  const brokenImg = broken.children.find((node) => "src" in node);
+  brokenImg.fire("error");
+  assert.equal(broken.children.includes(brokenImg), false, "error 后移除破图");
+  const restored = broken.children.find((node) => node.className === "online-avatar-fallback");
+  assert.ok(restored, "error 后恢复首字兜底");
+  assert.equal(restored.textContent, "阿");
+});
+
+test("roomLogKey：相同走子但座位改名也会产生新 key", async (t) => {
+  const { roomLogKey } = await setup(t);
+  const move = [{ seat: 0, move: "H8", t: 1 }];
+  const base = { kind: "gomoku", labels: [], seats: [{ name: "阿空" }], log: move };
+  const renamed = { ...base, seats: [{ name: "阿岚" }] };
+  assert.equal(roomLogKey(base, { status: "playing", id: room }), roomLogKey({ ...base }, { status: "playing", id: room }));
+  assert.notEqual(roomLogKey(renamed, { status: "playing", id: room }), roomLogKey(base, { status: "playing", id: room }),
+    "logModels 读 seat.name，改名必须触发记录重画");
 });

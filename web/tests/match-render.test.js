@@ -23,6 +23,9 @@ import {
   statusInfo,
   waitingOnSeat,
 } from "../shared/match-render.js";
+import {
+  getAgentAvatar, getHostAvatar, getHostAgentName, setAgentAvatar, setHostAvatar, setHostAgentName,
+} from "../shared/mode.js?v=k19";
 
 /* ---------------- 最小假 DOM ---------------- */
 
@@ -77,6 +80,10 @@ class FakeEl {
   hasAttribute(key) { return this.attrs[key] != null; }
   removeAttribute(key) { delete this.attrs[key]; }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+  querySelectorAll(selector) {
+    const classes = selector.slice(1).split(".");
+    return findAll(this, (node) => classes.every((cls) => hasClass(node, cls)));
+  }
   appendChild(child) {
     child.parentNode = this;
     this.children.push(child);
@@ -360,6 +367,84 @@ test("座位卡片：虚位补位可按页面关闭（在线房间的座位完�
   assert.equal(byClass(online.seatsHost, "ghost-seat").length, 0, "在线房间不补空位");
 }));
 
+test("seat avatars pick up late UI config without a delegate rename", () => withDom(() => {
+  const previous = [getAgentAvatar(), getHostAvatar(), getHostAgentName()];
+  const { renderer, seatsHost } = mount({ delegateName: getHostAgentName });
+  const base = {
+    kind: "doudizhu", me: 0,
+    seats: [seat({ name: "Player" }), seat({ kind: "ai", name: "AI" }), seat({ kind: "ai", name: "Rival" })],
+    mode_options: { seat_drivers: ["human", "turn", "agent"] }, status: {}, view: {},
+  };
+  const avatars = () => byClass(seatsHost, "seat").map((card) => findClass(card, "seat-avatar")[0]);
+  try {
+    const defaultAvatar = setAgentAvatar();
+    setHostAvatar();
+    setHostAgentName();
+    assert.equal(getHostAgentName(), "AI");
+    renderer.seats(base);
+    assert.equal(avatars()[1].tagName, "SPAN");
+    assert.equal(avatars()[2].src, defaultAvatar);
+
+    setHostAgentName("AI");
+    const uploaded = setAgentAvatar("/api/plugin/kira-plugin-gamehub/agent-avatar?v=uploaded");
+    renderer.seats(base);
+    assert.equal(avatars()[2].src, uploaded);
+
+    const reference = setHostAvatar("/api/plugin/kira-plugin-gamehub/host-avatar?v=reference");
+    renderer.seats(base);
+    assert.equal(avatars()[1].src, reference);
+    const current = avatars();
+    renderer.seats({ ...base, version: 2 });
+    avatars().forEach((node, i) => assert.equal(node, current[i]));
+  } finally {
+    setAgentAvatar(previous[0]);
+    setHostAvatar(previous[1]);
+    setHostAgentName(previous[2]);
+  }
+}));
+
+test("unchanged seats retry only expired failed avatars in place", (t) => withDom(() => {
+  const now = t.mock.method(Date, "now", () => 0);
+  const { renderer, seatsHost } = mount({ avatars: ({ index }) => ({ src: `/retry-avatar-${index}.png` }) });
+  const base = {
+    kind: "doudizhu", me: 0,
+    seats: [seat({ name: "Player" }), seat({ kind: "ai", name: "AI" }), seat({ kind: "ai", name: "Rival" })],
+    status: {}, view: {},
+  };
+  const avatars = () => findClass(seatsHost, "seat-avatar");
+  renderer.seats(base);
+  const cards = [...seatsHost.children];
+  const [first, second, successful] = avatars();
+  first.listeners.error[0]();
+  successful.listeners.load[0]();
+  now.mock.mockImplementation(() => 100);
+  second.listeners.error[0]();
+  const [firstFallback, secondFallback] = avatars();
+  assert.equal(firstFallback.tagName, "SPAN");
+  assert.equal(secondFallback.tagName, "SPAN");
+
+  now.mock.mockImplementation(() => 299_999);
+  renderer.seats(base);
+  assert.equal(avatars()[0], firstFallback);
+  assert.equal(avatars()[1], secondFallback);
+
+  now.mock.mockImplementation(() => 300_000);
+  renderer.seats(base);
+  const [retry] = avatars();
+  assert.equal(retry.tagName, "IMG");
+  assert.equal(retry.src, first.src);
+  assert.equal(avatars()[1], secondFallback);
+  assert.equal(avatars()[2], successful);
+  cards.forEach((card, i) => assert.equal(seatsHost.children[i], card));
+
+  now.mock.mockImplementation(() => 300_100);
+  renderer.seats(base);
+  assert.equal(avatars()[0], retry);
+  assert.equal(avatars()[1].tagName, "IMG");
+  assert.equal(avatars()[1].src, second.src);
+  assert.equal(avatars()[2], successful);
+}));
+
 test("座位卡片：avatars 覆盖只认座位上的权威头像，不借用本地素材", () => withDom(() => {
   const { renderer, seatsHost } = mount({
     avatars: ({ seat }) => (seat.person ? { src: seat.person.avatar_url, agent: seat.person.kind === "agent" } : null),
@@ -378,6 +463,64 @@ test("座位卡片：avatars 覆盖只认座位上的权威头像，不借用本
     "https://lobby.example/v1/avatars/a",
     "https://lobby.example/v1/avatars/b",
   ]);
+}));
+
+test("座位/记录：聊天与版本帧不重建，真实内容变化才重建", () => withDom(() => {
+  const { renderer, seatsHost, logList } = mount();
+  const base = {
+    kind: "gomoku", me: 0, version: 3,
+    seats: [seat({ name: "阿空" }), seat({ kind: "ai", name: "诺里" })],
+    status: { waitingOn: [0] }, view: { toPlay: 1 },
+    log: [{ seat: 0, move: "H8", t: 1 }],
+    chat: [{ msg_id: "a" }], chatSeq: 1,
+  };
+  renderer.seats(base);
+  const firstSeat = seatsHost.children[0];
+  renderer.seats({ ...base, version: 4, chat: [{ msg_id: "a" }, { msg_id: "b" }], chatSeq: 2 });
+  assert.equal(seatsHost.children[0], firstSeat, "聊天/版本帧不应重建座位卡");
+  renderer.seats({ ...base, view: { ...base.view, board: [[1, 2]] } });
+  assert.equal(seatsHost.children[0], firstSeat, "无关棋盘数据变化不应重建座位卡");
+  renderer.seats({ ...base, view: { ...base.view, toPlay: 0 } });
+  assert.notEqual(seatsHost.children[0], firstSeat, "轮到谁变化仍要重画座位卡");
+
+  renderer.log(base);
+  const firstLog = logList.children[0];
+  renderer.log({ ...base, version: 4, chat: [{ msg_id: "a" }, { msg_id: "b" }], chatSeq: 2 });
+  assert.equal(logList.children[0], firstLog, "聊天/版本帧不应重建对局记录");
+
+  renderer.seats({ ...base, seats: [seat({ name: "改名了" }), seat({ kind: "ai", name: "诺里" })] });
+  assert.notEqual(seatsHost.children[0], firstSeat, "可见座位变化仍要重画");
+  renderer.log({ ...base, log: [...base.log, { seat: 1, move: "G7", t: 2 }] });
+  assert.notEqual(logList.children[0], firstLog, "新的一手仍要重画记录");
+}));
+
+test("座位卡片：斗地主地主/农民标签跟着 view.landlord 更新", () => withDom(() => {
+  const { renderer, seatsHost } = mount();
+  const base = {
+    kind: "doudizhu", me: 0,
+    seats: [seat({ name: "阿空" }), seat({ name: "阿岚" }), seat({ name: "阿山" })],
+    status: {}, view: { phase: "play", landlord: 0, counts: [17, 17, 17] },
+  };
+  renderer.seats(base);
+  let cards = byClass(seatsHost, "seat");
+  assert.equal(findClass(cards[0], "dz-role")[0].textContent, "地主");
+  assert.equal(findClass(cards[1], "dz-role")[0].textContent, "农民");
+  renderer.seats({ ...base, view: { ...base.view, landlord: 1 } });
+  cards = byClass(seatsHost, "seat");
+  assert.equal(findClass(cards[0], "dz-role")[0].textContent, "农民");
+  assert.equal(findClass(cards[1], "dz-role")[0].textContent, "地主", "只改 landlord 也必须重画阵营片");
+}));
+
+test("记录：相同走子但座位改名仍重画名字", () => withDom(() => {
+  const { renderer, logList } = mount();
+  const move = [{ seat: 0, move: "H8", t: 1 }];
+  const base = { kind: "gomoku", seats: [seat({ name: "阿空" })], log: move };
+  const keyOf = (match) => JSON.stringify([match.kind, match.labels, match.seats, match.log, "playing", false, true]);
+  renderer.log(base, keyOf(base));
+  assert.equal(findClass(logList, "log-who")[0].textContent, "阿空");
+  const renamed = { ...base, seats: [seat({ name: "阿岚" })] };
+  renderer.log(renamed, keyOf(renamed));
+  assert.equal(findClass(logList, "log-who")[0].textContent, "阿岚", "同名走子不能保留旧座位名");
 }));
 
 test("状态行：语气类名 + 观战前缀 + 终局对参局者隐藏 + aria-live 只设一次", () => withDom(() => {

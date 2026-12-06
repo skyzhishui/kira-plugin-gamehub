@@ -136,7 +136,7 @@ python -m pytest tests -q     # engine + host integration tests
 cd web && node --test         # front-end unit tests (POSIX & Windows)
 ```
 
-Latest plugin verification: `pytest` 973 passed / 15 skipped; `node --test` 322 passed / 0 skipped. Authority/host-layout-dependent tests were skipped where their fixtures were unavailable; these results do not establish production or full-host integration coverage.
+Latest plugin verification: `pytest` 1029 passed / 31 skipped (Windows 10.0.20348, Python 3.13.7); `node --test` 350 passed / 0 skipped. The POSIX storage cases were also re-run natively on macOS 27 (44 passed / 2 skipped, Windows-only tests skipped). Authority/host-layout-dependent tests were skipped where their fixtures were unavailable; these results do not establish production or full-host integration coverage.
 
 `tests/conftest.py` creates the plugin's untracked `data/` scratch directory
 before host imports.

@@ -21,8 +21,6 @@ import math
 import os
 import re
 import socket
-import stat
-import tempfile
 import time
 from collections import OrderedDict
 from collections.abc import Callable
@@ -33,17 +31,28 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, WSMsgType
+from aiohttp import (
+    ClientError,
+    ClientSession,
+    ClientTimeout,
+    DummyCookieJar,
+    TCPConnector,
+    WSMsgType,
+)
 from aiohttp.abc import AbstractResolver
 from yarl import URL
 
 if __package__:
+    from . import secure_store
     from .engine import games
-    from .host.lobby_media import Attachment, MAX_BYTES as _MAX_MEDIA_UPLOAD, MEDIA_ID, MEDIA_KINDS
+    from .host.lobby_media import MAX_BYTES as _MAX_MEDIA_UPLOAD
+    from .host.lobby_media import MEDIA_ID, MEDIA_KINDS, Attachment
     from .live_chat import MSG_ID, LiveChatStore, room_store_key, valid_chat_event
 else:  # Standalone plugin tests.
+    import secure_store
     from engine import games
-    from host.lobby_media import Attachment, MAX_BYTES as _MAX_MEDIA_UPLOAD, MEDIA_ID, MEDIA_KINDS
+    from host.lobby_media import MAX_BYTES as _MAX_MEDIA_UPLOAD
+    from host.lobby_media import MEDIA_ID, MEDIA_KINDS, Attachment
     from live_chat import MSG_ID, LiveChatStore, room_store_key, valid_chat_event
 
 try:
@@ -75,47 +84,116 @@ _LIVE = {"waiting", "starting", "playing"}
 _TERMINAL = {"settled", "archived", "abandoned"}
 # Plugin-local switches: they never reach the authority and take no request ID.
 _LOCAL_COMMANDS = {"room.control"}
-_PUBLIC_COMMANDS = {"spectate.subscribe", "spectate.unsubscribe", "room.move.history",
-                    "room.takeover", "room.seat.transfer"}
+_PUBLIC_COMMANDS = {
+    "spectate.subscribe",
+    "spectate.unsubscribe",
+    "room.move.history",
+    "room.takeover",
+    "room.seat.transfer",
+}
 # Every status this link can still hold counts as readable history: settled/archived
 # replays are the point, and the authority rules on access itself.
 _REPLAY = _LIVE | _TERMINAL
-_PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
-_BLOCK = tuple(map(ipaddress.ip_network, (
-    "192.0.0.0/24", "192.88.99.0/24", "168.63.129.16/32", "2001::/23", "2002::/16", "3fff::/20",
-    "fd00:ec2::254/128", "fd20:ce::254/128",
-)))
+_PRIVATE = tuple(
+    map(
+        ipaddress.ip_network,
+        ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"),
+    )
+)
+_BLOCK = tuple(
+    map(
+        ipaddress.ip_network,
+        (
+            "192.0.0.0/24",
+            "192.88.99.0/24",
+            "168.63.129.16/32",
+            "2001::/23",
+            "2002::/16",
+            "3fff::/20",
+            "fd00:ec2::254/128",
+            "fd20:ce::254/128",
+        ),
+    )
+)
 _V6_GLOBAL = ipaddress.ip_network("2000::/3")
 # "This network" (0.0.0.0/8) reports is_private on modern CPython; it is never a LAN peer.
 _ZERO_NET = ipaddress.ip_network("0.0.0.0/8")
 _GAME = re.compile(r"[a-z0-9_]{1,32}")
-_AGENT_CONTROL = {op: f"room.{op}" for op in ("create", "join", "ready", "start", "leave")}
-_ACTION_FIELDS = {"seat", "expected_chair_epoch", "turn_id", "expected_version", "action"}
+_AGENT_CONTROL = {
+    op: f"room.{op}" for op in ("create", "join", "ready", "start", "leave")
+}
+_ACTION_FIELDS = {
+    "seat",
+    "expected_chair_epoch",
+    "turn_id",
+    "expected_version",
+    "action",
+}
 _ROOM_STATUSES = ("waiting", "starting", "playing", "settled", "archived", "abandoned")
 _REST_WRITES = {
-    "room.join": "join", "room.leave": "leave", "room.ready": "ready", "room.start": "start",
-    "room.kick": "kick", "room.action": "actions", "room.chat": "chat", "room.extend_turn": "extend_turn",
+    "room.join": "join",
+    "room.leave": "leave",
+    "room.ready": "ready",
+    "room.start": "start",
+    "room.kick": "kick",
+    "room.action": "actions",
+    "room.chat": "chat",
+    "room.extend_turn": "extend_turn",
     "room.resign": "resign",
 }
 _SERVER_ERRORS = {
-    **dict.fromkeys(("invalid_request", "illegal_move", "invalid_kind", "invalid_visibility"), 400),
+    **dict.fromkeys(
+        ("invalid_request", "illegal_move", "invalid_kind", "invalid_visibility"), 400
+    ),
     **dict.fromkeys(("not_host", "forbidden", "spectator_readonly"), 403),
     **dict.fromkeys(("room_not_found", "not_found"), 404),
-    **dict.fromkeys(("stale_version", "stale_turn", "stale_epoch", "turn_expired", "seat_taken", "already_in_room",
-                    "not_ready", "room_full", "session_conflict", "not_in_room", "rid_conflict", "room_not_joinable",
-                    "installation_seated", "not_playing"), 409),
-    "unauthorized": 401, "rate_limited": 413, "auth_rate_limited": 429, "spectator_rate_limited": 429,
+    **dict.fromkeys(
+        (
+            "stale_version",
+            "stale_turn",
+            "stale_epoch",
+            "turn_expired",
+            "seat_taken",
+            "already_in_room",
+            "not_ready",
+            "room_full",
+            "session_conflict",
+            "not_in_room",
+            "rid_conflict",
+            "room_not_joinable",
+            "installation_seated",
+            "not_playing",
+        ),
+        409,
+    ),
+    "unauthorized": 401,
+    "rate_limited": 413,
+    "auth_rate_limited": 429,
+    "spectator_rate_limited": 429,
     # The authority's transport limiter uses its own code and a 429 + Retry-After;
     # keep that distinct from the oversize `rate_limited` above.
     "request_rate_limited": 429,
-    "unsupported_command": 501, "unavailable": 503,
+    "unsupported_command": 501,
+    "unavailable": 503,
 }
 
 
 class OnlineError(Exception):
-    def __init__(self, code: str, status: int = 400, *, room_id: str | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        status: int = 400,
+        *,
+        room_id: str | None = None,
+        reason: str | None = None,
+    ) -> None:
         super().__init__(code)
         self.code, self.status, self.room_id = code, status, room_id
+        self.reason = (
+            reason
+            if code == "credential_storage" and reason in secure_store.REASON_TEXT
+            else None
+        )
 
 
 class _SocketSendFenced(Exception):
@@ -134,10 +212,19 @@ class LobbyMediaWrite:
 
 
 def _resign_payload(payload: object) -> dict:
-    if (not isinstance(payload, dict) or payload.keys() != {"seat", "expected_chair_epoch"}
-            or any(type(value) is not int or not 0 <= value < (1 << 63) for value in payload.values())):
+    if (
+        not isinstance(payload, dict)
+        or payload.keys() != {"seat", "expected_chair_epoch"}
+        or any(
+            type(value) is not int or not 0 <= value < (1 << 63)
+            for value in payload.values()
+        )
+    ):
         raise OnlineError("invalid_request")
-    return {"seat": payload["seat"], "expected_chair_epoch": payload["expected_chair_epoch"]}
+    return {
+        "seat": payload["seat"],
+        "expected_chair_epoch": payload["expected_chair_epoch"],
+    }
 
 
 def _matches(pattern: re.Pattern, value: object) -> bool:
@@ -146,30 +233,50 @@ def _matches(pattern: re.Pattern, value: object) -> bool:
 
 def _media_ref(value: object) -> dict | None:
     """Validate one optional ``{kind, media_id}`` reference without trusting extras."""
-    if (not isinstance(value, dict) or value.keys() != {"kind", "media_id"}
-            or value.get("kind") not in MEDIA_KINDS or not _matches(MEDIA_ID, value.get("media_id"))):
+    if (
+        not isinstance(value, dict)
+        or value.keys() != {"kind", "media_id"}
+        or value.get("kind") not in MEDIA_KINDS
+        or not _matches(MEDIA_ID, value.get("media_id"))
+    ):
         return None
     return {"kind": value["kind"], "media_id": value["media_id"]}
 
 
 def _agent_control_request(body: dict) -> tuple[str, str | None, dict, str | None]:
-    op, room, payload, rid = body.get("op"), body.get("room"), body.get("payload", {}), body.get("rid")
-    if (body.keys() - {"op", "room", "payload", "rid"} or not isinstance(op, str) or op not in _AGENT_CONTROL
-            or not isinstance(payload, dict) or ("rid" in body and (
-                not _matches(_RID, rid) or _SECRET_TEXT.search(rid)
-            )) or ("room" in body if op == "create" else not _matches(_ROOM, room))):
+    op, room, payload, rid = (
+        body.get("op"),
+        body.get("room"),
+        body.get("payload", {}),
+        body.get("rid"),
+    )
+    if (
+        body.keys() - {"op", "room", "payload", "rid"}
+        or not isinstance(op, str)
+        or op not in _AGENT_CONTROL
+        or not isinstance(payload, dict)
+        or ("rid" in body and (not _matches(_RID, rid) or _SECRET_TEXT.search(rid)))
+        or ("room" in body if op == "create" else not _matches(_ROOM, room))
+    ):
         raise OnlineError("invalid_request")
     if op == "create":
-        valid = (payload.keys() <= {"kind", "visibility"} and _matches(_GAME, payload.get("kind"))
-                 and payload.get("visibility", "public") in ("public", "unlisted"))
+        valid = (
+            payload.keys() <= {"kind", "visibility"}
+            and _matches(_GAME, payload.get("kind"))
+            and payload.get("visibility", "public") in ("public", "unlisted")
+        )
     elif op == "ready":
         valid = payload.keys() == {"ready"} and type(payload["ready"]) is bool
     elif op == "start":
-        valid = (payload.keys() <= {"mode", "timeout_policy", "turn_seconds", "allow_takeover"}
-                 and payload.get("mode", "casual") in ("casual", "ranked")
-                 and payload.get("timeout_policy", "bot") in ("bot", "forfeit", "pause")
-                 and type(payload.get("turn_seconds", 1)) is int and 0 < payload.get("turn_seconds", 1) < (1 << 53)
-                 and type(payload.get("allow_takeover", False)) is bool)
+        valid = (
+            payload.keys()
+            <= {"mode", "timeout_policy", "turn_seconds", "allow_takeover"}
+            and payload.get("mode", "casual") in ("casual", "ranked")
+            and payload.get("timeout_policy", "bot") in ("bot", "forfeit", "pause")
+            and type(payload.get("turn_seconds", 1)) is int
+            and 0 < payload.get("turn_seconds", 1) < (1 << 53)
+            and type(payload.get("allow_takeover", False)) is bool
+        )
     else:
         valid = not payload
     if not valid:
@@ -178,15 +285,24 @@ def _agent_control_request(body: dict) -> tuple[str, str | None, dict, str | Non
 
 
 def _origin(value: object) -> tuple[str, str, int]:
-    if (not isinstance(value, str) or len(value) > 300 or not value.isascii()
-            or any(ord(ch) < 33 or ord(ch) > 126 or ch in "%\\?#@" for ch in value)):
+    if (
+        not isinstance(value, str)
+        or len(value) > 300
+        or not value.isascii()
+        or any(ord(ch) < 33 or ord(ch) > 126 or ch in "%\\?#@" for ch in value)
+    ):
         raise OnlineError("invalid_origin")
     try:
         parsed = urlsplit(value)
         host, port = parsed.hostname, parsed.port
     except ValueError:
         raise OnlineError("invalid_origin") from None
-    if not host or parsed.scheme not in {"https", "http"} or port == 0 or len(host) > 253:
+    if (
+        not host
+        or parsed.scheme not in {"https", "http"}
+        or port == 0
+        or len(host) > 253
+    ):
         raise OnlineError("invalid_origin")
     try:
         address = ipaddress.ip_address(host)
@@ -196,7 +312,9 @@ def _origin(value: object) -> tuple[str, str, int]:
         authority = host
     else:
         authority = f"[{address.compressed}]" if address.version == 6 else str(address)
-    canonical = f"{parsed.scheme}://{authority}" + (f":{port}" if port is not None else "")
+    canonical = f"{parsed.scheme}://{authority}" + (
+        f":{port}" if port is not None else ""
+    )
     if value != canonical:
         raise OnlineError("invalid_origin")
     return parsed.scheme, host, port or (443 if parsed.scheme == "https" else 80)
@@ -206,12 +324,23 @@ class _PinnedResolver(AbstractResolver):
     def __init__(self, host: str, port: int, answers: tuple) -> None:
         self.host, self.port, self.answers = host, port, answers
 
-    async def resolve(self, host: str, port: int = 0, family: int = socket.AF_UNSPEC) -> list[dict]:
+    async def resolve(
+        self, host: str, port: int = 0, family: int = socket.AF_UNSPEC
+    ) -> list[dict]:
         if (host, port) != (self.host, self.port):
             raise OSError("unexpected GameHub destination")
-        return [{"hostname": host, "host": ip, "port": port, "family": ip_family,
-                 "proto": socket.IPPROTO_TCP, "flags": socket.AI_NUMERICHOST}
-                for ip_family, ip in self.answers if family in (socket.AF_UNSPEC, ip_family)]
+        return [
+            {
+                "hostname": host,
+                "host": ip,
+                "port": port,
+                "family": ip_family,
+                "proto": socket.IPPROTO_TCP,
+                "flags": socket.AI_NUMERICHOST,
+            }
+            for ip_family, ip in self.answers
+            if family in (socket.AF_UNSPEC, ip_family)
+        ]
 
     async def close(self) -> None:
         pass
@@ -220,8 +349,13 @@ class _PinnedResolver(AbstractResolver):
 class EgressPolicy:
     """Origin and IP checks are applied before credentials are sent, including on restore."""
 
-    def __init__(self, *, allow_http: bool = False, dev_loopback: bool = False,
-                 private_origins: dict | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        allow_http: bool = False,
+        dev_loopback: bool = False,
+        private_origins: dict | None = None,
+    ) -> None:
         self._allow_http = allow_http is True
         self._dev_loopback = dev_loopback
         self._private = {}
@@ -233,8 +367,11 @@ class EgressPolicy:
                 if not isinstance(value, str) or "%" in value:
                     raise ValueError
                 ip = ipaddress.ip_address(value)
-                if (scheme != "https" or not any(ip in block for block in _PRIVATE)
-                        or any(ip in block for block in _BLOCK)):
+                if (
+                    scheme != "https"
+                    or not any(ip in block for block in _PRIVATE)
+                    or any(ip in block for block in _BLOCK)
+                ):
                     raise ValueError
                 self._private[origin] = ip
         except (ValueError, OnlineError):
@@ -251,13 +388,18 @@ class EgressPolicy:
     @classmethod
     def from_env(cls, *, allow_http: bool = False) -> EgressPolicy:
         try:
-            private = json.loads(os.environ.get("KIRA_GAMEHUB_ONLINE_PRIVATE_ORIGINS", "{}"))
+            private = json.loads(
+                os.environ.get("KIRA_GAMEHUB_ONLINE_PRIVATE_ORIGINS", "{}")
+            )
             if not isinstance(private, dict):
                 raise ValueError
         except (ValueError, RecursionError):
             raise OnlineError("invalid_host_policy", 503) from None
-        return cls(allow_http=allow_http, dev_loopback=os.environ.get("KIRA_GAMEHUB_ONLINE_DEV_LOOPBACK") == "1",
-                   private_origins=private)
+        return cls(
+            allow_http=allow_http,
+            dev_loopback=os.environ.get("KIRA_GAMEHUB_ONLINE_DEV_LOOPBACK") == "1",
+            private_origins=private,
+        )
 
     def _permits_dev_loopback(self, host: str) -> bool:
         return self._dev_loopback and host in {"127.0.0.1", "::1"}
@@ -273,13 +415,24 @@ class EgressPolicy:
             literal = ipaddress.ip_address(host)
         except ValueError:
             try:
-                rows = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
-                    host + ".", port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP,
-                ), 4)
+                rows = await asyncio.wait_for(
+                    asyncio.get_running_loop().getaddrinfo(
+                        host + ".",
+                        port,
+                        family=socket.AF_UNSPEC,
+                        type=socket.SOCK_STREAM,
+                        proto=socket.IPPROTO_TCP,
+                    ),
+                    4,
+                )
             except (OSError, asyncio.TimeoutError):
                 raise OnlineError("remote_unavailable", 502) from None
-            raw = [(family, endpoint[0]) for family, _, _, _, endpoint in rows
-                   if family == socket.AF_INET or (family == socket.AF_INET6 and endpoint[3] == 0)]
+            raw = [
+                (family, endpoint[0])
+                for family, _, _, _, endpoint in rows
+                if family == socket.AF_INET
+                or (family == socket.AF_INET6 and endpoint[3] == 0)
+            ]
             if not raw or len(raw) != len(rows):
                 raise OnlineError("origin_blocked", 403)
         else:
@@ -290,21 +443,37 @@ class EgressPolicy:
                 ip = ipaddress.ip_address(value)
             except ValueError:
                 raise OnlineError("origin_blocked", 403) from None
-            public = (ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local)
-                      and (ip.version == 4 or ip in _V6_GLOBAL) and not any(ip in block for block in _BLOCK))
+            public = (
+                ip.is_global
+                and not (
+                    ip.is_multicast
+                    or ip.is_reserved
+                    or ip.is_loopback
+                    or ip.is_link_local
+                )
+                and (ip.version == 4 or ip in _V6_GLOBAL)
+                and not any(ip in block for block in _BLOCK)
+            )
             # The explicit HTTP opt-in also accepts literal RFC1918, ULA and loopback addresses.
             # A hostname resolving to a private IP stays blocked (rebinding),
             # and link-local (cloud metadata), unspecified, reserved, multicast and IPv4-mapped
             # addresses stay blocked even here.
-            lan = (scheme == "http" and self.allow_http and str(ip) == host
-                   and (ip.is_loopback or any(ip in block for block in _PRIVATE))
-                   and not (ip.is_link_local or ip.is_multicast or ip.is_unspecified)
-                   and not (ip.is_reserved and not ip.is_loopback)
-                   and getattr(ip, "ipv4_mapped", None) is None
-                   and not (ip.version == 4 and ip in _ZERO_NET)
-                   and not any(ip in block for block in _BLOCK))
-            authorized = (ip == fixed) if fixed is not None else (
-                public or lan or (loopback and str(ip) == host))
+            lan = (
+                scheme == "http"
+                and self.allow_http
+                and str(ip) == host
+                and (ip.is_loopback or any(ip in block for block in _PRIVATE))
+                and not (ip.is_link_local or ip.is_multicast or ip.is_unspecified)
+                and not (ip.is_reserved and not ip.is_loopback)
+                and getattr(ip, "ipv4_mapped", None) is None
+                and not (ip.version == 4 and ip in _ZERO_NET)
+                and not any(ip in block for block in _BLOCK)
+            )
+            authorized = (
+                (ip == fixed)
+                if fixed is not None
+                else (public or lan or (loopback and str(ip) == host))
+            )
             if not authorized or (family == socket.AF_INET) != (ip.version == 4):
                 raise OnlineError("origin_blocked", 403)
         return _PinnedResolver(host, port, tuple(dict.fromkeys(raw)))
@@ -335,8 +504,11 @@ def _decode(raw: bytes | str, status: int = 502) -> dict:
 
 def _server_error(code: object, room: object = None) -> OnlineError:
     status = _SERVER_ERRORS.get(code) if isinstance(code, str) else None
-    return (OnlineError(code, status, room_id=room if _matches(_ROOM, room) else None)
-            if status else OnlineError("remote_error", 502))
+    return (
+        OnlineError(code, status, room_id=room if _matches(_ROOM, room) else None)
+        if status
+        else OnlineError("remote_error", 502)
+    )
 
 
 class _Transport:
@@ -359,15 +531,27 @@ class _Transport:
         trace.on_request_start.append(check_origin)
         self.session = ClientSession(
             connector=TCPConnector(resolver=resolver, use_dns_cache=False, limit=12),
-            trace_configs=[trace], trust_env=False, cookie_jar=DummyCookieJar(), auto_decompress=False,
-            headers={"Accept-Encoding": "identity"}, timeout=ClientTimeout(total=6, connect=4, sock_read=5),
+            trace_configs=[trace],
+            trust_env=False,
+            cookie_jar=DummyCookieJar(),
+            auto_decompress=False,
+            headers={"Accept-Encoding": "identity"},
+            timeout=ClientTimeout(total=6, connect=4, sock_read=5),
         )
 
     async def close(self) -> None:
         await self.session.close()
 
-    async def json(self, path: str, token: str, *, body: dict | None = None, rid: str | None = None,
-                   query: dict | None = None, raw_body: tuple[bytes, str] | None = None) -> dict:
+    async def json(
+        self,
+        path: str,
+        token: str,
+        *,
+        body: dict | None = None,
+        rid: str | None = None,
+        query: dict | None = None,
+        raw_body: tuple[bytes, str] | None = None,
+    ) -> dict:
         headers = {"Authorization": f"Bearer {token}"}
         raw = None
         if raw_body is not None:
@@ -376,14 +560,20 @@ class _Transport:
             headers["Idempotency-Key"] = rid
         try:
             async with self.session.request(
-                "GET" if body is None and raw_body is None else "POST", self.origin.with_path(path).with_query(query),
-                json=body, data=raw, headers=headers, allow_redirects=False,
+                "GET" if body is None and raw_body is None else "POST",
+                self.origin.with_path(path).with_query(query),
+                json=body,
+                data=raw,
+                headers=headers,
+                allow_redirects=False,
             ) as response:
                 if 300 <= response.status < 400:
                     raise OnlineError("remote_redirect", 502)
                 if response.status == 401:
                     raise OnlineError("unauthorized", 401)
-                if ((response.content_length or 0) > _MAX_REPLY or "Content-Encoding" in response.headers):
+                if (
+                    response.content_length or 0
+                ) > _MAX_REPLY or "Content-Encoding" in response.headers:
                     raise OnlineError("remote_protocol", 502)
                 raw = bytearray()
                 async for chunk in response.content.iter_chunked(16 * 1024):
@@ -399,41 +589,78 @@ class _Transport:
 
     async def socket(self, ticket: str):
         try:
-            return await asyncio.wait_for(self.session.ws_connect(
-                self.origin.with_path("/v1/ws").with_query(token=ticket), heartbeat=20,
-                max_msg_size=_MAX_REPLY, compress=0,
-            ), 6)
+            return await asyncio.wait_for(
+                self.session.ws_connect(
+                    self.origin.with_path("/v1/ws").with_query(token=ticket),
+                    heartbeat=20,
+                    max_msg_size=_MAX_REPLY,
+                    compress=0,
+                ),
+                6,
+            )
         except (ClientError, OSError, asyncio.TimeoutError):
             raise OnlineError("remote_unavailable", 502) from None
 
 
 def _profile(value: object, kind: str, uid: str, *, fixed: str = "") -> dict:
-    if (not isinstance(value, dict) or value.get("identity_id") != uid or value.get("kind") != kind
-            or not isinstance(value.get("display"), str) or len(value["display"]) > 128):
+    if (
+        not isinstance(value, dict)
+        or value.get("identity_id") != uid
+        or value.get("kind") != kind
+        or not isinstance(value.get("display"), str)
+        or len(value["display"]) > 128
+    ):
         raise OnlineError("remote_protocol", 502)
-    avatar, family, display = value.get("avatar_url"), value.get("client_family"), value["display"]
-    if not isinstance(avatar, str) or not re.fullmatch(rf"/v1/avatars/{uid}/[0-9a-f]{{64}}", avatar):
+    avatar, family, display = (
+        value.get("avatar_url"),
+        value.get("client_family"),
+        value["display"],
+    )
+    if not isinstance(avatar, str) or not re.fullmatch(
+        rf"/v1/avatars/{uid}/[0-9a-f]{{64}}", avatar
+    ):
         avatar = None
     if not isinstance(family, str) or not re.fullmatch(r"[a-z0-9_-]{1,32}", family):
         family = None
     if _SECRET_TEXT.search(display) or (fixed and fixed in display):
         display = "Player"
-    return {"identity_id": uid, "kind": kind, "display": display, "avatar_url": avatar, "client_family": family}
+    return {
+        "identity_id": uid,
+        "kind": kind,
+        "display": display,
+        "avatar_url": avatar,
+        "client_family": family,
+    }
 
 
 def _clean_wire(value):
     """No credential-bearing envelopes or unexpected credential fields leave the backend."""
     if isinstance(value, dict):
-        return {key: _clean_wire(item) for key, item in value.items()
-                if key not in {"installation_id", "instance_token", "token", "tokens", "ticket", "resume_token"}
-                and not _SECRET_TEXT.search(key)}
+        return {
+            key: _clean_wire(item)
+            for key, item in value.items()
+            if key
+            not in {
+                "installation_id",
+                "instance_token",
+                "token",
+                "tokens",
+                "ticket",
+                "resume_token",
+            }
+            and not _SECRET_TEXT.search(key)
+        }
     if isinstance(value, list):
         return [_clean_wire(item) for item in value]
     return _SECRET_TEXT.sub("[redacted]", value) if isinstance(value, str) else value
 
 
 def _roster_row(value: object) -> dict | None:
-    if not isinstance(value, dict) or not _matches(_UID, value.get("identity_id")) or value.get("kind") not in _ROLES:
+    if (
+        not isinstance(value, dict)
+        or not _matches(_UID, value.get("identity_id"))
+        or value.get("kind") not in _ROLES
+    ):
         return None
     with suppress(OnlineError):
         return _profile(value, value["kind"], value["identity_id"])
@@ -449,9 +676,12 @@ def _waiting_occupants(value: object) -> list[dict]:
         return []
     rows, seen, duplicates = [], set(), set()
     for row in value:
-        if (not isinstance(row, dict) or "seat" not in row
-                or (row["seat"] is not None and not _room_version(row["seat"]))
-                or type(row.get("ready")) is not bool):
+        if (
+            not isinstance(row, dict)
+            or "seat" not in row
+            or (row["seat"] is not None and not _room_version(row["seat"]))
+            or type(row.get("ready")) is not bool
+        ):
             continue
         public = {"seat": row["seat"], "ready": row["ready"]}
         if not _matches(_UID, uid := row.get("identity_id")):
@@ -460,21 +690,39 @@ def _waiting_occupants(value: object) -> list[dict]:
             duplicates.add(uid)
         seen.add(uid)
         profile = _roster_row(row.get("profile"))
-        rows.append({**public, "identity_id": uid,
-                     "profile": profile if profile is not None and profile["identity_id"] == uid else None})
+        rows.append(
+            {
+                **public,
+                "identity_id": uid,
+                "profile": profile
+                if profile is not None and profile["identity_id"] == uid
+                else None,
+            }
+        )
     return [row for row in rows if row.get("identity_id") not in duplicates]
 
 
 def _card(value: object) -> dict | None:
-    if not isinstance(value, dict) or not _matches(_ROOM, value.get("room_id")) or not _matches(_GAME, value.get("kind")):
+    if (
+        not isinstance(value, dict)
+        or not _matches(_ROOM, value.get("room_id"))
+        or not _matches(_GAME, value.get("kind"))
+    ):
         return None
-    card = {"room_id": value["room_id"], "kind": value["kind"], "joinable": value.get("joinable") is True}
-    for field, options in (("status", ("waiting", "starting", "playing")), ("visibility", ("public", "unlisted"))):
-        if value.get(field) in options:
-            card[field] = value[field]
-    for field in ("member_count", "capacity", "created_at", "version"):
-        if type(value.get(field)) in (int, float):
-            card[field] = value[field]
+    card = {
+        "room_id": value["room_id"],
+        "kind": value["kind"],
+        "joinable": value.get("joinable") is True,
+    }
+    for key, options in (
+        ("status", ("waiting", "starting", "playing")),
+        ("visibility", ("public", "unlisted")),
+    ):
+        if value.get(key) in options:
+            card[key] = value[key]
+    for key in ("member_count", "capacity", "created_at", "version"):
+        if type(value.get(key)) in (int, float):
+            card[key] = value[key]
     if _matches(_UID, value.get("host_identity")):
         card["host_identity"] = value["host_identity"]
     return card
@@ -495,26 +743,41 @@ class _Install:
     def parse(cls, data: dict) -> _Install:
         origin = data.get("origin")
         _origin(origin)
-        install_id, uids, token = data.get("installation_id"), data.get("uids"), data.get("instance_token")
-        if (not _matches(_INSTALL_ID, install_id) or not _matches(_INSTANCE, token)
-                or not isinstance(uids, dict) or uids.keys() != set(_ROLES)
-                or not all(_matches(_UID, value) for value in uids.values()) or uids["human"] == uids["agent"]):
+        install_id, uids, token = (
+            data.get("installation_id"),
+            data.get("uids"),
+            data.get("instance_token"),
+        )
+        if (
+            not _matches(_INSTALL_ID, install_id)
+            or not _matches(_INSTANCE, token)
+            or not isinstance(uids, dict)
+            or uids.keys() != set(_ROLES)
+            or not all(_matches(_UID, value) for value in uids.values())
+            or uids["human"] == uids["agent"]
+        ):
             raise OnlineError("remote_protocol", 502)
         # Screening data is optional (legacy files load unchanged). A corrupt
         # or one-sided pair disables screening for this installation only
         # instead of failing activation; it can never enable a wrong match.
         raw_len, raw_sha = data.get("token_len"), data.get("token_sha256")
         token_len = raw_len if type(raw_len) is int and 43 <= raw_len <= 256 else None
-        token_sha = raw_sha if isinstance(raw_sha, str) and re.fullmatch(r"[0-9a-f]{64}", raw_sha) else None
+        token_sha = (
+            raw_sha
+            if isinstance(raw_sha, str) and re.fullmatch(r"[0-9a-f]{64}", raw_sha)
+            else None
+        )
         if token_len is None or token_sha is None:
             token_len = token_sha = None
         return cls(origin, install_id, uids, token, token_len, token_sha)
 
     def persist(self, path: Path) -> None:
-        if not hasattr(os, "fchmod") or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "geteuid"):
-            raise OSError("secure credential storage is unavailable")
-        payload = {"origin": self.origin, "installation_id": self.installation_id,
-                   "uids": self.uids, "instance_token": self.token}
+        payload = {
+            "origin": self.origin,
+            "installation_id": self.installation_id,
+            "uids": self.uids,
+            "instance_token": self.token,
+        }
         if self.token_len is not None and self.token_sha256 is not None:
             payload["token_len"] = self.token_len
             payload["token_sha256"] = self.token_sha256
@@ -522,81 +785,86 @@ class _Install:
 
 
 def _write_local_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            os.fchmod(out.fileno(), 0o600)
-            json.dump(payload, out)
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(temp, path)
-    except BaseException:
-        with suppress(OSError):
-            os.unlink(temp)
-        raise
+    secure_store.write_secret_json(path, payload)
 
 
 def _install_fingerprint(install: _Install) -> tuple[int, bytes] | None:
     if install.token_len is None or install.token_sha256 is None:
-        return None  # Legacy or corrupt screening data keeps chat unfiltered on this link.
+        return (
+            None  # Legacy or corrupt screening data keeps chat unfiltered on this link.
+        )
     return install.token_len, bytes.fromhex(install.token_sha256)
 
 
 def _read_local_json(path: Path) -> dict | None:
-    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "geteuid"):
-        raise OnlineError("credential_storage", 503)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.geteuid():
-            raise OnlineError("credential_storage", 503)
-        raw = stream.read(4097)
-        if len(raw) > 4096:
-            raise OnlineError("credential_storage", 503)
-        return _decode(raw)
+        return secure_store.read_secret_json(path)
+    except OSError as exc:
+        raise _storage_failure(exc) from None
+
+
+def _storage_failure(exc: OSError) -> OnlineError:
+    return OnlineError(
+        "credential_storage", 503, reason=secure_store.storage_reason(exc)
+    )
 
 
 def _read_install(path: Path) -> _Install | None:
     data = _read_local_json(path)
-    return _Install.parse(data) if data is not None else None
+    try:
+        return _Install.parse(data) if data is not None else None
+    except OnlineError:
+        raise OnlineError("credential_storage", 503, reason="corrupt") from None
 
 
 def _read_resume(path: Path) -> dict:
     """Read advisory subscription intent; the authority reauthorizes it on reconnect."""
     try:
-        with path.open("rb") as stream:
-            data = stream.read(65537)
-        if len(data) > 65536:
-            return {}
-        raw = json.loads(data.decode("utf-8"))
-    except (OSError, ValueError, RecursionError):
+        raw = secure_store.read_advisory_json(path)
+    except OSError:
         return {}
     if not isinstance(raw, dict):
         return {}
     out: dict = {}
     rooms = raw.get("rooms")
     if isinstance(rooms, dict):
-        seeded = {kind: rooms[kind] for kind in _ROLES if _matches(_ROOM, rooms.get(kind))}
+        seeded = {
+            kind: rooms[kind] for kind in _ROLES if _matches(_ROOM, rooms.get(kind))
+        }
         if seeded:
             out["rooms"] = seeded
     if _matches(_ROOM, raw.get("spectator")):
         out["spectator"] = raw["spectator"]
     control = raw.get("control")
-    if "control" not in raw and isinstance(legacy := raw.get("delegation"), list) and len(legacy) == 3:
-        control = {"room_id": legacy[0], "seat": legacy[1], "chair_epoch": legacy[2], "agent_driving": True}
-    if (isinstance(control, dict) and set(control) == {"room_id", "seat", "chair_epoch", "agent_driving"}
-            and _matches(_ROOM, control["room_id"]) and control["room_id"] in out.get("rooms", {}).values()
-            and all(_room_version(control[key]) for key in ("seat", "chair_epoch"))
-            and type(control["agent_driving"]) is bool):
+    if (
+        "control" not in raw
+        and isinstance(legacy := raw.get("delegation"), list)
+        and len(legacy) == 3
+    ):
+        control = {
+            "room_id": legacy[0],
+            "seat": legacy[1],
+            "chair_epoch": legacy[2],
+            "agent_driving": True,
+        }
+    if (
+        isinstance(control, dict)
+        and set(control) == {"room_id", "seat", "chair_epoch", "agent_driving"}
+        and _matches(_ROOM, control["room_id"])
+        and control["room_id"] in out.get("rooms", {}).values()
+        and all(_room_version(control[key]) for key in ("seat", "chair_epoch"))
+        and type(control["agent_driving"]) is bool
+    ):
         out["control"] = control
     excluded = raw.get("excluded")
-    if isinstance(excluded, dict):
-        if blocked := {kind: excluded[kind] for kind in _ROLES if _matches(_ROOM, excluded.get(kind))}:
-            out["excluded"] = blocked
+    if isinstance(excluded, dict) and (
+        blocked := {
+            kind: excluded[kind]
+            for kind in _ROLES
+            if _matches(_ROOM, excluded.get(kind))
+        }
+    ):
+        out["excluded"] = blocked
     return out
 
 
@@ -606,7 +874,9 @@ class _Role:
     uid: str
     token: str | None = field(default=None, repr=False)
     profile: dict | None = None
-    login_display: str | None = None  # 上次登录写过的本机默认昵称；固定令牌重新登记会把它盖回种子名
+    login_display: str | None = (
+        None  # 上次登录写过的本机默认昵称；固定令牌重新登记会把它盖回种子名
+    )
     room_id: str | None = None
     admission_kind: tuple[str, str] | None = None
     admitted_room: str | None = None
@@ -627,8 +897,12 @@ class _Role:
     pending: dict = field(default_factory=dict, repr=False)
     lobby_generation: str | None = None
     lobby_seq: int = -1
-    resign_receipts: OrderedDict[str, tuple[str, dict, dict]] = field(default_factory=OrderedDict, repr=False)
-    transfer_receipts: OrderedDict[str, tuple[str, str, dict]] = field(default_factory=OrderedDict, repr=False)
+    resign_receipts: OrderedDict[str, tuple[str, dict, dict]] = field(
+        default_factory=OrderedDict, repr=False
+    )
+    transfer_receipts: OrderedDict[str, tuple[str, str, dict]] = field(
+        default_factory=OrderedDict, repr=False
+    )
 
 
 class OnlineLink:
@@ -641,11 +915,16 @@ class OnlineLink:
     schedule longer work rather than blocking the link's reader.
     """
 
-    def __init__(self, data_dir: Path, policy: EgressPolicy | None = None, *,
-                 on_lobby_chat: Callable | None = None,
-                 on_chat_mirror: Callable[[str, dict], None] | None = None,
-                 on_chat_media: Callable[[dict], object] | None = None,
-                 cache_chat_media: Callable[[str, str, str, bytes], None] | None = None) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        policy: EgressPolicy | None = None,
+        *,
+        on_lobby_chat: Callable | None = None,
+        on_chat_mirror: Callable[[str, dict], None] | None = None,
+        on_chat_media: Callable[[dict], object] | None = None,
+        cache_chat_media: Callable[[str, str, str, bytes], None] | None = None,
+    ) -> None:
         self._path = data_dir / "online-install.json"
         self._preferences_path = data_dir / "online-preferences.json"
         self._resume_path = data_dir / "online-resume.json"
@@ -663,7 +942,7 @@ class OnlineLink:
         self._callbacks: dict[str, list[Callable]] = {kind: [] for kind in _ROLES}
         self._gate = asyncio.Lock()
         self._closed = False
-        self._storage_error = False
+        self._storage_error: str | None = None
         self._lobby: dict | None = None
         self._on_lobby_chat = on_lobby_chat
         self._on_chat_mirror = on_chat_mirror
@@ -695,7 +974,15 @@ class OnlineLink:
                 return
             self._load_configuration()
             if self._auto_login and self._saved_install is not None:
-                self._connect_saved(self._saved_install)
+                try:
+                    self._check_credential_storage()
+                except OnlineError as exc:
+                    _LOG.warning(
+                        "GameHub online auto-login skipped: credential storage (%s)",
+                        exc.reason,
+                    )
+                else:
+                    self._connect_saved(self._saved_install)
 
     def _load_configuration(self) -> None:
         if self._configuration_loaded:
@@ -703,22 +990,34 @@ class OnlineLink:
         self._configuration_loaded = True
         try:
             preferences = _read_local_json(self._preferences_path)
-            self._auto_login = preferences is not None and preferences.get("auto_login") is True
-            self._allow_http_pref = preferences is not None and preferences.get("allow_http") is True
-        except (OSError, OnlineError):
-            _LOG.warning("GameHub online preferences could not be read")
+            self._auto_login = (
+                preferences is not None and preferences.get("auto_login") is True
+            )
+            self._allow_http_pref = (
+                preferences is not None and preferences.get("allow_http") is True
+            )
+        except OnlineError as exc:
+            _LOG.warning(f"GameHub online preferences could not be read ({exc.reason})")
         self._apply_allow_http()
         self._load_saved_install()
 
     def _load_saved_install(self) -> None:
         try:
             self._saved_install = _read_install(self._path)
-        except (OSError, OnlineError):
+        except OnlineError as exc:
             self._saved_install = None
-            self._storage_error = True
-            _LOG.warning("GameHub online credentials could not be read")
+            self._storage_error = exc.reason or "io"
+            _LOG.warning(
+                f"GameHub online credentials could not be read ({self._storage_error})"
+            )
         else:
-            self._storage_error = False
+            self._storage_error = None
+
+    def _check_credential_storage(self) -> None:
+        try:
+            secure_store.check_writable(self._path)
+        except OSError as exc:
+            raise _storage_failure(exc) from None
 
     def _connect_saved(self, install: _Install) -> None:
         # Keep current subscription intent across a temporary disconnect, even if its last write failed.
@@ -739,10 +1038,12 @@ class OnlineLink:
 
     def _save_preferences(self) -> None:
         try:
-            _write_local_json(self._preferences_path,
-                              {"auto_login": self._auto_login, "allow_http": self._allow_http_pref})
-        except OSError:
-            raise OnlineError("credential_storage", 503) from None
+            _write_local_json(
+                self._preferences_path,
+                {"auto_login": self._auto_login, "allow_http": self._allow_http_pref},
+            )
+        except OSError as exc:
+            raise _storage_failure(exc) from None
 
     def _save_auto_login(self, auto_login: bool) -> None:
         previous = self._auto_login
@@ -779,7 +1080,11 @@ class OnlineLink:
                 raise
             was_allowed = self._policy.allow_http
             self._apply_allow_http()
-            if was_allowed and not self._policy.allow_http and self._install is not None:
+            if (
+                was_allowed
+                and not self._policy.allow_http
+                and self._install is not None
+            ):
                 scheme, host, _ = _origin(self._install.origin)
                 if scheme == "http" and not self._policy._permits_dev_loopback(host):
                     # Drop the activation before awaiting cleanup, fencing readers and pending DNS pins.
@@ -796,9 +1101,10 @@ class OnlineLink:
             else:
                 self._load_configuration()
             if self._storage_error:
-                raise OnlineError("credential_storage", 503)
+                raise OnlineError("credential_storage", 503, reason=self._storage_error)
             if self._saved_install is None:
                 raise OnlineError("not_configured", 409)
+            self._check_credential_storage()
             self._connect_saved(self._saved_install)
 
     async def disconnect(self) -> None:
@@ -814,9 +1120,13 @@ class OnlineLink:
         if role.room_id is None and _matches(_ROOM, room):
             role.room_id = room
         role.excluded_room = self._resume.get("excluded", {}).get(role.kind)
-        if role.kind == "human" and role.room_id is None and role.spectator_id is None:
-            if _matches(_ROOM, self._resume.get("spectator")):
-                role.spectator_id = self._resume["spectator"]
+        if (
+            role.kind == "human"
+            and role.room_id is None
+            and role.spectator_id is None
+            and _matches(_ROOM, self._resume.get("spectator"))
+        ):
+            role.spectator_id = self._resume["spectator"]
 
     def safe_chat_text(self, value: str) -> bool:
         if _SECRET_TEXT.search(value):
@@ -828,67 +1138,122 @@ class OnlineLink:
         if self._fixed_fingerprint is None:
             return True
         length, digest = self._fixed_fingerprint
-        return not any(hashlib.sha256(value[i:i + length].encode()).digest() == digest
-                       for i in range(len(value) - length + 1))
+        return not any(
+            hashlib.sha256(value[i : i + length].encode()).digest() == digest
+            for i in range(len(value) - length + 1)
+        )
 
-    def _activate(self, install: _Install, *, transport: _Transport | None = None,
-                  roles: dict[str, _Role] | None = None) -> None:
+    def _activate(
+        self,
+        install: _Install,
+        *,
+        transport: _Transport | None = None,
+        roles: dict[str, _Role] | None = None,
+    ) -> None:
         self._install, self._transport = install, transport
         self._fixed_fingerprint = _install_fingerprint(install)
-        self._roles = roles if roles is not None else {kind: _Role(kind, uid) for kind, uid in install.uids.items()}
+        self._roles = (
+            roles
+            if roles is not None
+            else {kind: _Role(kind, uid) for kind, uid in install.uids.items()}
+        )
         for role in self._roles.values():
-            role.task = asyncio.create_task(self._run(role), name=f"gamehub-online-{role.kind}")
+            role.task = asyncio.create_task(
+                self._run(role), name=f"gamehub-online-{role.kind}"
+            )
 
-    async def login(self, origin: str, fixed: str, *, displays: dict[str, str] | None = None,
-                    auto_login: bool | None = None) -> None:
+    async def login(
+        self,
+        origin: str,
+        fixed: str,
+        *,
+        displays: dict[str, str] | None = None,
+        auto_login: bool | None = None,
+    ) -> None:
         async with self._gate:
             if self._closed:
                 raise OnlineError("online_unavailable", 503)
-            self._load_configuration()
-            if self._saved_install is not None or self._storage_error:
+            if self._configuration_loaded and self._install is None:
+                self._load_saved_install()
+            else:
+                self._load_configuration()
+            if self._storage_error:
+                raise OnlineError("credential_storage", 503, reason=self._storage_error)
+            if self._saved_install is not None:
                 raise OnlineError("already_configured", 409)
             if auto_login is not None and type(auto_login) is not bool:
                 raise OnlineError("invalid_request")
             if not _matches(_FIXED, fixed):
                 raise OnlineError("invalid_token")
-            transport = _Transport(origin, await self._policy.pin(origin))
+            # Enrollment that cannot be saved leaves an orphaned installation.
+            self._check_credential_storage()
+            resolver = await self._policy.pin(origin)
+            try:
+                transport = _Transport(origin, resolver)
+            except (OSError, ValueError, RuntimeError):
+                _LOG.exception("GameHub online transport initialization failed")
+                raise OnlineError("online_unavailable", 503) from None
             try:
                 reply = await transport.json("/v1/auth/enroll", fixed, body={})
                 profiles, tokens = reply.get("profiles"), reply.get("tokens")
                 if not isinstance(profiles, dict) or not isinstance(tokens, dict):
                     raise OnlineError("remote_protocol", 502)
-                uids = {kind: profiles[kind].get("identity_id") if isinstance(profiles.get(kind), dict) else None
-                        for kind in _ROLES}
+                uids = {
+                    kind: profiles[kind].get("identity_id")
+                    if isinstance(profiles.get(kind), dict)
+                    else None
+                    for kind in _ROLES
+                }
                 install = _Install.parse({**reply, "origin": origin, "uids": uids})
-                if not all(_matches(_BEARER, tokens.get(kind)) for kind in _ROLES) or tokens["human"] == tokens["agent"]:
+                if (
+                    not all(_matches(_BEARER, tokens.get(kind)) for kind in _ROLES)
+                    or tokens["human"] == tokens["agent"]
+                ):
                     raise OnlineError("remote_protocol", 502)
-                roles = {kind: _Role(kind, uid, tokens[kind], _profile(profiles[kind], kind, uid, fixed=fixed))
-                         for kind, uid in install.uids.items()}
+                roles = {
+                    kind: _Role(
+                        kind,
+                        uid,
+                        tokens[kind],
+                        _profile(profiles[kind], kind, uid, fixed=fixed),
+                    )
+                    for kind, uid in install.uids.items()
+                }
                 # Persist only a length/hash fingerprint of the admission token.
-                install = replace(install, token_len=len(fixed),
-                                  token_sha256=hashlib.sha256(fixed.encode()).hexdigest())
+                install = replace(
+                    install,
+                    token_len=len(fixed),
+                    token_sha256=hashlib.sha256(fixed.encode()).hexdigest(),
+                )
                 try:
                     install.persist(self._path)
-                except OSError:
-                    raise OnlineError("credential_storage", 503) from None
+                except OSError as exc:
+                    raise _storage_failure(exc) from None
                 if auto_login is not None:
                     try:
                         self._save_auto_login(auto_login)
                     except OnlineError:
                         # Undo the new credential write; if that fails, keep it available for recovery.
                         try:
-                            self._path.unlink(missing_ok=True)
+                            secure_store.remove_local_file(self._path)
                         except OSError:
                             self._saved_install = install
                             self._resume = {}
-                            _LOG.warning("GameHub online credentials could not be rolled back")
+                            _LOG.warning(
+                                "GameHub online credentials could not be rolled back"
+                            )
                         raise
+                self._saved_install = install
+                self._resume = {}
+                self._activate(install, transport=transport, roles=roles)
             except BaseException:
-                await transport.close()
+                # Keep committed credentials on activation failure so Connect can recover.
+                with suppress(Exception):
+                    if self._transport is transport:
+                        await self._disconnect()
+                    else:
+                        await transport.close()
                 raise
-            self._saved_install = install
-            self._resume = {}
-            self._activate(install, transport=transport, roles=roles)
             for kind, role in roles.items():
                 name = (displays or {}).get(kind, "").strip()[:80].rstrip()
                 # Naming is optional and must not publish admission credentials. A fixed-token
@@ -897,7 +1262,11 @@ class OnlineLink:
                 if not name or not name.isprintable() or not self.safe_chat_text(name):
                     continue
                 try:
-                    stored = _profile((await self._request(role, "/v1/profile"))["profile"], kind, role.uid)["display"]
+                    stored = _profile(
+                        (await self._request(role, "/v1/profile"))["profile"],
+                        kind,
+                        role.uid,
+                    )["display"]
                 except OnlineError:
                     continue
                 if stored == role.login_display:
@@ -912,15 +1281,15 @@ class OnlineLink:
             if self._closed:
                 raise OnlineError("online_unavailable", 503)
             try:
-                self._path.unlink(missing_ok=True)
-            except OSError:
-                raise OnlineError("credential_storage", 503) from None
+                secure_store.remove_local_file(self._path)
+            except OSError as exc:
+                raise _storage_failure(exc) from None
             try:
-                self._resume_path.unlink(missing_ok=True)
+                secure_store.remove_local_file(self._resume_path)
             except OSError:
                 # The advisory record must not block logout.
                 _LOG.warning("GameHub online resume record could not be removed")
-            self._saved_install, self._storage_error = None, False
+            self._saved_install, self._storage_error = None, None
             self._resume, self._resume_last, self._resume_retry_at = {}, None, 0.0
             await self._disconnect()
 
@@ -939,7 +1308,9 @@ class OnlineLink:
         self._own_lobby.clear()
         self._media_seen.clear()
         self._control_revision += 1
-        tasks = [role.task for role in roles.values() if role.task is not None] + list(self._pair_tasks.values())
+        tasks = [role.task for role in roles.values() if role.task is not None] + list(
+            self._pair_tasks.values()
+        )
         self._pair_tasks.clear()
         driver_tasks = list(self._driver_tasks)
         self._driver_tasks = set()
@@ -974,23 +1345,41 @@ class OnlineLink:
                 self._transport = _Transport(origin, resolver)
         return self._transport
 
-    async def wait_connected(self, timeout: float = 2.0, *, kind: str = "human") -> None:
+    async def wait_connected(
+        self, timeout: float = 2.0, *, kind: str = "human"
+    ) -> None:
         """Give the reader time to receive its initial state after enrollment."""
         role = self._roles.get(kind)
         if role is not None:
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(role.ready.wait(), timeout)
 
-    async def _request(self, role: _Role, path: str, *, body: dict | None = None, rid: str | None = None,
-                       query: dict | None = None, before_send: Callable[[], None] | None = None,
-                       raw_body: tuple[bytes, str] | None = None) -> dict:
+    async def _request(
+        self,
+        role: _Role,
+        path: str,
+        *,
+        body: dict | None = None,
+        rid: str | None = None,
+        query: dict | None = None,
+        before_send: Callable[[], None] | None = None,
+        raw_body: tuple[bytes, str] | None = None,
+    ) -> dict:
         install = self._install
         transport = await self._get_transport()
         for attempt in range(2):
             async with role.token_lock:
                 if role.token is None:
-                    data = await transport.json("/v1/auth/enroll/refresh", install.token, body={"kind": role.kind})
-                    if data.get("installation_id") != install.installation_id or not _matches(_BEARER, data.get("token")):
+                    data = await transport.json(
+                        "/v1/auth/enroll/refresh",
+                        install.token,
+                        body={"kind": role.kind},
+                    )
+                    if data.get(
+                        "installation_id"
+                    ) != install.installation_id or not _matches(
+                        _BEARER, data.get("token")
+                    ):
                         raise OnlineError("remote_protocol", 502)
                     role.profile = _profile(data.get("profile"), role.kind, role.uid)
                     role.token = data["token"]
@@ -1000,7 +1389,9 @@ class OnlineLink:
             try:
                 if raw_body is not None:
                     return await transport.json(path, token, raw_body=raw_body)
-                return await transport.json(path, token, body=body, rid=rid, query=query)
+                return await transport.json(
+                    path, token, body=body, rid=rid, query=query
+                )
             except OnlineError as exc:
                 if exc.code != "unauthorized" or attempt:
                     raise
@@ -1012,19 +1403,31 @@ class OnlineLink:
     def state(self, *, allow_write: bool = True) -> dict:
         human = self._roles.get("human")
         install = self._saved_install
-        connected = human is not None and human.ready.is_set() and human.socket is not None and not human.socket.closed
-        data = deepcopy({
-            "configured": install is not None or self._storage_error,
-            "active": self._install is not None, "auto_login": self._auto_login,
-            "connected": connected, "writable": not self._closed and allow_write,
-            "allow_http": self._policy.allow_http,
-            "allow_http_locked": self._allow_http_forced,
-            "base_url": install.origin if install is not None else None,
-            "profiles": {kind: self._roles[kind].profile if kind in self._roles else None for kind in _ROLES},
-            "lobby": self._lobby if connected else None,
-            "room": self.role_view("human") if connected else None,
-            "installation_seated_rooms": self.installation_seated_rooms(),
-        })
+        connected = (
+            human is not None
+            and human.ready.is_set()
+            and human.socket is not None
+            and not human.socket.closed
+        )
+        data = deepcopy(
+            {
+                "configured": install is not None or self._storage_error is not None,
+                "active": self._install is not None,
+                "auto_login": self._auto_login,
+                "connected": connected,
+                "writable": not self._closed and allow_write,
+                "allow_http": self._policy.allow_http,
+                "allow_http_locked": self._allow_http_forced,
+                "base_url": install.origin if install is not None else None,
+                "profiles": {
+                    kind: self._roles[kind].profile if kind in self._roles else None
+                    for kind in _ROLES
+                },
+                "lobby": self._lobby if connected else None,
+                "room": self.role_view("human") if connected else None,
+                "installation_seated_rooms": self.installation_seated_rooms(),
+            }
+        )
         if (agent_room := self.agent_room()) is not None:
             data["agent_room"] = agent_room
         if connected and human.spectator is not None:
@@ -1035,28 +1438,44 @@ class OnlineLink:
 
     def _spectator_takeover_available(self, human: _Role) -> bool:
         watched = human.spectator
-        if (watched is None or human.spectator_takeover is None or human.room_id is not None
-                or watched.get("status") != "playing" or watched.get("room_id") != human.spectator_id):
+        if (
+            watched is None
+            or human.spectator_takeover is None
+            or human.room_id is not None
+            or watched.get("status") != "playing"
+            or watched.get("room_id") != human.spectator_id
+        ):
             return False
         agent = self._current_room(self._roles.get("agent"))
-        return (agent is not None and agent.get("room_id") == human.spectator_id
-                and agent.get("status") == "playing" and self.owns_agent_seat(agent)
-                and human.spectator_takeover == (agent["seat"], agent.get("chair_epoch"))
-                and self._binding(agent) != self._takeover_fence)
+        return (
+            agent is not None
+            and agent.get("room_id") == human.spectator_id
+            and agent.get("status") == "playing"
+            and self.owns_agent_seat(agent)
+            and human.spectator_takeover == (agent["seat"], agent.get("chair_epoch"))
+            and self._binding(agent) != self._takeover_fence
+        )
 
     def installation_seated_rooms(self) -> list[str]:
         """Advisory live room IDs; paired views count once, spectators never count."""
         rooms = set()
         for role in self._roles.values():
             current = self._current_room(role)
-            if role.spectator_id is not None or current is None or current.get("status") not in _LIVE:
+            if (
+                role.spectator_id is not None
+                or current is None
+                or current.get("status") not in _LIVE
+            ):
                 continue
             room = current["room_id"]
             if current.get("status") in {"waiting", "starting"}:
                 # Waiting memberships may not have a numbered chair yet.
                 seated = self._waiting_member(role, current)
             else:
-                seated = current.get("viewer_role") == "player" and type(current.get("seat")) is int
+                seated = (
+                    current.get("viewer_role") == "player"
+                    and type(current.get("seat")) is int
+                )
             if seated:
                 rooms.add(room)
         return sorted(rooms)
@@ -1081,19 +1500,37 @@ class OnlineLink:
         game = games.maybe_get(kind)
         # This is an advisory hint: the authority also checks memberships
         # that have not yet acquired a chair, and revalidates every write.
-        can_start = (status == "waiting" and owned and ready and game is not None
-                     and game.players.min <= len(occupied) <= game.players.max
-                     and all(row["seat"] is not None and row["ready"] for row in room.get("occupants", []))
-                     and all(chair.get("ready") is True for chair in occupied))
-        return {"id": room_id, "kind": kind, "status": status, "owned": owned,
-                "ready": ready, "can_start": can_start, "agent_driving": self.agent_driving(room),
-                "seated": True}
+        can_start = (
+            status == "waiting"
+            and owned
+            and ready
+            and game is not None
+            and game.players.min <= len(occupied) <= game.players.max
+            and all(
+                row["seat"] is not None and row["ready"]
+                for row in room.get("occupants", [])
+            )
+            and all(chair.get("ready") is True for chair in occupied)
+        )
+        return {
+            "id": room_id,
+            "kind": kind,
+            "status": status,
+            "owned": owned,
+            "ready": ready,
+            "can_start": can_start,
+            "agent_driving": self.agent_driving(room),
+            "seated": True,
+        }
 
     @staticmethod
     def _waiting_member(role: _Role, room: dict) -> bool:
         if "occupants" in room:
             return any(row.get("identity_id") == role.uid for row in room["occupants"])
-        return role.admitted_room == room["room_id"] or room.get("host_identity") == role.uid
+        return (
+            role.admitted_room == room["room_id"]
+            or room.get("host_identity") == role.uid
+        )
 
     def _paired_waiting_follower(self, role: _Role, room: dict) -> bool:
         """The paired human may hold only a follower view of the AI's waiting seat."""
@@ -1110,8 +1547,12 @@ class OnlineLink:
         role = self._roles.get("agent")
         chair = self._viewer_chair(room)
         profile = (chair or {}).get("profile")
-        if (role is not None and isinstance(profile, dict) and profile.get("identity_id") == role.uid
-                and profile.get("kind") == "agent"):
+        if (
+            role is not None
+            and isinstance(profile, dict)
+            and profile.get("identity_id") == role.uid
+            and profile.get("kind") == "agent"
+        ):
             return chair
         return None
 
@@ -1120,16 +1561,27 @@ class OnlineLink:
         seat = room.get("seat")
         if type(seat) is not int or room.get("viewer_role") != "player":
             return None
-        matches = [chair for chair in room.get("chairs", ()) if type(chair.get("seat")) is int and seat == chair["seat"]]
-        return matches[0] if len(matches) == 1 and matches[0].get("occupied") is True else None
+        matches = [
+            chair
+            for chair in room.get("chairs", ())
+            if type(chair.get("seat")) is int and seat == chair["seat"]
+        ]
+        return (
+            matches[0]
+            if len(matches) == 1 and matches[0].get("occupied") is True
+            else None
+        )
 
     def owns_agent_seat(self, room: dict) -> bool:
         return self._agent_chair(room) is not None
 
     @staticmethod
     def _binding(room: dict) -> tuple[str, int, int] | None:
-        if (room.get("viewer_role") == "player" and _matches(_ROOM, room.get("room_id"))
-                and all(_room_version(room.get(key)) for key in ("seat", "chair_epoch"))):
+        if (
+            room.get("viewer_role") == "player"
+            and _matches(_ROOM, room.get("room_id"))
+            and all(_room_version(room.get(key)) for key in ("seat", "chair_epoch"))
+        ):
             return room["room_id"], room["seat"], room["chair_epoch"]
         return None
 
@@ -1138,7 +1590,11 @@ class OnlineLink:
         if binding is None or binding == self._takeover_fence:
             return False
         control = self._control
-        if control is not None and binding == (control["room_id"], control["seat"], control["chair_epoch"]):
+        if control is not None and binding == (
+            control["room_id"],
+            control["seat"],
+            control["chair_epoch"],
+        ):
             return control["agent_driving"]
         return self.owns_agent_seat(room)
 
@@ -1149,8 +1605,15 @@ class OnlineLink:
 
     @staticmethod
     def _current_room(role: _Role | None) -> dict | None:
-        if (role is not None and role.ready.is_set() and role.socket is not None and not role.socket.closed
-                and role.room is not None and _matches(_ROOM, role.room_id) and role.room.get("room_id") == role.room_id):
+        if (
+            role is not None
+            and role.ready.is_set()
+            and role.socket is not None
+            and not role.socket.closed
+            and role.room is not None
+            and _matches(_ROOM, role.room_id)
+            and role.room.get("room_id") == role.room_id
+        ):
             return role.room
         return None
 
@@ -1158,21 +1621,36 @@ class OnlineLink:
         return self._room_view(self._current_room(self._roles.get(kind)))
 
     def _room_view(self, room: dict | None) -> dict | None:
-        return deepcopy({**room, "agent_driving": self.agent_driving(room)}) if room is not None else None
+        return (
+            deepcopy({**room, "agent_driving": self.agent_driving(room)})
+            if room is not None
+            else None
+        )
+
     def chat_room_id(self, requested: str | None = None) -> str | None:
         """Resolve a current or watched room without copying board projections."""
         human = self._roles.get("human")
-        if (human is not None and human.ready.is_set() and human.socket is not None and not human.socket.closed
-                and human.spectator is not None and human.spectator.get("room_id") == human.spectator_id
-                and (requested is None or requested == human.spectator_id)):
+        if (
+            human is not None
+            and human.ready.is_set()
+            and human.socket is not None
+            and not human.socket.closed
+            and human.spectator is not None
+            and human.spectator.get("room_id") == human.spectator_id
+            and (requested is None or requested == human.spectator_id)
+        ):
             return human.spectator_id
         for kind in _ROLES:
             current = self._current_room(self._roles.get(kind))
-            if current is not None and (requested is None or requested == current["room_id"]):
+            if current is not None and (
+                requested is None or requested == current["room_id"]
+            ):
                 return current["room_id"]
         return None
 
-    def subscribe_room(self, kind: str, callback: Callable[[dict | None], None]) -> Callable[[], None]:
+    def subscribe_room(
+        self, kind: str, callback: Callable[[dict | None], None]
+    ) -> Callable[[], None]:
         callbacks = self._callbacks[kind]
         callbacks.append(callback)
 
@@ -1184,7 +1662,9 @@ class OnlineLink:
 
     def _set_room(self, role: _Role, room: dict | None, seq: int = -1) -> None:
         changed = role.room != room
-        if room is not None and (role.admitted_room != room.get("room_id") or room.get("status") not in _LIVE):
+        if room is not None and (
+            role.admitted_room != room.get("room_id") or room.get("status") not in _LIVE
+        ):
             role.admitted_room = None
         if room is None:
             role.room_chat_scope = None
@@ -1208,8 +1688,14 @@ class OnlineLink:
         self._set_room(role, None)
         # The local control intent needs the AI role to still hold the seat:
         # a human-only copy would keep claiming "AI is driving" after it left.
-        if self._control is not None and self._control["room_id"] == room and (
-                role.kind == "agent" or not any(peer.room_id == room for peer in self._roles.values())):
+        if (
+            self._control is not None
+            and self._control["room_id"] == room
+            and (
+                role.kind == "agent"
+                or not any(peer.room_id == room for peer in self._roles.values())
+            )
+        ):
             self._control = None
             self._control_revision += 1
         self._remember_resume()
@@ -1217,24 +1703,48 @@ class OnlineLink:
     def _schedule_pair(self, human: _Role) -> None:
         agent = self._roles.get("agent")
         room = self._current_room(human)
-        if (self._roles.get("human") is not human or room is None or room.get("status") not in _LIVE
-                or agent is None or not agent.ready.is_set()):
+        if (
+            self._roles.get("human") is not human
+            or room is None
+            or room.get("status") not in _LIVE
+            or agent is None
+            or not agent.ready.is_set()
+        ):
             return
         room_id = room["room_id"]
         existing = self._current_room(agent)
-        if (agent.spectator_id is not None or agent.excluded_room == room_id or room_id in self._pair_tasks
-                or (agent.room_id is not None and (existing is None or existing.get("status") in _LIVE))):
+        if (
+            agent.spectator_id is not None
+            or agent.excluded_room == room_id
+            or room_id in self._pair_tasks
+            or (
+                agent.room_id is not None
+                and (existing is None or existing.get("status") in _LIVE)
+            )
+        ):
             return
+
         # A reader cannot wait on a response that its own socket must consume.
         async def follow():
             try:
                 async with self._gate:
                     current = self._current_room(human)
                     agent_room = self._current_room(agent)
-                    if (self._roles.get("agent") is agent and current is not None and current["room_id"] == room_id
-                            and current.get("status") in _LIVE and agent.excluded_room != room_id
-                            and agent.spectator_id is None and (agent.room_id is None or
-                                (agent_room is not None and agent_room.get("status") in _TERMINAL))):
+                    if (
+                        self._roles.get("agent") is agent
+                        and current is not None
+                        and current["room_id"] == room_id
+                        and current.get("status") in _LIVE
+                        and agent.excluded_room != room_id
+                        and agent.spectator_id is None
+                        and (
+                            agent.room_id is None
+                            or (
+                                agent_room is not None
+                                and agent_room.get("status") in _TERMINAL
+                            )
+                        )
+                    ):
                         # A denied advisory follow must not displace a different selection.
                         with suppress(OnlineError):
                             await self._follow(agent, room_id)
@@ -1242,30 +1752,46 @@ class OnlineLink:
                 if self._pair_tasks.get(room_id) is asyncio.current_task():
                     self._pair_tasks.pop(room_id, None)
 
-        self._pair_tasks[room_id] = asyncio.create_task(follow(), name="gamehub-paired-room")
+        self._pair_tasks[room_id] = asyncio.create_task(
+            follow(), name="gamehub-paired-room"
+        )
 
     def _remember_resume(self) -> None:
         """Persist subscription intent without rewriting unchanged state on every frame."""
-        record: dict = {"rooms": {kind: role.room_id for kind, role in self._roles.items()
-                                  if _matches(_ROOM, role.room_id)}}
+        record: dict = {
+            "rooms": {
+                kind: role.room_id
+                for kind, role in self._roles.items()
+                if _matches(_ROOM, role.room_id)
+            }
+        }
         human = self._roles.get("human")
         if human is not None and _matches(_ROOM, human.spectator_id):
             record["spectator"] = human.spectator_id
-        if self._control is not None and self._control["room_id"] in record["rooms"].values():
+        if (
+            self._control is not None
+            and self._control["room_id"] in record["rooms"].values()
+        ):
             record["control"] = self._control
-        if excluded := {kind: role.excluded_room for kind, role in self._roles.items() if role.excluded_room is not None}:
+        if excluded := {
+            kind: role.excluded_room
+            for kind, role in self._roles.items()
+            if role.excluded_room is not None
+        }:
             record["excluded"] = excluded
         deleting = record == {"rooms": {}}
         # A same-process reconnect uses current intent even if storage fails.
         self._resume = {} if deleting else record
         # A clear must bypass write cooldown so a full disk cannot pin stale intent.
-        if record == self._resume_last or (not deleting and time.monotonic() < self._resume_retry_at):
+        if record == self._resume_last or (
+            not deleting and time.monotonic() < self._resume_retry_at
+        ):
             return
         try:
             if deleting:
-                self._resume_path.unlink(missing_ok=True)
+                secure_store.remove_local_file(self._resume_path)
             else:
-                _write_local_json(self._resume_path, record)
+                secure_store.write_advisory_json(self._resume_path, record)
         except OSError:
             self._resume_retry_at = time.monotonic() + 5.0
             _LOG.warning("GameHub online resume record could not be written")
@@ -1289,12 +1815,18 @@ class OnlineLink:
         binding = self._binding(current)
         if binding is None or binding[0] != room or not self.agent_driving(current):
             return False
-        self._control = dict(zip(("room_id", "seat", "chair_epoch"), binding), agent_driving=False)
+        self._control = dict(
+            zip(("room_id", "seat", "chair_epoch"), binding, strict=False),
+            agent_driving=False,
+        )
         self._control_changed(room)
         return True
 
     def _set_control(self, human: _Role, room: str, payload: dict) -> dict:
-        if payload.keys() != {"agent_driving"} or type(payload["agent_driving"]) is not bool:
+        if (
+            payload.keys() != {"agent_driving"}
+            or type(payload["agent_driving"]) is not bool
+        ):
             raise OnlineError("invalid_request")
         if human.spectator_id is not None:
             # 观战仍是观战：本地执子开关只属于该席玩家，不开放写。
@@ -1306,7 +1838,9 @@ class OnlineLink:
         if binding == self._takeover_fence:
             # 刚接管的旧代次不能被本地执子开关沿用。
             raise OnlineError("stale_epoch", 409)
-        control = dict(zip(("room_id", "seat", "chair_epoch"), binding), **payload)
+        control = dict(
+            zip(("room_id", "seat", "chair_epoch"), binding, strict=False), **payload
+        )
         if control != self._control:
             self._control = control
             self._control_changed(room)
@@ -1314,7 +1848,9 @@ class OnlineLink:
         self._schedule_pair(human)
         return {"applied": True, "room_id": room, **payload}
 
-    def _publish_driver(self, room: str, binding: tuple[str, int, int], driving: bool) -> None:
+    def _publish_driver(
+        self, room: str, binding: tuple[str, int, int], driving: bool
+    ) -> None:
         """Publish who acts for this seat (display hint, best effort).
 
         The human's own socket carries every change, so a rapid on→off cannot
@@ -1329,7 +1865,9 @@ class OnlineLink:
             self._start_driver_loop(room)
 
     def _start_driver_loop(self, room: str) -> None:
-        task = asyncio.create_task(self._driver_loop(room), name=f"gamehub-driver-{room}")
+        task = asyncio.create_task(
+            self._driver_loop(room), name=f"gamehub-driver-{room}"
+        )
         self._driver_current[room] = task
         self._driver_tasks.add(task)
         task.add_done_callback(lambda done: self._driver_done(room, done))
@@ -1368,17 +1906,35 @@ class OnlineLink:
             binding, driving = item
             human = self._roles.get("human")
             agent = self._roles.get("agent") if driving else None
-            if (human is None or not human.ready.is_set() or human.socket is None or human.socket.closed
-                    or (driving and (agent is None or not agent.ready.is_set()
-                                     or agent.socket is None or agent.socket.closed))):
+            if (
+                human is None
+                or not human.ready.is_set()
+                or human.socket is None
+                or human.socket.closed
+                or (
+                    driving
+                    and (
+                        agent is None
+                        or not agent.ready.is_set()
+                        or agent.socket is None
+                        or agent.socket.closed
+                    )
+                )
+            ):
                 # Keep the last desired state until the connection that must
                 # carry it is ready; `_flush_driver` re-kicks on a ready edge.
                 self._driver_wanted.setdefault(room, item)
                 self._driver_parked.add(room)
                 return
-            payload = {"seat": binding[1], "expected_chair_epoch": binding[2], "driving": driving}
+            payload = {
+                "seat": binding[1],
+                "expected_chair_epoch": binding[2],
+                "driving": driving,
+            }
             try:
-                await self._socket_command(human, "room.driver", payload, room, uuid4().hex)
+                await self._socket_command(
+                    human, "room.driver", payload, room, uuid4().hex
+                )
                 failures = 0
             except asyncio.CancelledError:
                 raise
@@ -1405,7 +1961,11 @@ class OnlineLink:
         """Opaque local selection scope; not a remote authentication credential."""
         role = self._roles.get("human")
         current = self._current_room(role)
-        if current is not None and current["room_id"] == room and current.get("status") in ("waiting", "starting", "playing"):
+        if (
+            current is not None
+            and current["room_id"] == room
+            and current.get("status") in ("waiting", "starting", "playing")
+        ):
             return role.room_chat_scope
         return None
 
@@ -1413,14 +1973,22 @@ class OnlineLink:
         """The agent's own room scope, including a seat it is delegated to drive."""
         role = self._roles.get("agent")
         current = self._current_room(role)
-        if current is not None and current["room_id"] == room and current.get("status") in _LIVE:
+        if (
+            current is not None
+            and current["room_id"] == room
+            and current.get("status") in _LIVE
+        ):
             return role.room_chat_scope
         return None
 
     def terminal_chat_scope(self, room: str, *, kind: str = "human") -> str | None:
         role = self._roles.get(kind)
         current = self._current_room(role)
-        if current is not None and current["room_id"] == room and current.get("status") in _TERMINAL:
+        if (
+            current is not None
+            and current["room_id"] == room
+            and current.get("status") in _TERMINAL
+        ):
             return role.room_chat_scope
         return None
 
@@ -1430,8 +1998,13 @@ class OnlineLink:
 
     def lobby_agent_scope(self) -> tuple[str, str] | None:
         agent = self._roles.get("agent")
-        if (agent is not None and agent.ready.is_set() and agent.socket is not None and not agent.socket.closed
-                and agent.lobby_generation is not None):
+        if (
+            agent is not None
+            and agent.ready.is_set()
+            and agent.socket is not None
+            and not agent.socket.closed
+            and agent.lobby_generation is not None
+        ):
             return agent.uid, agent.lobby_generation
         return None
 
@@ -1441,15 +2014,24 @@ class OnlineLink:
 
     def lobby_ingress_live(self, kind: str, generation: str) -> bool:
         role = self._roles.get(kind)
-        return (role is not None and role.ready.is_set() and role.socket is not None and not role.socket.closed
-                and role.lobby_generation == generation and role.spectator_id is None)
+        return (
+            role is not None
+            and role.ready.is_set()
+            and role.socket is not None
+            and not role.socket.closed
+            and role.lobby_generation == generation
+            and role.spectator_id is None
+        )
 
     def lobby_live_ingress(self) -> set[tuple[str, str]]:
         """Snapshot the live lobby subscriptions for an unbatched outbound send."""
-        return {(kind, generation) for kind in ("human", "agent")
-                if (role := self._roles.get(kind)) is not None
-                and (generation := role.lobby_generation) is not None
-                and self.lobby_ingress_live(kind, generation)}
+        return {
+            (kind, generation)
+            for kind in ("human", "agent")
+            if (role := self._roles.get(kind)) is not None
+            and (generation := role.lobby_generation) is not None
+            and self.lobby_ingress_live(kind, generation)
+        }
 
     def is_local_human(self, uid: str) -> bool:
         human = self._roles.get("human")
@@ -1461,7 +2043,9 @@ class OnlineLink:
 
     def self_display(self, kind: str) -> str:
         role = self._roles.get(kind)
-        display = role.profile.get("display") if role is not None and role.profile else None
+        display = (
+            role.profile.get("display") if role is not None and role.profile else None
+        )
         return display if isinstance(display, str) else ""
 
     def live_store(self) -> LiveChatStore:
@@ -1500,7 +2084,10 @@ class OnlineLink:
         """Record one locally-authored lobby line for quote-only mention checks."""
         if not _matches(_LOBBY_MSG_ID, msg_id):
             return
-        self._own_lobby[msg_id] = (text if isinstance(text, str) else "", display if isinstance(display, str) else "")
+        self._own_lobby[msg_id] = (
+            text if isinstance(text, str) else "",
+            display if isinstance(display, str) else "",
+        )
         self._own_lobby.move_to_end(msg_id)
         if len(self._own_lobby) > 512:
             self._own_lobby.popitem(last=False)
@@ -1511,29 +2098,56 @@ class OnlineLink:
     def is_own_lobby(self, msg_id: str) -> bool:
         return isinstance(msg_id, str) and msg_id in self._own_lobby
 
-    async def _stage_attachment(self, role: _Role, media: Attachment, write: LobbyMediaWrite | None,
-                                before_send: Callable[[], None]) -> str:
+    async def _stage_attachment(
+        self,
+        role: _Role,
+        media: Attachment,
+        write: LobbyMediaWrite | None,
+        before_send: Callable[[], None],
+    ) -> str:
         """Upload once per stable write guard; the room and lobby share this endpoint."""
-        if write is None or media.kind not in MEDIA_KINDS or not 0 < len(media.data) <= _MAX_MEDIA_UPLOAD:
+        if (
+            write is None
+            or media.kind not in MEDIA_KINDS
+            or not 0 < len(media.data) <= _MAX_MEDIA_UPLOAD
+        ):
             raise OnlineError("invalid_request")
         if write.media_id is None:
-            uploaded = await self._request(role, f"/v1/lobby/media/{media.kind}",
-                                           raw_body=(media.data, media.mime), before_send=before_send)
-            if uploaded.keys() != {"media_id"} or not _matches(MEDIA_ID, uploaded["media_id"]):
+            uploaded = await self._request(
+                role,
+                f"/v1/lobby/media/{media.kind}",
+                raw_body=(media.data, media.mime),
+                before_send=before_send,
+            )
+            if uploaded.keys() != {"media_id"} or not _matches(
+                MEDIA_ID, uploaded["media_id"]
+            ):
                 raise OnlineError("remote_protocol", 502)
             write.media_id = uploaded["media_id"]
         return write.media_id
 
     def _cache_attachment(self, media: Attachment, media_id: str) -> None:
         if self._cache_chat_media is not None:
-            self._cache_chat_media(media.kind, media_id, hashlib.sha256(media.data).hexdigest(), media.data)
+            self._cache_chat_media(
+                media.kind, media_id, hashlib.sha256(media.data).hexdigest(), media.data
+            )
 
-    async def reply_in_lobby(self, scope: tuple[str, str], ingress: set[tuple[str, str]], payload: dict, *,
-                             media: Attachment | None = None, write: LobbyMediaWrite | None = None,
-                             current: Callable[[], bool] | None = None) -> dict:
+    async def reply_in_lobby(
+        self,
+        scope: tuple[str, str],
+        ingress: set[tuple[str, str]],
+        payload: dict,
+        *,
+        media: Attachment | None = None,
+        write: LobbyMediaWrite | None = None,
+        current: Callable[[], bool] | None = None,
+    ) -> dict:
         def live() -> bool:
-            return (self.lobby_agent_scope() == scope and all(self.lobby_ingress_live(*source) for source in ingress)
-                    and (current is None or current()))
+            return (
+                self.lobby_agent_scope() == scope
+                and all(self.lobby_ingress_live(*source) for source in ingress)
+                and (current is None or current())
+            )
 
         def before_upload() -> None:
             if not live():
@@ -1545,29 +2159,55 @@ class OnlineLink:
             role = self._roles["agent"]
             rid = uuid4().hex
             if media is not None:
-                media_id = await self._stage_attachment(role, media, write, before_upload)
+                media_id = await self._stage_attachment(
+                    role, media, write, before_upload
+                )
                 if not live():
                     return {"applied": False}
                 self._cache_attachment(media, media_id)
-                payload = {**payload, "media": {"kind": media.kind, "media_id": media_id}}
+                payload = {
+                    **payload,
+                    "media": {"kind": media.kind, "media_id": media_id},
+                }
                 rid = write.rid
             try:
-                result = await self._socket_command(role, "lobby.chat", payload, None, rid, may_send=live)
+                result = await self._socket_command(
+                    role, "lobby.chat", payload, None, rid, may_send=live
+                )
             except _SocketSendFenced:
                 return {"applied": False}
             msg_id, seq = result.get("msg_id"), result.get("seq")
-            if (result.get("applied") is not True or not _matches(_LOBBY_MSG_ID, msg_id)
-                    or type(seq) is not int or not 0 < seq < (1 << 63)):
+            if (
+                result.get("applied") is not True
+                or not _matches(_LOBBY_MSG_ID, msg_id)
+                or type(seq) is not int
+                or not 0 < seq < (1 << 63)
+            ):
                 raise OnlineError("remote_protocol", 502)
-            self.remember_own_lobby(msg_id, str(payload.get("text") or ""), self.self_display("agent"))
+            self.remember_own_lobby(
+                msg_id, str(payload.get("text") or ""), self.self_display("agent")
+            )
             return result
 
-    async def reply_as_agent(self, room: str, scope: str, text: str, *, media: Attachment | None = None,
-                             write: LobbyMediaWrite | None = None,
-                             current: Callable[[], bool] | None = None) -> dict:
+    async def reply_as_agent(
+        self,
+        room: str,
+        scope: str,
+        text: str,
+        *,
+        media: Attachment | None = None,
+        write: LobbyMediaWrite | None = None,
+        current: Callable[[], bool] | None = None,
+    ) -> dict:
         def live() -> bool:
-            scopes = {value for value in (self.room_chat_scope(room), self.agent_room_chat_scope(room))
-                      if value is not None}
+            scopes = {
+                value
+                for value in (
+                    self.room_chat_scope(room),
+                    self.agent_room_chat_scope(room),
+                )
+                if value is not None
+            }
             return scope in scopes and (current is None or current())
 
         def before_send() -> None:
@@ -1579,20 +2219,37 @@ class OnlineLink:
                 return {"applied": False}
             agent = self._roles.get("agent")
             current_room = self._current_room(agent)
-            if (current_room is None or current_room["room_id"] != room
-                    or current_room.get("status") not in _LIVE):
+            if (
+                current_room is None
+                or current_room["room_id"] != room
+                or current_room.get("status") not in _LIVE
+            ):
                 return {"applied": False}
-            payload, rid = {"text": text}, write.rid if write is not None else uuid4().hex
+            payload, rid = (
+                {"text": text},
+                write.rid if write is not None else uuid4().hex,
+            )
             if media is not None:
-                media_id = await self._stage_attachment(agent, media, write, before_send)
+                media_id = await self._stage_attachment(
+                    agent, media, write, before_send
+                )
                 if not live():
                     return {"applied": False}
                 self._cache_attachment(media, media_id)
-                payload = {**payload, "media": {"kind": media.kind, "media_id": media_id}}
-            result = await self._command_locked(agent, "room.chat", room, payload, rid, before_send=before_send)
+                payload = {
+                    **payload,
+                    "media": {"kind": media.kind, "media_id": media_id},
+                }
+            result = await self._command_locked(
+                agent, "room.chat", room, payload, rid, before_send=before_send
+            )
             msg_id, seq = result.get("msg_id"), result.get("chat_seq")
-            if (result.get("applied") is not True or not _matches(_LOBBY_MSG_ID, msg_id)
-                    or type(seq) is not int or not 0 < seq < (1 << 63)):
+            if (
+                result.get("applied") is not True
+                or not _matches(_LOBBY_MSG_ID, msg_id)
+                or type(seq) is not int
+                or not 0 < seq < (1 << 63)
+            ):
                 raise OnlineError("remote_protocol", 502)
             return result
 
@@ -1607,7 +2264,8 @@ class OnlineLink:
         transport = await self._get_transport()
         try:
             async with transport.session.get(
-                transport.origin.with_path(f"/v1/lobby/media/{kind}/{media_id}"), allow_redirects=False,
+                transport.origin.with_path(f"/v1/lobby/media/{kind}/{media_id}"),
+                allow_redirects=False,
             ) as response:
                 if response.status != 200:
                     raise OnlineError("remote_protocol", 502)
@@ -1630,7 +2288,10 @@ class OnlineLink:
                     raise OnlineError("remote_protocol", 502)
                 ws = await (await self._get_transport()).socket(data["ticket"])
                 welcome = self._frame(await ws.receive(timeout=6))
-                if welcome.get("type") != "welcome" or welcome["payload"].get("identity_id") != role.uid:
+                if (
+                    welcome.get("type") != "welcome"
+                    or welcome["payload"].get("identity_id") != role.uid
+                ):
                     raise OnlineError("remote_protocol", 502)
                 role.socket = ws
                 self._seed_resume(role)
@@ -1646,15 +2307,32 @@ class OnlineLink:
                 if role.room_id is not None:
                     await self._send(ws, "room.subscribe", {}, room=role.room_id)
                 elif role.spectator_id is not None:
-                    await self._send(ws, "spectate.subscribe", {}, room=role.spectator_id, rid=uuid4().hex)
+                    await self._send(
+                        ws,
+                        "spectate.subscribe",
+                        {},
+                        room=role.spectator_id,
+                        rid=uuid4().hex,
+                    )
                 role.ready.set()
                 self._flush_driver()
-                if role.kind == "agent" and (human := self._roles.get("human")) is not None:
+                if (
+                    role.kind == "agent"
+                    and (human := self._roles.get("human")) is not None
+                ):
                     self._schedule_pair(human)
                 delay = 1
                 async for message in ws:
                     await self._on_frame(role, self._frame(message), ws=ws)
-            except (OnlineError, ClientError, OSError, asyncio.TimeoutError, RecursionError, TypeError, ValueError):
+            except (
+                OnlineError,
+                ClientError,
+                OSError,
+                asyncio.TimeoutError,
+                RecursionError,
+                TypeError,
+                ValueError,
+            ):
                 pass
             finally:
                 self._connection_lost(role)
@@ -1691,8 +2369,15 @@ class OnlineLink:
         return data
 
     @staticmethod
-    async def _send(ws, command: str, payload: dict, *, room: str | None = None, rid: str | None = None,
-                    may_send: Callable[[], bool] | None = None) -> None:
+    async def _send(
+        ws,
+        command: str,
+        payload: dict,
+        *,
+        room: str | None = None,
+        rid: str | None = None,
+        may_send: Callable[[], bool] | None = None,
+    ) -> None:
         frame = {"v": 1, "type": command, "payload": payload}
         if room is not None:
             frame["room"] = room
@@ -1717,11 +2402,19 @@ class OnlineLink:
         if not isinstance(raw, dict) or not isinstance(raw.get("moves"), list):
             raise OnlineError("remote_protocol", 502)
         next_seq = raw.get("next")
-        if next_seq is not None and (type(next_seq) is not int or not 0 <= next_seq < (1 << 63)):
+        if next_seq is not None and (
+            type(next_seq) is not int or not 0 <= next_seq < (1 << 63)
+        ):
             raise OnlineError("remote_protocol", 502)
-        return {"moves": raw["moves"], "truncated": raw.get("truncated") is True, "next": next_seq}
+        return {
+            "moves": raw["moves"],
+            "truncated": raw.get("truncated") is True,
+            "next": next_seq,
+        }
 
-    def _waiting_fields(self, role: _Role, payload: dict, *, watching: bool = False) -> None:
+    def _waiting_fields(
+        self, role: _Role, payload: dict, *, watching: bool = False
+    ) -> None:
         # These three fields are waiting-room shapes, not general room state: the
         # authority only fills occupants for waiting rooms, and only emits
         # room_version / seat_transfer while waiting (server/gameplay.py). Popping
@@ -1743,49 +2436,120 @@ class OnlineLink:
         agent = self._roles.get("agent")
         uids = {row.get("identity_id") for row in rows}
         owner = None
-        if (role.kind == "human" and agent is not None and _room_version(version)
-                and isinstance(preview, dict) and preview.keys() == {"owner", "expected_version"}
-                and _room_version(preview["expected_version"]) and preview["expected_version"] == version):
+        if (
+            role.kind == "human"
+            and agent is not None
+            and _room_version(version)
+            and isinstance(preview, dict)
+            and preview.keys() == {"owner", "expected_version"}
+            and _room_version(preview["expected_version"])
+            and preview["expected_version"] == version
+        ):
             if preview["owner"] == "human" and agent.uid in uids:
                 owner = "human"
-            elif not watching and preview["owner"] == "agent" and role.uid in uids and agent.uid not in uids:
+            elif (
+                not watching
+                and preview["owner"] == "agent"
+                and role.uid in uids
+                and agent.uid not in uids
+            ):
                 owner = "agent"
         if owner is not None:
             payload["seat_transfer"] = {"owner": owner, "expected_version": version}
 
     @staticmethod
     def _public_spectator(payload: dict) -> dict:
-        if payload.get("viewer_role") != "spectator" or payload.get("seat") is not None or payload.get("chair_epoch") is not None:
+        if (
+            payload.get("viewer_role") != "spectator"
+            or payload.get("seat") is not None
+            or payload.get("chair_epoch") is not None
+        ):
             raise OnlineError("remote_protocol", 502)
-        result = {key: payload[key] for key in ("room_id", "kind", "seq", "version", "status", "viewer_role",
-                                                "turn", "outcome", "view", "room_version", "occupants",
-                                                "seat_transfer") if key in payload}
-        result["chairs"] = [{key: chair[key] for key in ("seat", "occupied", "ready", "profile", "driver") if key in chair}
-                            for chair in payload["chairs"]]
+        result = {
+            key: payload[key]
+            for key in (
+                "room_id",
+                "kind",
+                "seq",
+                "version",
+                "status",
+                "viewer_role",
+                "turn",
+                "outcome",
+                "view",
+                "room_version",
+                "occupants",
+                "seat_transfer",
+            )
+            if key in payload
+        }
+        result["chairs"] = [
+            {
+                key: chair[key]
+                for key in ("seat", "occupied", "ready", "profile", "driver")
+                if key in chair
+            }
+            for chair in payload["chairs"]
+        ]
         if payload.get("status") == "waiting":
             result["view"] = None
         elif isinstance(result.get("view"), dict):
-            result["view"] = {k: v for k, v in result["view"].items()
-                              if k not in {"hand", "hands", "deck", "rng", "legal", "choices", "drawn", "myTurn", "you"}}
+            result["view"] = {
+                k: v
+                for k, v in result["view"].items()
+                if k
+                not in {
+                    "hand",
+                    "hands",
+                    "deck",
+                    "rng",
+                    "legal",
+                    "choices",
+                    "drawn",
+                    "myTurn",
+                    "you",
+                }
+            }
         return result
 
     async def _on_frame(self, role: _Role, frame: dict, *, ws=None) -> None:
         if ws is not None and role.socket is not ws:
             return
-        typ, payload, room, rid = frame.get("type"), _clean_wire(frame["payload"]), frame.get("room"), frame.get("rid")
+        typ, payload, room, rid = (
+            frame.get("type"),
+            _clean_wire(frame["payload"]),
+            frame.get("room"),
+            frame.get("rid"),
+        )
         if not isinstance(typ, str):
             raise OnlineError("remote_protocol", 502)
         tracked = role.pending.get(rid) if _matches(_RID, rid) else None
         if typ == "room.state" and _matches(_ROOM, room):
             seq = frame.get("seq")
-            if (type(seq) is not int or payload.get("room_id", room) != room or not isinstance(payload.get("chairs"), list)
-                    or not all(isinstance(chair, dict) for chair in payload["chairs"])):
+            if (
+                type(seq) is not int
+                or payload.get("room_id", room) != room
+                or not isinstance(payload.get("chairs"), list)
+                or not all(isinstance(chair, dict) for chair in payload["chairs"])
+            ):
                 raise OnlineError("remote_protocol", 502)
             payload = {**payload, "room_id": room}
-            payload.pop("takeover_available", None)  # This browser hint is derived locally, not copied from the wire.
-            following = tracked is not None and not tracked[0].done() and tracked[1:] == (room, "room.subscribe")
-            watching = role.kind == "human" and (role.spectator_id == room or (
-                tracked is not None and not tracked[0].done() and tracked[1:] == (room, "spectate.subscribe")))
+            payload.pop(
+                "takeover_available", None
+            )  # This browser hint is derived locally, not copied from the wire.
+            following = (
+                tracked is not None
+                and not tracked[0].done()
+                and tracked[1:] == (room, "room.subscribe")
+            )
+            watching = role.kind == "human" and (
+                role.spectator_id == room
+                or (
+                    tracked is not None
+                    and not tracked[0].done()
+                    and tracked[1:] == (room, "spectate.subscribe")
+                )
+            )
             self._waiting_fields(role, payload, watching=watching)
             waiting = payload.get("status") in {"waiting", "starting"}
             game = payload.get("view")
@@ -1802,23 +2566,37 @@ class OnlineLink:
                         break
             if role.kind == "human" and not _matches(_GAME, payload.get("kind")):
                 agent = self._roles.get("agent")
-                if agent is not None and agent.admission_kind is not None and agent.admission_kind[0] == room:
+                if (
+                    agent is not None
+                    and agent.admission_kind is not None
+                    and agent.admission_kind[0] == room
+                ):
                     payload["kind"] = agent.admission_kind[1]
             if watching:
                 if role.room_id is not None:
                     raise OnlineError("remote_protocol", 502)
                 target = payload.get("takeover")
                 payload = self._public_spectator(payload)
-                if role.spectator_id != room or role.spectator is None or seq >= role.spectator["seq"]:
+                if (
+                    role.spectator_id != room
+                    or role.spectator is None
+                    or seq >= role.spectator["seq"]
+                ):
                     if role.spectator_id != room:
                         role.room_chat_seq = -1
                     role.spectator = {**payload, "seq": seq}
                     # Keep the authority preview private; compare with the live agent view when polled.
                     role.spectator_takeover = None
-                    if (payload.get("status") == "playing" and isinstance(target, dict)
-                            and target.keys() == {"seat", "expected_chair_epoch"}
-                            and all(_room_version(value) for value in target.values())):
-                        role.spectator_takeover = target["seat"], target["expected_chair_epoch"]
+                    if (
+                        payload.get("status") == "playing"
+                        and isinstance(target, dict)
+                        and target.keys() == {"seat", "expected_chair_epoch"}
+                        and all(_room_version(value) for value in target.values())
+                    ):
+                        role.spectator_takeover = (
+                            target["seat"],
+                            target["expected_chair_epoch"],
+                        )
                 role.spectator_id = room
                 role.lobby_paused = True
                 self._remember_resume()
@@ -1832,28 +2610,49 @@ class OnlineLink:
                 self._remember_resume()
             if not watching and role.room_id == room and seq >= role.room_seq:
                 if waiting and "occupants" in payload:
-                    role.admitted_room = room if self._waiting_member(role, payload) else None
+                    role.admitted_room = (
+                        room if self._waiting_member(role, payload) else None
+                    )
                 elif following and waiting and self._binding(payload) is None:
                     # The authority checks live occupancy for room.subscribe
                     # in these phases, even before it assigns a numbered chair.
                     role.admitted_room = room
                 # Notices are live-only and tied to exactly one turn phase.
                 payload.pop("notice", None)
-                if role.room is not None and role.room.get("turn") == payload.get("turn") and "notice" in role.room:
+                if (
+                    role.room is not None
+                    and role.room.get("turn") == payload.get("turn")
+                    and "notice" in role.room
+                ):
                     payload["notice"] = role.room["notice"]
                 self._set_room(role, payload, seq)
                 if role.kind == "human":
                     self._schedule_pair(role)
-                elif payload.get("status") in _TERMINAL and (human := self._roles.get("human")) is not None:
+                elif (
+                    payload.get("status") in _TERMINAL
+                    and (human := self._roles.get("human")) is not None
+                ):
                     self._schedule_pair(human)
         if tracked is not None:
             pending, expected_room, command = tracked
-            if not pending.done() and (typ == "room.error"
-                    or typ == "ack" and room == expected_room and command == "room.chat"
-                    or typ == "ack" and expected_room is None and command != "lobby.subscribe"
-                    or typ == "room.state" and room == expected_room
-                    and command not in {"lobby.subscribe", "room.chat", "spectate.unsubscribe"}):
-                if typ == "ack" and command in {"lobby.chat", "lobby.local_chat"} and room is not None:
+            if not pending.done() and (
+                typ == "room.error"
+                or typ == "ack"
+                and room == expected_room
+                and command == "room.chat"
+                or typ == "ack"
+                and expected_room is None
+                and command != "lobby.subscribe"
+                or typ == "room.state"
+                and room == expected_room
+                and command
+                not in {"lobby.subscribe", "room.chat", "spectate.unsubscribe"}
+            ):
+                if (
+                    typ == "ack"
+                    and command in {"lobby.chat", "lobby.local_chat"}
+                    and room is not None
+                ):
                     raise OnlineError("remote_protocol", 502)
                 if typ == "ack" and command == "spectate.unsubscribe":
                     if room is not None or type(payload.get("applied")) is not bool:
@@ -1866,12 +2665,17 @@ class OnlineLink:
                 pending.set_result((typ, payload))
 
         if typ == "lobby.state":
-            if rid is not None and (tracked is None or tracked[0].done() or tracked[2] != "lobby.subscribe"):
+            if rid is not None and (
+                tracked is None or tracked[0].done() or tracked[2] != "lobby.subscribe"
+            ):
                 return  # Ignore unrelated or replayed responses; startup and automatic restore are uncorrelated.
             if role.spectator_id is not None and role.ready.is_set():
                 return  # Do not revive the lobby from an old restore after entering another room.
-            if (not isinstance(payload.get("roster"), list)
-                    or role.kind == "human" and not isinstance(payload.get("rooms"), list)):
+            if (
+                not isinstance(payload.get("roster"), list)
+                or role.kind == "human"
+                and not isinstance(payload.get("rooms"), list)
+            ):
                 raise OnlineError("remote_protocol", 502)
             seq = payload.get("seq")
             # A correlated snapshot can never be older than what this role already
@@ -1880,18 +2684,33 @@ class OnlineLink:
             # means the frame belongs to another generation (stale socket, replayed
             # rid); reconnect instead of silently rolling the lobby back. Dropping it
             # quietly would leave the correlated future waiting for its 6s timeout.
-            if (room is not None or type(seq) is not int or not 0 <= seq < (1 << 63)
-                    or type(frame.get("seq")) is not int or frame["seq"] != seq
-                    or rid is not None and seq < role.lobby_seq):
+            if (
+                room is not None
+                or type(seq) is not int
+                or not 0 <= seq < (1 << 63)
+                or type(frame.get("seq")) is not int
+                or frame["seq"] != seq
+                or rid is not None
+                and seq < role.lobby_seq
+            ):
                 raise OnlineError("remote_protocol", 502)
             role.lobby_generation, role.lobby_seq = uuid4().hex, seq
             if role.kind == "human":
                 role.lobby_paused = False
                 role.restoring_lobby = False
                 # 服务端不再回放聊天事件：state 只承载目录/名单/序号。
-                self._lobby = {"rooms": [card for row in payload["rooms"][:512] if (card := _card(row)) is not None],
-                               "roster": [person for row in payload["roster"][:512]
-                                          if (person := _roster_row(row)) is not None]}
+                self._lobby = {
+                    "rooms": [
+                        card
+                        for row in payload["rooms"][:512]
+                        if (card := _card(row)) is not None
+                    ],
+                    "roster": [
+                        person
+                        for row in payload["roster"][:512]
+                        if (person := _roster_row(row)) is not None
+                    ],
+                }
             if rid is not None:
                 tracked[0].set_result((typ, {}))
         elif typ == "lobby.chat":
@@ -1899,17 +2718,28 @@ class OnlineLink:
         elif role.kind == "human" and self._lobby is not None:
             if typ == "presence" and _matches(_UID, payload.get("identity_id")):
                 uid = payload["identity_id"]
-                roster = [row for row in self._lobby["roster"] if isinstance(row, dict) and row.get("identity_id") != uid]
+                roster = [
+                    row
+                    for row in self._lobby["roster"]
+                    if isinstance(row, dict) and row.get("identity_id") != uid
+                ]
                 profile = _roster_row(payload.get("profile"))
-                if payload.get("online") is True and profile is not None and profile["identity_id"] == uid:
+                if (
+                    payload.get("online") is True
+                    and profile is not None
+                    and profile["identity_id"] == uid
+                ):
                     roster.append(profile)
                 self._lobby["roster"] = roster[-512:]
             elif typ == "lobby.directory":
                 removed, upserts = payload.get("removed"), payload.get("upserts")
                 if not isinstance(removed, list) or not isinstance(upserts, list):
                     raise OnlineError("remote_protocol", 502)
-                cards = {row["room_id"]: row for row in self._lobby["rooms"]
-                         if isinstance(row, dict) and _matches(_ROOM, row.get("room_id"))}
+                cards = {
+                    row["room_id"]: row
+                    for row in self._lobby["rooms"]
+                    if isinstance(row, dict) and _matches(_ROOM, row.get("room_id"))
+                }
                 for room_id in removed:
                     if _matches(_ROOM, room_id):
                         cards.pop(room_id, None)
@@ -1918,30 +2748,56 @@ class OnlineLink:
                         cards[card["room_id"]] = card
                 self._lobby["rooms"] = list(cards.values())[-512:]
 
-        if role.restoring_lobby and typ == "room.error" and rid is None and payload.get("code") == "spectator_readonly":
+        if (
+            role.restoring_lobby
+            and typ == "room.error"
+            and rid is None
+            and payload.get("code") == "spectator_readonly"
+        ):
             # Some authorities close the room subscription without leaving spectator mode.
             role.restoring_lobby = False
             await self._send(role.socket, "spectate.unsubscribe", {}, rid=uuid4().hex)
             await self._send(role.socket, "lobby.subscribe", {})
-        if role.spectator_id is not None and (typ == "room.closed" and room == role.spectator_id or (
-                typ == "room.error" and tracked is None and (room is None or room == role.spectator_id)
-                and isinstance(payload.get("code"), str) and payload["code"] in (_ROOM_DENIED | {"spectator_rate_limited"}))):
+        if role.spectator_id is not None and (
+            typ == "room.closed"
+            and room == role.spectator_id
+            or (
+                typ == "room.error"
+                and tracked is None
+                and (room is None or room == role.spectator_id)
+                and isinstance(payload.get("code"), str)
+                and payload["code"] in (_ROOM_DENIED | {"spectator_rate_limited"})
+            )
+        ):
             role.spectator_id = role.spectator = None
             role.spectator_takeover = None
             role.room_chat_seq = -1
             self._remember_resume()
             # The authority pauses lobby subscription while spectating.
             # An in-flight explicit exit will restore with a correlated request.
-            if not any(command == "spectate.unsubscribe" and not future.done()
-                       for future, _, command in role.pending.values()):
+            if not any(
+                command == "spectate.unsubscribe" and not future.done()
+                for future, _, command in role.pending.values()
+            ):
                 role.restoring_lobby = True
                 await self._send(role.socket, "lobby.subscribe", {})
-        if (typ == "room.error" and rid is None and isinstance(payload.get("code"), str)
-                and payload["code"] in _ROOM_DENIED and (room is None or room == role.room_id)):
+        if (
+            typ == "room.error"
+            and rid is None
+            and isinstance(payload.get("code"), str)
+            and payload["code"] in _ROOM_DENIED
+            and (room is None or room == role.room_id)
+        ):
             self._drop_room(role)
             await self._restore_lobby_if_paused(role)
-        elif typ == "room.profile" and room == role.spectator_id and role.spectator is not None:
-            role.spectator = self._update_room_profile(role.spectator, payload.get("profile"))
+        elif (
+            typ == "room.profile"
+            and room == role.spectator_id
+            and role.spectator is not None
+        ):
+            role.spectator = self._update_room_profile(
+                role.spectator, payload.get("profile")
+            )
         elif typ == "room.chat" and room == role.spectator_id:
             # 广播覆盖观战订阅；观战页是否展示由前端决定，镜像落库仍保持静默。
             if not self._accept_room_chat(role, room, payload):
@@ -1949,7 +2805,11 @@ class OnlineLink:
         elif role.room_id is not None and room == role.room_id:
             if typ in {"kicked", "room.closed", "chair.revoked"}:
                 self._drop_room(role)
-                if role.kind == "human" and typ == "room.closed" and role.spectator_id is None:
+                if (
+                    role.kind == "human"
+                    and typ == "room.closed"
+                    and role.spectator_id is None
+                ):
                     role.restoring_lobby = True
                     await self._send(role.socket, "lobby.subscribe", {})
                 else:
@@ -1957,17 +2817,33 @@ class OnlineLink:
             elif typ == "room.chat" and room == role.room_id:
                 if not self._accept_room_chat(role, room, payload):
                     raise OnlineError("remote_protocol", 502)
-            elif typ == "room.notice" and role.kind == "human" and role.room is not None:
+            elif (
+                typ == "room.notice" and role.kind == "human" and role.room is not None
+            ):
                 turn = role.room.get("turn")
                 code, deadline = payload.get("code"), payload.get("deadline")
-                if (isinstance(turn, dict) and code in ("turn_reminder", "turn_final")
-                        and role.room.get("viewer_role") == "player" and not self.agent_driving(role.room)
-                        and role.room.get("seat") == turn.get("seat") and frame.get("seq") == role.room_seq
-                        and f"turn_{turn.get('phase')}" == code and deadline == turn.get("deadline")
-                        and type(deadline) in (int, float)):
-                    self._set_room(role, {**role.room, "notice": {"code": code, "deadline": deadline}}, role.room_seq)
+                if (
+                    isinstance(turn, dict)
+                    and code in ("turn_reminder", "turn_final")
+                    and role.room.get("viewer_role") == "player"
+                    and not self.agent_driving(role.room)
+                    and role.room.get("seat") == turn.get("seat")
+                    and frame.get("seq") == role.room_seq
+                    and f"turn_{turn.get('phase')}" == code
+                    and deadline == turn.get("deadline")
+                    and type(deadline) in (int, float)
+                ):
+                    self._set_room(
+                        role,
+                        {**role.room, "notice": {"code": code, "deadline": deadline}},
+                        role.room_seq,
+                    )
             elif typ == "room.profile" and role.room is not None:
-                self._set_room(role, self._update_room_profile(role.room, payload.get("profile")), role.room_seq)
+                self._set_room(
+                    role,
+                    self._update_room_profile(role.room, payload.get("profile")),
+                    role.room_seq,
+                )
 
     def _accept_room_chat(self, role: _Role, room: str, payload: dict) -> bool:
         """Validate one room chat frame, feed the store and trigger the mirror.
@@ -1978,9 +2854,12 @@ class OnlineLink:
         ``(scope, msg_id)`` set.
         """
         seq = payload.get("seq")
-        if (type(seq) is not int or not 0 < seq < (1 << 63)
-                or not valid_chat_event(payload)
-                or payload.get("scope") != {"type": "room", "id": room}):
+        if (
+            type(seq) is not int
+            or not 0 < seq < (1 << 63)
+            or not valid_chat_event(payload)
+            or payload.get("scope") != {"type": "room", "id": room}
+        ):
             return False
         self._store.append(room_store_key(room), payload)
         self._emit_chat_media(payload)
@@ -1995,26 +2874,46 @@ class OnlineLink:
         if (profile := _roster_row(value)) is None:
             return room
         uid = profile["identity_id"]
-        result = {**room, "chairs": [{**row, "profile": profile} if isinstance(row.get("profile"), dict)
-                                     and row["profile"].get("identity_id") == uid else row for row in room["chairs"]]}
+        result = {
+            **room,
+            "chairs": [
+                {**row, "profile": profile}
+                if isinstance(row.get("profile"), dict)
+                and row["profile"].get("identity_id") == uid
+                else row
+                for row in room["chairs"]
+            ],
+        }
         if "occupants" in room:
-            result["occupants"] = [{**row, "profile": profile} if row.get("identity_id") == uid else row
-                                   for row in room["occupants"]]
+            result["occupants"] = [
+                {**row, "profile": profile} if row.get("identity_id") == uid else row
+                for row in room["occupants"]
+            ]
         return result
 
     async def _live_lobby_chat(self, role: _Role, frame: dict, payload: dict) -> None:
         generation, seq = role.lobby_generation, payload.get("seq")
-        if (generation is None or not self.lobby_ingress_live(role.kind, generation) or self._roles.get(role.kind) is not role
-                or type(seq) is not int or not role.lobby_seq < seq < (1 << 63) or frame.get("seq") != seq
-                or frame.get("rid") is not None or frame.get("room") is not None
-                or payload.get("scope") != {"type": "lobby", "id": "lobby"} or payload.get("visibility") != "public"
-                or not valid_chat_event(payload)):
+        if (
+            generation is None
+            or not self.lobby_ingress_live(role.kind, generation)
+            or self._roles.get(role.kind) is not role
+            or type(seq) is not int
+            or not role.lobby_seq < seq < (1 << 63)
+            or frame.get("seq") != seq
+            or frame.get("rid") is not None
+            or frame.get("room") is not None
+            or payload.get("scope") != {"type": "lobby", "id": "lobby"}
+            or payload.get("visibility") != "public"
+            or not valid_chat_event(payload)
+        ):
             return
         role.lobby_seq = seq
         self._store.append("lobby", payload)
         self._emit_chat_media(payload)
         sender = _roster_row(payload.get("sender"))
-        if sender is None or payload.get("role") != ("agent" if sender["kind"] == "agent" else "player"):
+        if sender is None or payload.get("role") != (
+            "agent" if sender["kind"] == "agent" else "player"
+        ):
             return
         local_human = self.local_chat_identity()
         if role.kind == "agent":
@@ -2028,7 +2927,9 @@ class OnlineLink:
                 return
             if self._on_lobby_chat is not None:
                 try:
-                    await self._on_lobby_chat(self, role.kind, generation, payload, sender)
+                    await self._on_lobby_chat(
+                        self, role.kind, generation, payload, sender
+                    )
                 except Exception:
                     _LOG.warning("GameHub online lobby callback failed")
             return
@@ -2039,8 +2940,17 @@ class OnlineLink:
         # agent 缺席：远端大厅消息静默落库一条，不触发 AI。
         self._emit_chat_mirror("lobby", payload)
 
-    async def _socket_command(self, role: _Role, typ: str, payload: dict, room: str | None, rid: str, *,
-                              local_chat: bool = False, may_send: Callable[[], bool] | None = None) -> dict:
+    async def _socket_command(
+        self,
+        role: _Role,
+        typ: str,
+        payload: dict,
+        room: str | None,
+        rid: str,
+        *,
+        local_chat: bool = False,
+        may_send: Callable[[], bool] | None = None,
+    ) -> dict:
         ws = role.socket
         if ws is None or not role.ready.is_set() or ws.closed:
             raise OnlineError("not_connected", 503)
@@ -2073,8 +2983,14 @@ class OnlineLink:
         return result
 
     async def set_profile(self, kind: str, display: str) -> dict:
-        if (kind not in _ROLES or not isinstance(display, str) or not display.strip() or len(display) > 128
-                or _SECRET_TEXT.search(display) or not self.safe_chat_text(display)):
+        if (
+            kind not in _ROLES
+            or not isinstance(display, str)
+            or not display.strip()
+            or len(display) > 128
+            or _SECRET_TEXT.search(display)
+            or not self.safe_chat_text(display)
+        ):
             raise OnlineError("invalid_request")
         async with self._gate:
             role = self._require_role(kind)
@@ -2094,7 +3010,9 @@ class OnlineLink:
         async with self._gate:
             if self._roles.get("agent") is not role:
                 raise OnlineError("not_configured", 409)
-            data = await self._request(role, "/v1/profile/avatar", raw_body=(png, "image/png"))
+            data = await self._request(
+                role, "/v1/profile/avatar", raw_body=(png, "image/png")
+            )
             role.profile = _profile(data.get("profile"), role.kind, role.uid)
             return deepcopy(role.profile)
 
@@ -2112,28 +3030,45 @@ class OnlineLink:
         await self.wait_connected(kind="agent")
         async with self._gate:
             role = self._require_role("agent")
-            if role is not admitted_role or not role.ready.is_set() or role.socket is None or role.socket.closed:
+            if (
+                role is not admitted_role
+                or not role.ready.is_set()
+                or role.socket is None
+                or role.socket.closed
+            ):
                 raise OnlineError("not_connected", 503)
             if op in {"ready", "start", "leave"}:
                 current = self._current_room(role)
-                if (current is None or current["room_id"] != room
-                        or (op != "leave" and current.get("status") in {"waiting", "starting"}
-                            and not self._waiting_member(role, current))):
+                if (
+                    current is None
+                    or current["room_id"] != room
+                    or (
+                        op != "leave"
+                        and current.get("status") in {"waiting", "starting"}
+                        and not self._waiting_member(role, current)
+                    )
+                ):
                     raise OnlineError("not_in_room", 409)
                 # Context, not computed capabilities, is checked locally;
                 # the authority decides host, membership, readiness and status.
-            result = await self._command_locked(role, _AGENT_CONTROL[op], room, payload, rid or uuid4().hex)
+            result = await self._command_locked(
+                role, _AGENT_CONTROL[op], room, payload, rid or uuid4().hex
+            )
             target = result.get("room_id") if op == "create" else room
             if not _matches(_ROOM, target):
                 raise OnlineError("remote_protocol", 502)
         return {"room_id": target}
 
-    async def _follow_from_spectator_committed(self, role: _Role, room: str, *, was_watching: bool) -> None:
+    async def _follow_from_spectator_committed(
+        self, role: _Role, room: str, *, was_watching: bool
+    ) -> None:
         # Revocation can remove the local watched room before the write ACK,
         # while the peer remains in spectator mode until it explicitly exits.
         if was_watching or role.spectator_id is not None:
             try:
-                await self._socket_command(role, "spectate.unsubscribe", {}, None, uuid4().hex)
+                await self._socket_command(
+                    role, "spectate.unsubscribe", {}, None, uuid4().hex
+                )
             except (OnlineError, asyncio.CancelledError) as exc:
                 role.spectator_id = role.spectator = None
                 role.spectator_takeover = None
@@ -2143,7 +3078,9 @@ class OnlineLink:
                 return
         await self._follow_committed(role, room)
 
-    async def _transfer_waiting(self, role: _Role, room: str, payload: dict, rid: str) -> dict:
+    async def _transfer_waiting(
+        self, role: _Role, room: str, payload: dict, rid: str
+    ) -> dict:
         if payload.keys() != {"owner"} or payload["owner"] not in _ROLES:
             raise OnlineError("invalid_request")
         owner = payload["owner"]
@@ -2159,7 +3096,11 @@ class OnlineLink:
                 current = role.spectator if role.spectator_id == room else None
             else:
                 current = self._current_room(role)
-            if current is None or current.get("room_id") != room or current.get("status") != "waiting":
+            if (
+                current is None
+                or current.get("room_id") != room
+                or current.get("status") != "waiting"
+            ):
                 raise OnlineError("not_in_room", 409)
             fields = dict(current)
             self._waiting_fields(role, fields, watching=role.spectator_id is not None)
@@ -2167,23 +3108,38 @@ class OnlineLink:
             # A paired human may follow the AI's waiting seat without occupancy
             # (wire: waiting_followers); the authority's human-owner preview is
             # exactly the explicit "take the seat" action.
-            if (preview is None or preview["owner"] != owner or (role.spectator_id is None
+            if (
+                preview is None
+                or preview["owner"] != owner
+                or (
+                    role.spectator_id is None
                     and not self._waiting_member(role, fields)
-                    and not self._paired_waiting_follower(role, fields))):
+                    and not self._paired_waiting_follower(role, fields)
+                )
+            ):
                 raise OnlineError("forbidden", 403)
             return preview
 
         preview = current_preview()
         was_watching = role.spectator_id == room
-        current = role.spectator if role.spectator_id is not None else self._current_room(role)
+        current = (
+            role.spectator
+            if role.spectator_id is not None
+            else self._current_room(role)
+        )
         kind = current.get("kind")
 
         def before_send() -> None:
             if current_preview() != preview:
                 raise OnlineError("stale_version", 409)
 
-        result = await self._request(role, f"/v1/rooms/{room}/seat/transfer", body=preview, rid=rid,
-                                     before_send=before_send)
+        result = await self._request(
+            role,
+            f"/v1/rooms/{room}/seat/transfer",
+            body=preview,
+            rid=rid,
+            before_send=before_send,
+        )
         if result.get("rid") != rid or result.get("applied") is not True:
             raise OnlineError("remote_protocol", 502)
         version = result.get("version")
@@ -2197,7 +3153,9 @@ class OnlineLink:
         if owner == "human":
             if _matches(_GAME, kind):
                 role.admission_kind = (room, kind)
-            await self._follow_from_spectator_committed(role, room, was_watching=was_watching)
+            await self._follow_from_spectator_committed(
+                role, room, was_watching=was_watching
+            )
         else:
             if role.room_id == room:
                 self._drop_room(role)
@@ -2207,13 +3165,17 @@ class OnlineLink:
             await self._follow_committed(agent, room)
             if role.spectator_id is None:
                 try:
-                    await self._human_extension(role, "spectate.subscribe", room, {}, uuid4().hex)
+                    await self._human_extension(
+                        role, "spectate.subscribe", room, {}, uuid4().hex
+                    )
                 except OnlineError:
                     # The room may have closed or become unavailable since the commit.
                     await self._restore_lobby_if_paused(role)
         return deepcopy(response)
 
-    async def _human_extension(self, role: _Role, typ: str, room: str | None, payload: dict, rid: str) -> dict:
+    async def _human_extension(
+        self, role: _Role, typ: str, room: str | None, payload: dict, rid: str
+    ) -> dict:
         if role.socket is None or not role.ready.is_set() or role.socket.closed:
             raise OnlineError("not_connected", 503)
         current = self._current_room(role)
@@ -2222,10 +3184,16 @@ class OnlineLink:
         if typ == "spectate.subscribe":
             if payload:
                 raise OnlineError("invalid_request")
-            if role.room_id is not None and (current is None or current.get("status") in _LIVE):
+            if role.room_id is not None and (
+                current is None or current.get("status") in _LIVE
+            ):
                 raise OnlineError("already_in_room", 409, room_id=role.room_id)
             previous_room, previous_view = role.room_id, role.room
-            previous_seq, previous_chat_seq, previous_scope = role.room_seq, role.room_chat_seq, role.room_chat_scope
+            previous_seq, previous_chat_seq, previous_scope = (
+                role.room_seq,
+                role.room_chat_seq,
+                role.room_chat_scope,
+            )
             role.room_id = None  # An explicitly abandoned terminal selection is not an active subscription.
             role.room_chat_seq = -1
             self._set_room(role, None)
@@ -2233,8 +3201,15 @@ class OnlineLink:
                 await self._socket_command(role, typ, {}, room, rid)
             except OnlineError as exc:
                 if exc.code in (_ROOM_DENIED | {"spectator_rate_limited"}):
-                    role.room_id, role.room, role.room_seq = previous_room, previous_view, previous_seq
-                    role.room_chat_seq, role.room_chat_scope = previous_chat_seq, previous_scope
+                    role.room_id, role.room, role.room_seq = (
+                        previous_room,
+                        previous_view,
+                        previous_seq,
+                    )
+                    role.room_chat_seq, role.room_chat_scope = (
+                        previous_chat_seq,
+                        previous_scope,
+                    )
                 elif role.socket is not None:
                     with suppress(ClientError, OSError, asyncio.TimeoutError):
                         await asyncio.wait_for(role.socket.close(), 2)
@@ -2250,7 +3225,9 @@ class OnlineLink:
                 result = await self._socket_command(role, typ, {}, None, rid)
                 if role.socket is not ws or ws.closed:
                     raise OnlineError("not_connected", 503)
-                await self._socket_command(role, "lobby.subscribe", {}, None, uuid4().hex)
+                await self._socket_command(
+                    role, "lobby.subscribe", {}, None, uuid4().hex
+                )
                 if role.socket is not ws or ws.closed:
                     raise OnlineError("not_connected", 503)
             except (OnlineError, asyncio.CancelledError):
@@ -2264,43 +3241,76 @@ class OnlineLink:
             # The authority serves the same public action log to admitted
             # spectators; only takeover and the read-only move history are
             # allowed through the spectator fence.
-            if typ not in {"room.takeover", "room.move.history"} or role.spectator_id != room:
+            if (
+                typ not in {"room.takeover", "room.move.history"}
+                or role.spectator_id != room
+            ):
                 raise OnlineError("spectator_readonly", 403)
             current = role.spectator
         if typ == "room.move.history":
             since = payload.get("since", 0)
-            if payload.keys() - {"since"} or type(since) is not int or not 0 <= since < (1 << 63):
+            if (
+                payload.keys() - {"since"}
+                or type(since) is not int
+                or not 0 <= since < (1 << 63)
+            ):
                 raise OnlineError("invalid_request")
             # Reads stay open after the game ends: `_REPLAY` covers every status this
             # link can still hold, and the authority's own 409/404 passes through.
-            if current is None or current["room_id"] != room or current.get("status") not in _REPLAY:
+            if (
+                current is None
+                or current["room_id"] != room
+                or current.get("status") not in _REPLAY
+            ):
                 raise OnlineError("not_in_room", 409)
-            page = _clean_wire(await self._request(role, f"/v1/rooms/{room}/moves", query={"since": since}))
+            page = _clean_wire(
+                await self._request(
+                    role, f"/v1/rooms/{room}/moves", query={"since": since}
+                )
+            )
             return self._moves_page(page)
         if typ == "room.takeover":
             if payload:
                 raise OnlineError("invalid_request")
             was_watching = role.spectator_id == room
             agent = self._current_room(self._roles.get("agent"))
-            if (agent is None or agent.get("room_id") != room or agent.get("status") != "playing"
-                    or not self.owns_agent_seat(agent)):
+            if (
+                agent is None
+                or agent.get("room_id") != room
+                or agent.get("status") != "playing"
+                or not self.owns_agent_seat(agent)
+            ):
                 raise OnlineError("forbidden", 403)
             if role.spectator_id == room:
                 target = role.spectator_takeover
             else:
                 preview = await self._request(role, f"/v1/rooms/{room}/state")
                 raw = preview.get("takeover")
-                target = (raw.get("seat"), raw.get("expected_chair_epoch")) if isinstance(raw, dict) else None
-            if target is None or not all(_room_version(v) for v in target) or target[0] != agent["seat"]:
+                target = (
+                    (raw.get("seat"), raw.get("expected_chair_epoch"))
+                    if isinstance(raw, dict)
+                    else None
+                )
+            if (
+                target is None
+                or not all(_room_version(v) for v in target)
+                or target[0] != agent["seat"]
+            ):
                 raise OnlineError("forbidden", 403)
-            result = await self._request(role, f"/v1/rooms/{room}/chairs/{target[0]}/takeover",
-                                         body={"expected_chair_epoch": target[1]}, rid=rid)
+            result = await self._request(
+                role,
+                f"/v1/rooms/{room}/chairs/{target[0]}/takeover",
+                body={"expected_chair_epoch": target[1]},
+                rid=rid,
+            )
             if result.get("applied") is True:
                 self._takeover_fence = (room, *target)
                 if self._control is not None and self._control["room_id"] == room:
                     self._control = None
                 self._control_changed(room)
-                await self._follow_from_spectator_committed(role, room, was_watching=was_watching)
+                await self._follow_from_spectator_committed(
+                    role, room, was_watching=was_watching
+                )
             return {"applied": result.get("applied") is True, "room_id": room}
         raise OnlineError("unsupported_command")
 
@@ -2331,7 +3341,12 @@ class OnlineLink:
                 await asyncio.wait_for(role.socket.close(), 2)
 
     async def _restore_lobby_if_paused(self, role: _Role) -> None:
-        if role.kind != "human" or not role.lobby_paused or role.spectator_id is not None or role.restoring_lobby:
+        if (
+            role.kind != "human"
+            or not role.lobby_paused
+            or role.spectator_id is not None
+            or role.restoring_lobby
+        ):
             return
         ws = role.socket
         if ws is not None and not ws.closed:
@@ -2342,21 +3357,40 @@ class OnlineLink:
                 with suppress(ClientError, OSError, asyncio.TimeoutError):
                     await asyncio.wait_for(ws.close(), 2)
 
-    async def command(self, typ: str, *, room: str | None = None, payload: dict | None = None,
-                               rid: str | None = None, kind: str = "human",
-                      on_agent_dispatch: Callable[[], None] | None = None, local_lobby_chat: bool = False) -> dict:
-        if not isinstance(typ, str) or typ not in {*_REST_WRITES, *_PUBLIC_COMMANDS, *_LOCAL_COMMANDS,
-                                                  "room.create", "room.subscribe", "lobby.chat"}:
+    async def command(
+        self,
+        typ: str,
+        *,
+        room: str | None = None,
+        payload: dict | None = None,
+        rid: str | None = None,
+        kind: str = "human",
+        on_agent_dispatch: Callable[[], None] | None = None,
+        local_lobby_chat: bool = False,
+    ) -> dict:
+        if not isinstance(typ, str) or typ not in {
+            *_REST_WRITES,
+            *_PUBLIC_COMMANDS,
+            *_LOCAL_COMMANDS,
+            "room.create",
+            "room.subscribe",
+            "lobby.chat",
+        }:
             raise OnlineError("unsupported_command", 400)
         need_room = typ not in {"room.create", "lobby.chat", "spectate.unsubscribe"}
-        if (need_room and not _matches(_ROOM, room)) or (not need_room and room is not None):
+        if (need_room and not _matches(_ROOM, room)) or (
+            not need_room and room is not None
+        ):
             raise OnlineError("invalid_request")
         if rid is not None and (not _matches(_RID, rid) or _SECRET_TEXT.search(rid)):
             raise OnlineError("invalid_request")
         if payload is None:
             payload = {}
         try:
-            if not isinstance(payload, dict) or len(json.dumps(payload, allow_nan=False)) > _MAX_BODY:
+            if (
+                not isinstance(payload, dict)
+                or len(json.dumps(payload, allow_nan=False)) > _MAX_BODY
+            ):
                 raise ValueError
         except (ValueError, TypeError, RecursionError):
             raise OnlineError("invalid_request") from None
@@ -2379,10 +3413,15 @@ class OnlineLink:
             if local_lobby_chat and kind == "human" and typ == "lobby.chat":
                 # The public lobby is not the watched room: watching must not
                 # silence lobby speech, and the authority accepts it.
-                return await self._socket_command(role, typ, payload, None, rid, local_chat=True)
+                return await self._socket_command(
+                    role, typ, payload, None, rid, local_chat=True
+                )
             if role.spectator_id is not None:
                 if typ == "room.chat" and room == role.spectator_id:
-                    if role.spectator is None or role.spectator.get("status") not in _LIVE:
+                    if (
+                        role.spectator is None
+                        or role.spectator.get("status") not in _LIVE
+                    ):
                         # 终局只读：发言按权威口径回 not_in_room，历史仍可读。
                         raise OnlineError("not_in_room", 409)
                     return await self._socket_command(role, typ, payload, room, rid)
@@ -2392,7 +3431,9 @@ class OnlineLink:
             if kind == "agent" and typ == "room.action":
                 if revision != self._control_revision:
                     raise OnlineError("stale_turn", 409)
-                return await self._agent_action(role, room, payload, rid, revision, on_agent_dispatch)
+                return await self._agent_action(
+                    role, room, payload, rid, revision, on_agent_dispatch
+                )
             if typ == "room.resign":
                 return await self._resign(role, room, payload, rid)
             return await self._command_locked(role, typ, room, payload, rid)
@@ -2406,31 +3447,57 @@ class OnlineLink:
 
         def may_send() -> None:
             current = self._current_room(role)
-            if (role.spectator_id is not None or current is None or current["room_id"] != room
-                    or current.get("viewer_role") != "player"
-                    or (role.kind == "agent" and not self.owns_agent_seat(current))
-                    or type(current.get("seat")) is not int or type(current.get("chair_epoch")) is not int):
+            if (
+                role.spectator_id is not None
+                or current is None
+                or current["room_id"] != room
+                or current.get("viewer_role") != "player"
+                or (role.kind == "agent" and not self.owns_agent_seat(current))
+                or type(current.get("seat")) is not int
+                or type(current.get("chair_epoch")) is not int
+            ):
                 raise OnlineError("not_in_room", 409)
             if current.get("status") != "playing":
                 raise OnlineError("not_playing", 409)
-            if (current["seat"], current["chair_epoch"]) != (payload["seat"], payload["expected_chair_epoch"]):
+            if (current["seat"], current["chair_epoch"]) != (
+                payload["seat"],
+                payload["expected_chair_epoch"],
+            ):
                 raise OnlineError("stale_epoch", 409)
 
         may_send()
         try:
-            result = _clean_wire(await self._request(role, f"/v1/rooms/{room}/{_REST_WRITES['room.resign']}",
-                                                     body=payload, rid=rid, before_send=may_send))
+            result = _clean_wire(
+                await self._request(
+                    role,
+                    f"/v1/rooms/{room}/{_REST_WRITES['room.resign']}",
+                    body=payload,
+                    rid=rid,
+                    before_send=may_send,
+                )
+            )
         except OnlineError as exc:
-            if exc.code == "room_not_joinable":  # The authority settled or closed the room before committing.
-                raise OnlineError("not_playing", exc.status, room_id=exc.room_id) from None
+            if (
+                exc.code == "room_not_joinable"
+            ):  # The authority settled or closed the room before committing.
+                raise OnlineError(
+                    "not_playing", exc.status, room_id=exc.room_id
+                ) from None
             raise
         role.resign_receipts[rid] = room, payload, deepcopy(result)
         if len(role.resign_receipts) > _HISTORY:
             role.resign_receipts.popitem(last=False)
         return result
 
-    async def _agent_action(self, role: _Role, room: str, payload: dict, rid: str, revision: int,
-                            on_dispatch: Callable[[], None] | None) -> dict:
+    async def _agent_action(
+        self,
+        role: _Role,
+        room: str,
+        payload: dict,
+        rid: str,
+        revision: int,
+        on_dispatch: Callable[[], None] | None,
+    ) -> dict:
         # A local recheck is not the authority's answer: it reports ``fence_lost``
         # so the room can distinguish a refused local send from a stale
         # action rejected by the authority.
@@ -2438,15 +3505,22 @@ class OnlineLink:
             current = self._current_room(role)
             turn = current.get("turn") if current is not None else None
             mode = self.agent_move_mode(current) if current is not None else None
-            if (current is None or current["room_id"] != room or current.get("status") != "playing"
-                    or revision != self._control_revision or mode is None or not isinstance(turn, dict)
-                    or turn.get("phase") not in ("active", "reminder", "final")
-                    or type(deadline := turn.get("deadline")) not in (int, float)
-                    or not time.time() < deadline < float("inf")
-                    or current["seat"] != payload.get("seat") or turn.get("seat") != current["seat"]
-                    or current.get("chair_epoch") != payload.get("expected_chair_epoch")
-                    or current.get("version") != payload.get("expected_version")
-                    or turn.get("turn_id") != payload.get("turn_id")):
+            if (
+                current is None
+                or current["room_id"] != room
+                or current.get("status") != "playing"
+                or revision != self._control_revision
+                or mode is None
+                or not isinstance(turn, dict)
+                or turn.get("phase") not in ("active", "reminder", "final")
+                or type(deadline := turn.get("deadline")) not in (int, float)
+                or not time.time() < deadline < float("inf")
+                or current["seat"] != payload.get("seat")
+                or turn.get("seat") != current["seat"]
+                or current.get("chair_epoch") != payload.get("expected_chair_epoch")
+                or current.get("version") != payload.get("expected_version")
+                or turn.get("turn_id") != payload.get("turn_id")
+            ):
                 raise OnlineError("fence_lost", 409)
             return mode
 
@@ -2460,10 +3534,22 @@ class OnlineLink:
                 on_dispatch()
 
         path = f"/v1/rooms/{room}/{_REST_WRITES['room.action']}"
-        return _clean_wire(await self._request(role, path, body=payload, rid=rid, before_send=before_send))
+        return _clean_wire(
+            await self._request(
+                role, path, body=payload, rid=rid, before_send=before_send
+            )
+        )
 
-    async def _command_locked(self, role: _Role, typ: str, room: str | None, payload: dict, rid: str, *,
-                              before_send: Callable[[], None] | None = None) -> dict:
+    async def _command_locked(
+        self,
+        role: _Role,
+        typ: str,
+        room: str | None,
+        payload: dict,
+        rid: str,
+        *,
+        before_send: Callable[[], None] | None = None,
+    ) -> dict:
         if not role.ready.is_set():
             raise OnlineError("not_connected", 503)
         if typ == "lobby.chat":
@@ -2471,7 +3557,11 @@ class OnlineLink:
         if typ == "room.subscribe":
             if payload:
                 raise OnlineError("invalid_request")
-            if role.kind == "human" and role.room_id is not None and role.room_id != room:
+            if (
+                role.kind == "human"
+                and role.room_id is not None
+                and role.room_id != room
+            ):
                 current = self._current_room(role)
                 if current is None or current.get("status") in _LIVE:
                     raise OnlineError("already_in_room", 409, room_id=role.room_id)
@@ -2483,9 +3573,13 @@ class OnlineLink:
             if current is not None:
                 profile = (self._viewer_chair(current) or {}).get("profile")
                 partner = self._roles.get("agent" if role.kind == "human" else "human")
-                if (partner is not None and (isinstance(profile, dict) and profile.get("identity_id") == partner.uid
-                        or "occupants" in current and not self._waiting_member(role, current)
-                        and self._waiting_member(partner, current))):
+                if partner is not None and (
+                    isinstance(profile, dict)
+                    and profile.get("identity_id") == partner.uid
+                    or "occupants" in current
+                    and not self._waiting_member(role, current)
+                    and self._waiting_member(partner, current)
+                ):
                     role.excluded_room = room
                     self._drop_room(role)
                     # The protocol has no room.unsubscribe. Close the old
@@ -2494,18 +3588,35 @@ class OnlineLink:
                         with suppress(ClientError, OSError, asyncio.TimeoutError):
                             await asyncio.wait_for(role.socket.close(), 2)
                     return {"left": False, "room_id": room}
-        path = "/v1/rooms" if typ == "room.create" else f"/v1/rooms/{room}/{_REST_WRITES[typ]}"
-        result = _clean_wire(await self._request(role, path, body=payload, rid=rid, before_send=before_send))
-        if typ in {"room.create", "room.join"} and _matches(_ROOM, result.get("room_id")):
+        path = (
+            "/v1/rooms"
+            if typ == "room.create"
+            else f"/v1/rooms/{room}/{_REST_WRITES[typ]}"
+        )
+        result = _clean_wire(
+            await self._request(
+                role, path, body=payload, rid=rid, before_send=before_send
+            )
+        )
+        if typ in {"room.create", "room.join"} and _matches(
+            _ROOM, result.get("room_id")
+        ):
             existing = result["room_id"]
-            if (role.kind == "agent" and typ == "room.create"
-                    and result.get("status") in _TERMINAL):
+            if (
+                role.kind == "agent"
+                and typ == "room.create"
+                and result.get("status") in _TERMINAL
+            ):
                 # A historical create replay must not steal the agent's
                 # follow from a newer room or restore a terminal context.
                 return result
             role.admitted_room = existing
             previous_kind = role.admission_kind
-            role.admission_kind = (existing, result["kind"]) if _matches(_GAME, result.get("kind")) else None
+            role.admission_kind = (
+                (existing, result["kind"])
+                if _matches(_GAME, result.get("kind"))
+                else None
+            )
             # Admission already committed; a dropped subscription cannot
             # turn its result into a false write failure. Reconnect follows.
             try:
@@ -2516,8 +3627,11 @@ class OnlineLink:
                     role.admitted_room = None
                 else:
                     await self._recover_follow(role, existing)
-        elif (typ == "room.leave" and room == role.room_id
-              and result.get("room_id", room) == room):
+        elif (
+            typ == "room.leave"
+            and room == role.room_id
+            and result.get("room_id", room) == room
+        ):
             # A successful leave ack means the authority no longer holds this
             # identity in the room: left=true is an explicit exit, and
             # left=false means it already has no active membership (settlement
@@ -2536,7 +3650,9 @@ class OnlineLink:
                 # block a seat the authority already assigned to the agent.
                 agent = self._require_role("agent")
                 current = agent.room_id
-                if current != room and (current is None or (agent.room or {}).get("status") in _TERMINAL):
+                if current != room and (
+                    current is None or (agent.room or {}).get("status") in _TERMINAL
+                ):
                     await self._follow_committed(agent, room)
                     if agent.excluded_room == room:
                         agent.excluded_room = None

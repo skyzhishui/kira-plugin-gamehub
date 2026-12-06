@@ -17,13 +17,13 @@
  *   POST /online/agent/control，浏览器永远拿不到 agent 的会话凭据。
  */
 
-import { API_BASE, WS_BASE, api, hostApi, localToken } from "./shared/api.js?v=k18";
+import { API_BASE, WS_BASE, api, hostApi, localToken } from "./shared/api.js?v=k19";
 import { toast } from "./shared/toast.js";
 import { GAME_NAMES } from "./shared/matches.js?v=k18";
 import { confettiBurst } from "./shared/confetti.js";
 // 在线房间与本地对局页共用同一套渲染核心与聊天面板。
-import { createMatchRender, delegateWord, turnVerb } from "./shared/match-render.js?v=k22";
-import { createChatPanel } from "./chat-panel.js?v=k23";
+import { createMatchRender, delegateWord, turnVerb } from "./shared/match-render.js?v=k24";
+import { createChatPanel } from "./chat-panel.js?v=k27";
 import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
 import {
   chatLineMessage,
@@ -39,7 +39,7 @@ import {
   roomSeatChips,
   roomStatusOverride,
   settledText,
-} from "./online-room.js?v=k14";
+} from "./online-room.js?v=k20";
 import {
   BOARD_KINDS,
   MAX_CHAT_MENTIONS,
@@ -75,8 +75,8 @@ import {
   shortUid,
   stateLabel,
   waitingReadiness,
-} from "./shared/online-core.js?v=k44";
-import { createArmConfirm, createOnlineLinkControl } from "./online-link-control.js?v=k7";
+} from "./shared/online-core.js?v=k47";
+import { createArmConfirm, createOnlineLinkControl } from "./online-link-control.js?v=k10";
 import {
   ackMsgId,
   chatSocketUrl,
@@ -179,6 +179,11 @@ const ONLINE = {
   admittedRooms: new Set(), // 本会话 create/join 已被服务端受理的房（等待房准备前的成员凭证）
   roomShell: null,   // { key, slot, root, renderer, chat }：房间舞台+侧栏只建一次，轮询只更新内容
   roomFrame: "",     // 上次渲染的房间 UI 签名
+  // Poll-stable lobby content signatures: identical polls keep the roster/rooms
+  // DOM, avatar nodes and chat column exactly where they are (no remount/focus loss).
+  lobbyBlocksKey: "",
+  profilesKey: "",
+  agentRoomKey: "",
   hallView: "",      // 当前渲染的视图种类："lobby" / "room:<id>" / "watch:<id>"（只在切换时清缓存）
   moveRoom: "",      // 走子记录属于哪间房
   moveRows: [],      // normalizeMoves 累积（分页按 seq 去重升序）
@@ -246,11 +251,14 @@ function onlineErrorText(err) {
   const code = String((err && err.code) || "");
   const status = Number(err && err.status) || 0;
   const raw = String((err && err.message) || "");
+  // Local secure-storage failures carry a stable reason code; the copy stays
+  // front-end owned and is never echoed from the response.
+  const reason = String((err && err.reason) || "");
   // 这是「浏览器 ↔ 本机插件」没通，不是在线服务器的问题，文案别指错方向
   if (code === "network" || code === "timeout" || status === 0) {
     return "没连上本机插件，稍后再试；本机棋桌不受影响。";
   }
-  return errorCopy(code || ONLINE_BY_STATUS[status] || "", raw);
+  return errorCopy(code || ONLINE_BY_STATUS[status] || "", raw, "", reason);
 }
 
 function showOnlineError(id, message) {
@@ -285,8 +293,15 @@ function resetOnlineChatState() {
   ONLINE.avatarPublish = { confirm: false, busy: false, error: "" };
   stopLobbyChatLink();
   if (typeof revokeCachedOnlineMedia === "function") revokeCachedOnlineMedia();
+  // The resident chat column must leave with its session; otherwise the next
+  // render appends a fresh column next to the stale one.
+  const oldLobbyChat = ONLINE.lobbyChat;
+  if (oldLobbyChat && oldLobbyChat.col && oldLobbyChat.col.parentNode) oldLobbyChat.col.remove();
   ONLINE.lobbyChat = null;
   ONLINE.lobbyChatGap = null;
+  ONLINE.lobbyBlocksKey = "";
+  ONLINE.profilesKey = "";
+  ONLINE.agentRoomKey = "";
   teardownRoomChat();
   // 房间壳里挂着聊天面板：不拆壳会让下一次进房复用一份已经脱离 DOM 的面板。
   removeRoomShell();
@@ -495,10 +510,13 @@ function clearTimers() {
 
 /* ---------------- 渲染：人物 / 头像 ---------------- */
 
-/* 头像失败负缓存：大厅每次轮询都会重建节点，坏的 URL 不该每拍重请求一次。
- * 与对局页同一思路（TTL 到期自动重试），错误事件不区分 404 与弱网。 */
+/* Failed sources share a cooldown; cached avatar nodes retry in place. */
 const AVATAR_FAIL_TTL_MS = 5 * 60 * 1000;
 const failedAvatarSrcs = new Map();
+const avatarRetries = new WeakMap();
+/** A src that already decoded stays decoded: skip the letter fallback repaint and
+ * decode eagerly so a roster/room rebuild doesn't flash initials first. */
+const loadedAvatarSrcs = new Set();
 
 function avatarKnownFailed(src) {
   const until = failedAvatarSrcs.get(src);
@@ -508,6 +526,10 @@ function avatarKnownFailed(src) {
     return false;
   }
   return true;
+}
+
+function retryFailedAvatars(slot) {
+  for (const box of slot.querySelectorAll(".online-avatar")) avatarRetries.get(box)?.();
 }
 
 /** 本机人类身份：只有它才配「你」的描边，别把名册里每个人都画成自己。 */
@@ -549,28 +571,60 @@ function avatarNode(person, { you = false } = {}) {
   const box = el("span", `online-avatar${person.kind === "agent" ? " is-agent" : " is-human"}${you ? " is-me" : ""}`);
   box.setAttribute("aria-hidden", "true");
   const fallback = avatarFallback(person.identity_id, person.display);
+  let fallbackNode = null;
   const paintFallback = () => {
-    box.textContent = fallback.initial;
+    if (!fallbackNode) {
+      fallbackNode = el("span", "online-avatar-fallback");
+      box.appendChild(fallbackNode);
+    }
+    fallbackNode.textContent = fallback.initial;
     box.style.background = `hsl(${fallback.hue} 58% ${fallback.lightness}%)`;
     box.style.color = "#fff";
   };
-  paintFallback();
+  const clearFallback = () => {
+    if (!fallbackNode) return;
+    fallbackNode.remove();
+    fallbackNode = null;
+  };
   const src = safeAvatarUrl(person.avatar_url, {
     origin: location.origin,
     baseUrl: ONLINE.data && ONLINE.data.base_url,
   });
-  if (!src || avatarKnownFailed(src)) return box;
-  const img = document.createElement("img");
-  img.alt = "";
-  img.loading = "lazy";
-  img.decoding = "async";
-  img.referrerPolicy = "no-referrer";
-  img.addEventListener("error", () => {
-    failedAvatarSrcs.set(src, Date.now() + AVATAR_FAIL_TTL_MS);
-    img.remove();
-  }, { once: true });
-  img.src = src;
-  box.appendChild(img);
+  if (!src) {
+    paintFallback();
+    return box;
+  }
+  const tryImage = () => {
+    if (avatarKnownFailed(src)) {
+      if (!fallbackNode) paintFallback();
+      avatarRetries.set(box, tryImage);
+      return;
+    }
+    avatarRetries.delete(box);
+    const loaded = loadedAvatarSrcs.has(src);
+    // Previously decoded images can skip the initial-letter repaint.
+    if (!loaded) paintFallback();
+    const img = document.createElement("img");
+    img.alt = "";
+    img.loading = loaded ? "eager" : "lazy";
+    img.decoding = "async";
+    img.referrerPolicy = "no-referrer";
+    img.addEventListener("load", () => {
+      loadedAvatarSrcs.add(src);
+      failedAvatarSrcs.delete(src);
+      clearFallback();
+    }, { once: true });
+    img.addEventListener("error", () => {
+      loadedAvatarSrcs.delete(src);
+      failedAvatarSrcs.set(src, Date.now() + AVATAR_FAIL_TTL_MS);
+      img.remove();
+      paintFallback();
+      avatarRetries.set(box, tryImage);
+    }, { once: true });
+    img.src = src;
+    box.appendChild(img);
+  };
+  tryImage();
   return box;
 }
 
@@ -640,7 +694,10 @@ function startProfileEdit(row, person) {
   actions.appendChild(cancel);
   who.appendChild(actions);
 
-  const stop = () => renderOnline();
+  const stop = () => {
+    ONLINE.profilesKey = "";
+    renderOnline();
+  };
   cancel.addEventListener("click", stop);
   input.addEventListener("keydown", (e) => {
     if (e.key === "Escape") { e.preventDefault(); stop(); }
@@ -668,6 +725,10 @@ function startProfileEdit(row, person) {
       }
       toast("大厅称呼已更新", "ok");
       await loadOnline({ quiet: true });
+      if (session !== onlineSession) return;
+      // A no-op save leaves the profile card unchanged, so the memoized
+      // re-render would keep the editor open; close it explicitly instead.
+      stop();
     } catch (err) {
       if (session !== onlineSession) return;
       // 后端还没实现该端点时，别让人以为已经改好了
@@ -1924,8 +1985,17 @@ async function sendLobbyChat(input) {
 function renderProfiles() {
   const slot = $("online-profiles");
   if (!slot || !ONLINE.data) return;
-  slot.textContent = "";
   const profiles = ONLINE.data.profiles;
+  const key = JSON.stringify([
+    profiles.human, profiles.agent, ONLINE.data.writable,
+    ONLINE.data.connected, ONLINE.avatarPublish, profilesShareName(profiles),
+  ]);
+  if (key === ONLINE.profilesKey && slot.firstChild) {
+    retryFailedAvatars(slot);
+    return;
+  }
+  ONLINE.profilesKey = key;
+  slot.textContent = "";
   for (const [kind, person] of [["human", profiles.human], ["agent", profiles.agent]]) {
     if (person) {
       slot.appendChild(personRow(person, { editable: ONLINE.data.writable, you: kind === "human" }));
@@ -2045,12 +2115,50 @@ function blockEmpty(title, note) {
   return box;
 }
 
+/** Lobby roster/rooms signature. Any visible field change must produce a new key;
+ * chat is deliberately absent (it has its own incremental DOM and WS link). */
+function lobbyBlocksKey(roster, rooms) {
+  const data = ONLINE.data || {};
+  return JSON.stringify([
+    roster.map((person) => [
+      person.identity_id, person.kind, person.display, person.avatar_url, person.client_family,
+    ]),
+    rooms.map((card) => [
+      card.id, card.title, card.kind, card.status, card.visibility,
+      card.count, card.capacity, card.host, card.joinable ? 1 : 0,
+    ]),
+    data.agentRoom, data.room ? data.room.id : "", data.room ? data.room.seat : null,
+    data.spectatorRoom ? data.spectatorRoom.id : "", data.installationSeatedRooms,
+    data.profiles?.human?.identity_id, data.profiles?.agent?.identity_id,
+    data.writable, ONLINE.selectedUid, ONLINE.selectedRoom,
+    ONLINE.pairedJoinRoom, ONLINE.agentControlBusy, ONLINE.spectatorBusy,
+    capability("spectate"), capability("agentControl"),
+  ]);
+}
+
 function renderLobbyBlocks(slot, lobby) {
-  slot.textContent = "";
-  slot.appendChild(rosterBlock(lobby.roster));
-  slot.appendChild(roomsBlock(lobby));
-  // 聊天列是常驻节点：轮询只把它挂回去，消息区由 WS 增量维护，不整块重画。
-  slot.appendChild(lobbyChatColumn());
+  const key = lobbyBlocksKey(lobby.roster, lobby.rooms);
+  const chatColumn = ONLINE.lobbyChat ? ONLINE.lobbyChat.col : null;
+  const oldRoster = slot.querySelector(".roster-block");
+  const oldRooms = slot.querySelector(".rooms-block");
+  if (key !== ONLINE.lobbyBlocksKey || !oldRoster || !oldRooms) {
+    ONLINE.lobbyBlocksKey = key;
+    // Replace only the two content blocks. The chat column is a resident node:
+    // never move or clear it, so scroll, focus and running animations stay put.
+    const nextRoster = rosterBlock(lobby.roster);
+    const nextRooms = roomsBlock(lobby);
+    if (oldRoster) oldRoster.replaceWith(nextRoster);
+    else slot.appendChild(nextRoster);
+    if (oldRooms) oldRooms.replaceWith(nextRooms);
+    else slot.appendChild(nextRooms);
+  } else {
+    retryFailedAvatars(oldRoster);
+  }
+  if (!chatColumn) {
+    slot.appendChild(lobbyChatColumn());
+  } else if (chatColumn.parentNode !== slot) {
+    slot.appendChild(chatColumn);
+  }
   // 重绘出来的节点是新的：把「放大」状态和面板高度补回去。
   applyLobbyChatSheet();
   startLobbyChatLink();
@@ -2568,7 +2676,6 @@ function renderHall() {
   removeRoomShell();
   ONLINE.roomFrame = "";
 
-  lobbySlot.textContent = "";
   // 房间/观战分支会给大厅列加 hidden；回大厅必须摘掉，否则只剩一栏抬头、
   // 三列全被 display:none 吞掉（表现为“退出房间后大厅空白”）。
   lobbySlot.classList.remove("hidden");
@@ -2610,11 +2717,25 @@ function renderAgentRoom() {
   const show = !!(data && data.connected && person && capability("agentControl"));
   slot.classList.toggle("hidden", !show);
   if (!show) {
-    slot.textContent = "";
+    if (slot.firstChild) slot.textContent = "";
+    ONLINE.agentRoomKey = "";
     return;
   }
   const active = document.activeElement;
   if (active && slot.contains(active) && /^(INPUT|SELECT)$/.test(active.tagName)) return;
+  const agent = data.profiles && data.profiles.agent;
+  const key = JSON.stringify([
+    data.agentRoom, data.writable, ONLINE.agentControlBusy, ONLINE.agentStart,
+    ONLINE.agentJoinId, ONLINE.privateJoinOpen, ONLINE.pairedJoinRoom,
+    ONLINE.takeoverBusy, takeoverOfferNow(), capability("agentControl"),
+    // The panel headline and takeover label use this profile, and the join
+    // buttons depend on whether a spectator room is already open.
+    agent ? [agent.identity_id, agent.display] : null,
+    data.spectatorRoom ? 1 : 0,
+    data.room ? [data.room.id, data.room.status, data.room.agentDriving, data.room.seat] : null,
+  ]);
+  if (key === ONLINE.agentRoomKey && slot.firstChild) return;
+  ONLINE.agentRoomKey = key;
   slot.textContent = "";
   slot.appendChild(renderAgentPanel());
 }
@@ -3223,28 +3344,42 @@ function updateRoomShell(shell, room, ctx) {
   shell.renderer.setBusy(ONLINE.moveBusy);
   shell.renderer.seats(match);
   shell.renderer.status(match);
-  shell.renderer.log(match);
+  // The renderer already skips identical seat/log content; the log key also folds
+  // in the empty-state copy inputs (denied / unsupported) that are not in `match`.
+  shell.renderer.log(match, roomLogKey(match, room));
 
   // 棋盘：拿到局面且这个棋种有网页棋盘才挂；等待房给一句人话，不留空画布。
   const canBoard = !!room.view && boardSupport(room.kind);
   shell.boardShell.classList.toggle("hidden", !canBoard);
   shell.boardPlaceholder.classList.toggle("hidden", canBoard);
   if (canBoard) {
-    // 隐藏的标签页里宿主宽度是 0：等它真正可见再挂，画布才不会按 0 尺寸初始化。
-    // 没有 requestAnimationFrame 的环境（Node 测试/无头视口）直接挂，不空转等帧。
-    const mountBoard = () => {
-      shell.renderer.board(match);
-      syncResultGlass(room, shell);
-      maybeConfetti(room);
-    };
-    if (shell.boardShell.clientWidth || shell.boardTries > 0 || typeof requestAnimationFrame !== "function") {
-      mountBoard();
-    } else if (!shell.boardRetry) {
-      shell.boardRetry = requestAnimationFrame(() => {
-        shell.boardRetry = 0;
-        shell.boardTries += 1;
-        if (ONLINE.roomShell === shell) updateRoomShell(shell, shell.room, roomContext(shell.room));
-      });
+    // The board only re-runs on a visible position/status change. A move-log page
+    // arriving changes the room UI key but not the board; skip the redundant update.
+    const boardKey = JSON.stringify([
+      match.kind, match.view, match.me, room.status, ONLINE.moveBusy, shell.watch, room.agentDriving,
+      match.seats.map((seat) => seat.name),
+    ]);
+    if (boardKey === shell.boardKey) {
+      // No visual board change.
+    } else {
+      // Hidden tabs report a zero-width host: mount only once it is visible, so
+      // the canvas is not initialized at 0 size. Environments without
+      // requestAnimationFrame (Node tests/headless) mount immediately.
+      const mountBoard = () => {
+        shell.boardKey = boardKey;
+        shell.renderer.board(match);
+        syncResultGlass(room, shell);
+        maybeConfetti(room);
+      };
+      if (shell.boardShell.clientWidth || shell.boardTries > 0 || typeof requestAnimationFrame !== "function") {
+        mountBoard();
+      } else if (!shell.boardRetry) {
+        shell.boardRetry = requestAnimationFrame(() => {
+          shell.boardRetry = 0;
+          shell.boardTries += 1;
+          if (ONLINE.roomShell === shell) updateRoomShell(shell, shell.room, roomContext(shell.room));
+        });
+      }
     }
   } else {
     shell.boardPlaceholder.textContent = room.status === "waiting" || room.status === "starting"
@@ -3393,6 +3528,28 @@ function syncRoomChat(shell, room) {
   panel.setEnabled(roomChatEnabled(room));
   if (ONLINE.roomChat && ONLINE.roomChat.id !== room.id) teardownRoomChat();
   startRoomChatLink(shell, room);
+}
+
+/**
+ * Poll fallback: the room frame no longer rebuilds on chat, so a dropped WS line
+ * must still appear. Merge the authoritative `room.chat` slice through the same
+ * store (msg_id dedup) and sync both new rows and corrections to the live tail.
+ */
+function reconcileRoomChat(room) {
+  const entry = ONLINE.roomChat;
+  const shell = ONLINE.roomShell;
+  if (!room || !entry || !shell || !shell.chat || entry.id !== room.id) return;
+  if (!Array.isArray(room.chat) || !room.chat.length) return;
+  const accepted = new Set();
+  for (const raw of room.chat) {
+    const { added, updated } = entry.store.appendLive({ ...raw, sender: raw.display });
+    for (const line of [...added, ...updated]) accepted.add(line);
+  }
+  const messages = [...accepted]
+    .filter((line) => entry.store.byId(line.msgId) === line)
+    .map((line) => chatLineMessage(line, entry.index))
+    .filter(Boolean);
+  if (messages.length) shell.chat.sync(messages);
 }
 
 /** 记录面板底部的分页状态：能不能继续拉、拉到哪了。 */
@@ -3710,9 +3867,29 @@ function syncBoard() {
 
 /* ---------------- 房间主渲染 ---------------- */
 
+/** Move-log render key: logModels reads seat names/kinds, labels and the mode /
+ * aeroplane colour fields, so the full projection is part of the key; otherwise
+ * a rename or role change with identical moves leaves stale log rows. */
+function roomLogKey(match, room) {
+  const v = match.view && typeof match.view === "object" ? match.view : null;
+  const logView = v ? {
+    players: v.players, mode: v.mode, difficulty: v.difficulty, options: v.options,
+  } : null;
+  return JSON.stringify([
+    match.kind, match.labels, match.seats, match.mode_options, match.options,
+    match.log, logView, room.status,
+    ONLINE.moveDenied === room.id, capability("moves"),
+  ]);
+}
+
 function roomUiKey(room) {
+  // Version is neutralised: some servers bump it for chat/transport frames. Real
+  // visible changes are still captured by seats/turn/outcome/view and the move
+  // cursor below; `staleRoomFrame` continues to use the raw version.
+  const visible = { ...room, version: 0, chat: [], chatSeq: 0 };
   return [
-    roomFrameKey(room),
+    roomFrameKey(visible),
+    room.view ? JSON.stringify(room.view) : "",
     // Only the paused phase changes Kira's visible status line.
     room.turn?.phase === "paused" ? "paused" : "",
     // Local AI control can change the visible action band without a board version.
@@ -4757,7 +4934,9 @@ function renderOnline() {
   const draft = captureOnlineDraft();
   captureLobbyScroll();
   renderHall();
-  // 房间帧不变时 renderRoom 不再重画：退避到期的补拉必须由轮询这一侧发起。
+  // renderRoom no longer repaints on a chat-only frame: the poll side must
+  // reconcile the room chat snapshot through the store.
+  reconcileRoomChat(boardRoom());
   pollMoveLog();
   restoreOnlineDraft(draft);
   restoreLobbyScroll();

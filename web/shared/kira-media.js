@@ -23,7 +23,7 @@
  * 释放缓存。
  */
 
-import { API_BASE } from "./api.js?v=k18";
+import { API_BASE } from "./api.js?v=k19";
 
 const MEDIA_REF_RE = /^[0-9a-f]{64}$/;
 const KINDS = new Set(["image", "sticker", "record"]);

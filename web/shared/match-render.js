@@ -353,6 +353,10 @@ function el(tag, cls, text) {
  * （插件缺席的真 404 每个 TTL 最多多一次请求，可忽略；弱网恢复后无需整页刷新）。 */
 const AVATAR_FAIL_TTL_MS = 5 * 60 * 1000;
 const failedAvatarSrcs = new Map();
+const retrySeatAvatar = new WeakMap();
+/** Stable avatar nodes: once a src has decoded, never repaint the letter fallback
+ * under it on a re-render. The browser cache supplies the bitmap immediately. */
+const loadedAvatarSrcs = new Set();
 
 function avatarKnownFailed(src) {
   const until = failedAvatarSrcs.get(src);
@@ -375,15 +379,32 @@ function seatAvatarFallback(name, thinking, agent) {
 }
 
 export function seatAvatarEl(src, name, thinking, { agent = false } = {}) {
-  if (avatarKnownFailed(src)) return seatAvatarFallback(name, thinking, agent);
+  const failedFallback = () => {
+    const fallback = seatAvatarFallback(name, thinking, agent);
+    retrySeatAvatar.set(fallback, () => {
+      if (!avatarKnownFailed(src)) fallback.replaceWith(seatAvatarEl(src, name, thinking, { agent }));
+    });
+    return fallback;
+  };
+  if (avatarKnownFailed(src)) return failedFallback();
+  const loaded = loadedAvatarSrcs.has(src);
   const av = document.createElement("img");
   av.className = "seat-avatar" + (agent ? " agent-avatar" : "") + (thinking ? " wiggle" : "");
   av.src = src;
   av.alt = "";
+  // A src that already decoded is served from the memory cache: decoding it
+  // eagerly avoids the lazy-load gap (and the blank circle) after a rebuild.
+  av.loading = loaded ? "eager" : "lazy";
+  av.decoding = "async";
+  av.addEventListener("load", () => {
+    loadedAvatarSrcs.add(src);
+    failedAvatarSrcs.delete(src);
+  }, { once: true });
   av.addEventListener("error", () => {
+    loadedAvatarSrcs.delete(src);
     failedAvatarSrcs.set(src, Date.now() + AVATAR_FAIL_TTL_MS);
     if (!av.isConnected) return; // 已被重渲染换下：换新节点自己走占位分支
-    av.replaceWith(seatAvatarFallback(name, thinking, agent));
+    av.replaceWith(failedFallback());
   });
   return av;
 }
@@ -460,7 +481,47 @@ export function createMatchRender({
   let moduleReady = null;
   let ctl = null;
   let busy = false;
+  let lastSeatsKey = null;
+  let lastLogKey = null;
   const nameOf = () => String((typeof delegateName === "function" ? delegateName() : delegateName) || "");
+
+  /** Visible seat-strip inputs from the game view. Keeping the whole board view
+   * here rebuilt every seat on each move even when the visible cards did not
+   * change; include only the fields the seat renderer (and mode helpers) read. */
+  function seatViewOf(match) {
+    const v = match && match.view;
+    if (!v || typeof v !== "object") return v == null ? v : null;
+    return {
+      turn: v.turn, toPlay: v.toPlay, current: v.current,
+      winLine: v.winLine, full: v.full, over: v.over, phase: v.phase,
+      counts: v.counts, delegated: v.delegated, kind: v.kind,
+      // doudizhu seat roles: landlord decides 地主/农民/叫分中 on the seat cards.
+      landlord: v.landlord,
+      mode: v.mode, difficulty: v.difficulty, options: v.options, seats: v.seats,
+      players: Array.isArray(v.players)
+        ? v.players.map((p) => (p && typeof p === "object" ? [p.seat, p.colour, p.name] : p))
+        : v.players,
+    };
+  }
+
+  /** Visible content key for the seat strip: chat/log/version are not read by the
+   * cards, so they must not force a re-render (a chat line or a transport resend
+   * would otherwise rebuild every avatar). */
+  function seatSignature(match) {
+    if (!match) return "";
+    const { chat, chatSeq, chatTruncated, log, logNext, logTruncated, version, ...visible } = match;
+    // The delegate name appears in seat pills; a host-agent rename is visible churn.
+    return JSON.stringify([{ ...visible, view: seatViewOf(match) }, nameOf()]);
+  }
+
+  /** Visible content key for the move log. Chat/version excluded for the same
+   * reason; the caller can pass its own key when it has extra inputs (denied /
+   * unsupported empty-state copy) that are not part of the match object. */
+  function logSignature(match) {
+    if (!match) return "";
+    const { chat, chatSeq, chatTruncated, version, ...visible } = match;
+    return JSON.stringify(visible);
+  }
 
   function seatKindLabelOf(ctx) {
     if (typeof kindLabelOf === "function") return String(kindLabelOf(ctx) || "");
@@ -474,8 +535,20 @@ export function createMatchRender({
 
   /* ---------------- 座位卡片 ---------------- */
 
-  function seats(match) {
+  function seats(match, key = null) {
     if (!seatsHost || !match) return;
+    const matchKey = key == null ? seatSignature(match) : String(key);
+    // UI config can arrive after the first frame without changing the delegate name.
+    const nextKey = avatars === localAvatarOf
+      ? JSON.stringify([matchKey, getAgentAvatar(), getHostAvatar()])
+      : matchKey;
+    if (nextKey === lastSeatsKey) {
+      for (const fallback of seatsHost.querySelectorAll(".seat-avatar.avatar-fallback")) {
+        retrySeatAvatar.get(fallback)?.();
+      }
+      return;
+    }
+    lastSeatsKey = nextKey;
     const box = seatsHost;
     box.textContent = "";
     const list = Array.isArray(match.seats) ? match.seats : [];
@@ -521,15 +594,12 @@ export function createMatchRender({
       const pic = typeof avatars === "function"
         ? avatars({ match, seat, index: i, identity, name, thinking, three, cardGame })
         : null;
-      let avatar = null;
-      if (pic && pic.src) avatar = seatAvatarEl(pic.src, name, thinking, { agent: !!pic.agent });
-      else if (pic && pic.fallback) avatar = seatAvatarFallback(name, thinking, !!pic.agent);
-
       // 牌桌（斗地主三席 / UNO 两人局）：头像在左并带「剩余张数」角标
       // （公开信息），头像/身份/思考/气泡仍按座位一比一归属，绝不串台。
       if (three || cardGame) {
         const wrap = el("span", "seat-av-wrap");
-        if (avatar) wrap.appendChild(avatar);
+        if (pic && pic.src) wrap.appendChild(seatAvatarEl(pic.src, name, thinking, { agent: !!pic.agent }));
+        else if (pic && pic.fallback) wrap.appendChild(seatAvatarFallback(name, thinking, !!pic.agent));
         const count = seatCountOf(match, i);
         if (count != null) {
           const badge = el("span", "dz-count-badge", String(count));
@@ -745,9 +815,12 @@ export function createMatchRender({
 
   /* ---------------- 对局记录 ---------------- */
 
-  function log(match) {
+  function log(match, key = null) {
     const list = logList;
     if (!list || !match) return;
+    const nextKey = key == null ? logSignature(match) : String(key);
+    if (nextKey === lastLogKey) return;
+    lastLogKey = nextKey;
     list.textContent = "";
     const models = logModels(match, { limit: logLimit });
     if (!models.length) {

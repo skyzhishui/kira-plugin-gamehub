@@ -32,7 +32,7 @@ import {
 } from "../online-room.js";
 import { mergeMessages } from "../chat-panel.js";
 import { normalizeChatLine } from "../chat-live.js";
-import { humanTurn, normalizeEvents, normalizeRoom, seatCardRow } from "../shared/online.js";
+import { humanTurn, normalizeEvents, normalizeRoom, roomFrameKey, seatCardRow } from "../shared/online.js";
 import { statusInfo } from "../shared/match-render.js";
 
 const read = (rel) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
@@ -625,7 +625,7 @@ test("在线房间：舞台/侧栏由共享渲染核心与聊天面板拼出，�
   assert.match(hub, /"side-col room-side"/);
   assert.match(hub, /ghostSeats: false/, "在线房间的座位完全由服务端下发");
   assert.match(hub, /statusLine\.id = "online-turn"/);
-  assert.match(hub, /shell\.renderer\.seats\(match\)[\s\S]{0,200}shell\.renderer\.status\(match\)[\s\S]{0,200}shell\.renderer\.log\(match\)/);
+  assert.match(hub, /shell\.renderer\.seats\(match\)[\s\S]{0,300}shell\.renderer\.status\(match\)[\s\S]{0,400}shell\.renderer\.log\(match, roomLogKey\(match, room\)\)/);
   // 旧外壳不能留下第二份实现。
   assert.doesNotMatch(hub, /function seatGrid\(/);
   assert.doesNotMatch(hub, /function chatList\(/);
@@ -634,4 +634,17 @@ test("在线房间：舞台/侧栏由共享渲染核心与聊天面板拼出，�
   assert.doesNotMatch(hub, /function roomStatusLine\(/);
   assert.doesNotMatch(hub, /function ensureBoard\(/);
   assert.doesNotMatch(hub, /function updateBoard\(/);
+});
+
+test("roomFrameKey：聊天增量不参与帧签名，真实房间字段仍然参与", () => {
+  const room = {
+    id: "r1", kind: "gomoku", status: "playing", version: 3, viewerRole: "player",
+    seat: 0, chairEpoch: 1, host: "", agentDriving: false,
+    turn: { seat: 0, turnId: 4, phase: "" }, chatSeq: 1, chat: [], outcome: null,
+    seats: [{ seat: 0, occupied: true, ready: true, person: null }],
+  };
+  assert.equal(roomFrameKey(room), roomFrameKey({ ...room, chatSeq: 9, chat: [{ msg_id: "m1" }] }),
+    "聊天序号 / 条数不能迫使房间壳重建");
+  assert.notEqual(roomFrameKey(room), roomFrameKey({ ...room, version: 4 }), "对局版本仍参与签名");
+  assert.notEqual(roomFrameKey(room), roomFrameKey({ ...room, turn: { seat: 1, turnId: 5 } }));
 });

@@ -84,6 +84,8 @@ const ERROR_TEXT_NORI = {
   room_not_found: "房间已经不在了",
   invalid_kind: "服务端没有这个游戏",
   invalid_request: "请求没被服务端接受，刷新后重试",
+  credential_storage: "本机无法安全保存在线大厅凭据：Windows 按当前用户账户加密保存，类 Unix 需要 0600 私有文件；请检查插件数据目录权限或联系管理员",
+  internal: "在线大厅内部错误，已记录日志；请稍后重试或查看服务端日志",
   online_internal: "在线大厅出了点问题，稍后再试",
   // 观战 / 接管 / 执子 / 聊天回补（服务端与插件公开命令）
   spectator_readonly: "观战席位不能落子或出牌，但可以看记录、聊天和发言",
@@ -137,7 +139,6 @@ const ERROR_TEXT_KIRA = {
   online_unavailable: "在线大厅模块还没启用",
   online_read_only: "当前 WebUI 是只读部署，不能在这里登录",
   invalid_host_policy: "宿主没有配置可用的在线网络策略，在线大厅暂时不可用",
-  credential_storage: "本机无法安全保存在线大厅凭据（需要 0600 私有文件），请检查插件数据目录权限",
   auth_rate_limited: "尝试太频繁了，过一分钟再试",
   unsupported_command: "服务端不接受这个操作",
   // 邀请 AI 入席（服务端会校验：只在等待中的房间里可入席）
@@ -170,6 +171,8 @@ const ERROR_TEXT_KIRA = {
   internal_error: "在线服务内部出错了，稍后再试",
   invalid_kind: "服务端没有这个游戏",
   invalid_request: "请求没被服务端接受，刷新后重试",
+  credential_storage: "本机无法安全保存在线大厅凭据：Windows 按当前用户账户加密保存，类 Unix 需要 0600 私有文件；请检查插件数据目录权限或联系管理员",
+  internal: "在线大厅内部错误，已记录日志；请稍后重试或查看服务端日志",
   online_internal: "在线大厅出了点问题，稍后再试",
 };
 
@@ -281,15 +284,44 @@ export function stateLabel(state) {
   return STATE_LABEL[state] || STATE_LABEL.idle;
 }
 
+/* Local credential-storage failures are the one case where the host backend
+ * reports a machine-readable reason code. Only that code crosses into the
+ * page: the text always comes from this table, so backend wording can change
+ * without silently demoting the message to the generic one. */
+const CREDENTIAL_STORAGE_PREFIX = "本机无法安全读取或保存在线大厅凭据。";
+const CREDENTIAL_STORAGE_REASONS = {
+  unsupported: "当前系统缺少安全存储支持；Windows 请确认运行账户可使用 DPAPI。",
+  owner_mismatch: "请让插件以匹配的账户或容器 UID 运行，或让管理员修正挂载目录和文件的属主。",
+  unsafe_path: "请使用插件账户控制的实际目录和普通文件，不要使用链接、重解析点或共享可写路径。",
+  permissions: "请检查插件数据目录的访问权限；类 Unix 凭据需为当前账户独占的 0600 文件。",
+  io: "请检查插件数据目录是否可读写、磁盘空间是否充足。",
+  corrupt: "本机凭据损坏或无法解密；请使用原 Windows 账户，或确认后忘记本机登记并重新登录。",
+  legacy_plaintext: "Windows 不会读取旧明文凭据；请忘记本机登记后重新登录。",
+};
+
+function credentialStorageText(table, reason) {
+  const key = typeof reason === "string" ? reason : "";
+  if (Object.prototype.hasOwnProperty.call(CREDENTIAL_STORAGE_REASONS, key)) {
+    return CREDENTIAL_STORAGE_PREFIX + CREDENTIAL_STORAGE_REASONS[key];
+  }
+  return table.credential_storage;
+}
+
 /** 错误码 → 中文（Nori 文案表；未知码直接回服务端文案，仍先过 scrubSecret）。 */
-export function errorCopyNori(code, fallback = "", secret = "") {
+export function errorCopyNori(code, fallback = "", secret = "", reason = "") {
+  if (code === "credential_storage") {
+    return credentialStorageText(ERROR_TEXT_NORI, reason);
+  }
   const text = ERROR_TEXT_NORI[code];
   if (text) return text;
   return scrubSecret(fallback || ERROR_TEXT_NORI.online_internal, secret);
 }
 
 /** 错误码 → 中文（Kira 文案表；未知码直接回服务端文案，仍先过 scrubSecret）。 */
-export function errorCopyKira(code, fallback = "", secret = "") {
+export function errorCopyKira(code, fallback = "", secret = "", reason = "") {
+  if (code === "credential_storage") {
+    return credentialStorageText(ERROR_TEXT_KIRA, reason);
+  }
   const text = ERROR_TEXT_KIRA[code];
   if (text) return text;
   return scrubSecret(fallback || ERROR_TEXT_KIRA.online_internal, secret);
@@ -879,6 +911,11 @@ export function seatsFromViewer(room) {
  * seq 与 turn.phase 也不参与：它们在没有可见变化的帧里也会变（权威的阶段
  * 推进、deadline 延展、重订阅的同内容快照），留着会让整块舞台 DOM 无意义
  * 重建——画布宿主被搬来搬去、无限循环动画从头播，表现为棋盘「闪动」。
+ *
+ * Chat is excluded: room chat is an incremental `/online/chat/ws` panel, and
+ * `chatSeq` / `chat.length` change on every message. Keeping them in the frame
+ * signature rebuilt the whole shell per line. The poll side reconciles
+ * `room.chat` through the store by msg_id instead of repainting here.
  */
 export function roomFrameKey(room) {
   if (!room || !room.id) return "";
@@ -904,7 +941,7 @@ export function roomFrameKey(room) {
     room.id, room.kind, room.status, room.version, room.viewerRole,
     room.seat, room.chairEpoch, room.host, room.agentDriving ? 1 : 0,
     room.roomVersion, occupants, transfer, takeover, room.takeoverAvailable ? 1 : 0,
-    turn, room.chatSeq, (room.chat || []).length, room.outcome, seats, roster, notice,
+    turn, room.outcome, seats, roster, notice,
   ]);
 }
 

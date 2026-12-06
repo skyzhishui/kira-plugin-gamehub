@@ -123,6 +123,18 @@ class FakeEl {
   focus() {
     this.focused += 1;
   }
+  getBoundingClientRect() {
+    // Deterministic 40px rows for the scroll-anchor tests. The scroller's own
+    // top is 0, so a row's viewport top is its index offset minus scrollTop.
+    if (this.classList.contains("chat-win-list")) {
+      return { top: 0, bottom: this.clientHeight, height: this.clientHeight, left: 0, right: 0, width: 0 };
+    }
+    if (this.parentElement && this.parentElement.classList.contains("chat-win-list")) {
+      const index = this.parentElement.children.indexOf(this);
+      return { top: index * 40 - this.parentElement.scrollTop, bottom: index * 40 - this.parentElement.scrollTop + 40, height: 40, left: 0, right: 0, width: 0 };
+    }
+    return { top: 0, bottom: 0, height: 0, left: 0, right: 0, width: 0 };
+  }
   setAttribute(name, value) {
     this.attributes[name] = String(value);
   }
@@ -133,6 +145,12 @@ class FakeEl {
     if (this.parentElement) {
       this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
     }
+    this.parentElement = null;
+  }
+  replaceWith(node) {
+    const parent = this.parentElement;
+    parent.children[parent.children.indexOf(this)] = node;
+    node.parentElement = parent;
     this.parentElement = null;
   }
 }
@@ -384,7 +402,7 @@ test("i18n：对局聊天新增错误码都有 zh/en 且双语不同", () => {
 
 /* ---------------- 面板接线（假 DOM + 假 fetch） ---------------- */
 
-function mountPanel({ panelHost, chipHost, storage, handler, getAgentName } = {}) {
+function mountPanel({ panelHost, chipHost, storage, handler, getAgentName, ...panelOptions } = {}) {
   const dom = installDom();
   const net = installFetch(handler);
   const panel = createChatPanel({
@@ -393,6 +411,7 @@ function mountPanel({ panelHost, chipHost, storage, handler, getAgentName } = {}
     getAgentName,
     storage: storage || memoryStorage(),
     now: () => 1_700_000_010_000,
+    ...panelOptions,
   });
   panel.mount();
   return {
@@ -587,6 +606,75 @@ test("spectator panel aligns only its own rows and deduplicates POST, live and r
   }
 });
 
+test("room sync renders same-ID ACK sender and time corrections without remounting media", async () => {
+  const host = new FakeEl("div");
+  const ts = 1_700_000_000_000;
+  const voice = { kind: "voice", ref: "recording" };
+  const ack = { ...msg("2", ts + 60_000, "player", "Player", "Hello"), media: [voice], mine: true };
+  const history = msg("1", ts, "player", "Other", "Earlier");
+  let mediaMounts = 0;
+  const env = mountPanel({
+    panelHost: host,
+    ordered: true,
+    orderKey: (m) => m.id,
+    handler: (call) => call.method === "POST"
+      ? ok({ message: ack }) : ok({ enabled: true, messages: [history] }),
+    media: {
+      normalize: (raw) => raw?.map((item) => ({ ...item })) || [],
+      mount() { mediaMounts += 1; return new FakeEl("audio"); },
+    },
+  });
+  try {
+    await env.panel.load();
+    const input = byClass(host, "chat-win-text")[0];
+    input.value = ack.text;
+    byClass(host, "chat-win-input")[0].dispatch("submit");
+    await flush();
+    const [earlierRow, ackRow] = byClass(host, "chat-win-msg");
+    const audio = walk(ackRow).find((node) => node.tagName === "AUDIO");
+    assert.equal(byClass(ackRow, "chat-win-who")[0].textContent, "Player");
+    assert.equal(byClass(ackRow, "chat-win-time")[0].textContent, chatClock(ack.ts));
+    const scroller = byClass(host, "chat-win-list")[0];
+    scroller.scrollHeight = 80;
+    scroller.clientHeight = 20;
+    scroller.scrollTop = 5;
+    scroller.dispatch("scroll");
+    input.focus();
+    input.value = "Unsent draft";
+
+    const corrected = { ...ack, sender: "Authority Name", ts: ts + 120_000 };
+    assert.equal(env.panel.sync([corrected]), 0);
+    assert.equal(env.panel.state().list[1].sender, "Authority Name");
+    assert.deepEqual([
+      byClass(ackRow, "chat-win-who")[0].textContent,
+      byClass(ackRow, "chat-win-time")[0].textContent,
+    ], ["Authority Name", chatClock(corrected.ts)]);
+    assert.equal(env.panel.state().unread, 0);
+
+    const meta = byClass(ackRow, "chat-win-meta")[0];
+    assert.equal(env.panel.sync([history, corrected]), 0);
+    assert.equal(byClass(ackRow, "chat-win-meta")[0], meta, "identical polls leave the DOM untouched");
+
+    const mixed = { ...corrected, sender: "Final Name", ts: ts + 180_000 };
+    assert.equal(env.panel.sync([mixed, msg("3", ts + 240_000, "player", "Other", "New")]), 1);
+    const rows = byClass(host, "chat-win-msg");
+    assert.deepEqual(rows.map((row) => row.dataset.msgId), ["1", "2", "3"]);
+    assert.equal(rows[0], earlierRow);
+    assert.equal(rows[1], ackRow);
+    assert.equal(byClass(ackRow, "chat-win-who")[0].textContent, "Final Name");
+    assert.equal(byClass(ackRow, "chat-win-time")[0].textContent, chatClock(mixed.ts));
+    assert.equal(walk(ackRow).find((node) => node.tagName === "AUDIO"), audio);
+    assert.equal(mediaMounts, 1);
+    assert.equal(scroller.scrollTop, 5);
+    assert.equal(byClass(host, "chat-win-text")[0], input);
+    assert.equal(input.focused, 1);
+    assert.equal(input.value, "Unsent draft");
+    assert.equal(env.panel.state().unread, 1);
+  } finally {
+    env.restore();
+  }
+});
+
 test("面板：WS agent_message → agent 行，sender 用宿主主 agent 名，同文 2s 内去重", async () => {
   const host = new FakeEl("div");
   const env = mountPanel({
@@ -711,15 +799,15 @@ test("面板：refresh 无新行不重绘；请求失败静默（不打扰用户
   });
   try {
     await env.panel.load();
-    const rowsBefore = byClass(host, "chat-win-msg").length;
+    const [existing] = byClass(host, "chat-win-msg");
     assert.equal((await env.panel.refresh()).serverNowMs, undefined, "old backends provide no replay clock");
-    assert.equal(byClass(host, "chat-win-msg").length, rowsBefore, "无新行不重绘");
+    assert.equal(byClass(host, "chat-win-msg")[0], existing, "无新行不重绘");
     messages = [...messages, msg("8", 1_700_000_002_000, "agent", "汐祈", "下一手 B6")];
     await env.panel.refresh();
-    assert.equal(byClass(host, "chat-win-msg").length, rowsBefore + 1, "新行照常追加");
+    assert.equal(byClass(host, "chat-win-msg").length, 2, "新行照常追加");
     shouldFail = true;
     await env.panel.refresh();
-    assert.equal(byClass(host, "chat-win-msg").length, rowsBefore + 1, "失败保持原状");
+    assert.equal(byClass(host, "chat-win-msg").length, 2, "失败保持原状");
     assert.equal(env.panel.state().hintError, "", "补拉失败静默，不渲染失败提示");
   } finally {
     env.restore();
@@ -946,6 +1034,51 @@ test("面板：destroy 移除面板与 chip，不残留", () => {
   }
 });
 
+test("面板：超过保留上限时只移除头部节点，不整表重建", async () => {
+  const host = new FakeEl("div");
+  const messages = Array.from({ length: CHAT_KEEP_MAX }, (_, i) =>
+    msg(`m${i}`, 1_700_000_000_000 + i * 1000, "agent", "A", `第 ${i} 条`));
+  const env = mountPanel({ panelHost: host, handler: () => ok({ enabled: true, messages }) });
+  try {
+    await env.panel.load();
+    const scroller = byClass(host, "chat-win-list")[0];
+    assert.equal(scroller.children.length, CHAT_KEEP_MAX);
+    const second = scroller.children[1];
+    const last = scroller.children[scroller.children.length - 1];
+    env.panel.sync([msg("mx", 1_700_000_000_000 + CHAT_KEEP_MAX * 1000, "agent", "A", "新消息")]);
+    assert.equal(scroller.children.length, CHAT_KEEP_MAX, "DOM 仍有上限条");
+    assert.equal(scroller.children[0], second, "只移除最旧一条，其余节点保持同一份");
+    assert.notEqual(scroller.children[scroller.children.length - 1], last, "新行追加到末尾");
+  } finally {
+    env.restore();
+  }
+});
+
+test("面板：乱序新消息重绘时按可见消息锚点保持阅读位置", async () => {
+  const host = new FakeEl("div");
+  const messages = Array.from({ length: 30 }, (_, i) =>
+    msg(`m${i}`, 1_700_000_000_000 + i * 1000, "agent", "A", `第 ${i} 条`));
+  const env = mountPanel({ panelHost: host, handler: () => ok({ enabled: true, messages }) });
+  try {
+    await env.panel.load();
+    const scroller = byClass(host, "chat-win-list")[0];
+    scroller.scrollTop = 200; // first visible row is m5
+    scroller.scrollHeight = 1200;
+    scroller.clientHeight = 200;
+    scroller.dispatch("scroll");
+    assert.equal(env.panel.state().nearBottom, false);
+    const anchor = scroller.children.find((row) => row.getBoundingClientRect().top === 0);
+    assert.equal(anchor.dataset.msgId, "m5");
+    // Insert just before the anchor: a naive scrollHeight delta would drift.
+    env.panel.sync([msg("mid", 1_700_000_000_000 + 5 * 1000 - 1, "agent", "A", "插队的一条")]);
+    const moved = scroller.children.find((row) => row.dataset.msgId === "m5");
+    assert.equal(moved.dataset.msgId, "m5", "锚点消息仍在列表里");
+    assert.equal(moved.getBoundingClientRect().top, 0, "阅读位置不因插入而跳动");
+  } finally {
+    env.restore();
+  }
+});
+
 /* ---------------- 接线：api.js 的 agent_message 分发 ---------------- */
 
 test("MatchConnection：agent_message 帧交给 onAgentMessage（默认 no-op，不吞其它帧）", async () => {
@@ -1033,4 +1166,78 @@ test("app.css：对局聊天窗口段只复用既有变量（不引入新色板�
   assert.doesNotMatch(body, /--[a-z-]+\s*:/, "只复用既有变量，不定义新色板");
   assert.match(body, /@media \(max-width: 719px\)/, "窄屏抽屉断点");
   assert.match(body, /max-height:\s*65vh/, "抽屉不全屏");
+});
+
+test("面板：>上限裁剪时向上阅读的可见消息保持原位", async () => {
+  const host = new FakeEl("div");
+  const messages = Array.from({ length: CHAT_KEEP_MAX }, (_, i) =>
+    msg(`m${i}`, 1_700_000_000_000 + i * 1000, "agent", "A", `第 ${i} 条`));
+  const env = mountPanel({ panelHost: host, handler: () => ok({ enabled: true, messages }) });
+  try {
+    await env.panel.load();
+    const scroller = byClass(host, "chat-win-list")[0];
+    scroller.scrollHeight = CHAT_KEEP_MAX * 40;
+    scroller.clientHeight = 200;
+    scroller.scrollTop = 100 * 40; // first visible is m100, offset 0
+    scroller.dispatch("scroll");
+    assert.equal(env.panel.state().nearBottom, false);
+    const anchor = scroller.children.find((row) => row.dataset.msgId === "m100");
+    env.panel.sync([msg("new-tail", 1_700_000_000_000 + CHAT_KEEP_MAX * 1000, "agent", "A", "新消息")]);
+    assert.equal(scroller.children.length, CHAT_KEEP_MAX);
+    assert.deepEqual(scroller.children.map((row) => row.dataset.msgId), env.panel.state().list.map((m) => m.id));
+    const moved = scroller.children.find((row) => row.dataset.msgId === "m100");
+    assert.equal(moved.getBoundingClientRect().top, 0, "裁剪头部后锚点不跳");
+    assert.equal(anchor, moved, "原位删除保留未受影响的行节点");
+  } finally {
+    env.restore();
+  }
+});
+
+test("面板：>上限时多行到达且含乱序，重绘仍按可见消息锚点复位", async () => {
+  const host = new FakeEl("div");
+  const messages = Array.from({ length: CHAT_KEEP_MAX }, (_, i) =>
+    msg(`m${i}`, 1_700_000_000_000 + i * 1000, "agent", "A", `第 ${i} 条`));
+  const env = mountPanel({ panelHost: host, handler: () => ok({ enabled: true, messages }) });
+  try {
+    await env.panel.load();
+    const scroller = byClass(host, "chat-win-list")[0];
+    scroller.scrollHeight = CHAT_KEEP_MAX * 40;
+    scroller.clientHeight = 200;
+    scroller.scrollTop = 100 * 40;
+    scroller.dispatch("scroll");
+    env.panel.sync([
+      msg("late-1", 1_700_000_000_000 + 300 * 1000, "agent", "A", "晚到一"),
+      msg("late-2", 1_700_000_000_000 + 301 * 1000, "agent", "A", "晚到二"),
+      msg("mid-1", 1_700_000_000_000 + 50 * 1000 + 1, "agent", "A", "插队"),
+    ]);
+    assert.equal(scroller.children.length, CHAT_KEEP_MAX);
+    const moved = scroller.children.find((row) => row.dataset.msgId === "m100");
+    assert.ok(moved, "锚点消息仍在窗口内");
+    assert.equal(moved.getBoundingClientRect().top, 0, "多行/乱序重绘后阅读位置不跳");
+    assert.deepEqual(scroller.children.map((row) => row.dataset.msgId), env.panel.state().list.map((m) => m.id));
+  } finally {
+    env.restore();
+  }
+});
+
+test("chat trim does not append incoming rows already trimmed from state", async () => {
+  const host = new FakeEl("div");
+  const start = 1_700_000_000_000;
+  const messages = Array.from({ length: CHAT_KEEP_MAX }, (_, i) =>
+    msg(`m${i}`, start + i * 1000, "agent", "A", `Message ${i}`));
+  const env = mountPanel({ panelHost: host, handler: () => ok({ enabled: true, messages }) });
+  try {
+    await env.panel.load();
+    const scroller = byClass(host, "chat-win-list")[0];
+    env.panel.sync([
+      msg("already-trimmed", start - 1, "agent", "A", "Too old"),
+      msg("new-tail", start + CHAT_KEEP_MAX * 1000, "agent", "A", "New tail"),
+    ]);
+    const ids = scroller.children.map((row) => row.dataset.msgId);
+    assert.deepEqual(ids, env.panel.state().list.map((m) => m.id));
+    assert.equal(ids[0], "m1");
+    assert.ok(!ids.includes("already-trimmed"));
+  } finally {
+    env.restore();
+  }
 });

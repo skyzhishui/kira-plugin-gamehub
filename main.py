@@ -22,14 +22,15 @@ from typing import Any
 
 from fastapi import Request
 
-from core.plugin import BasePlugin, PageMenu, PluginPage, Priority, on, register, logger
+from core.plugin import BasePlugin, PageMenu, PluginPage, Priority, logger, on, register
 
 from . import modes
 from . import tools as game_tools
-from .host.settings import Settings
 from .host.online_web import OnlineWeb
+from .host.online_web import _response as _online_response
 from .host.remote_chat import OnlineChat, bypass_game_hooks
 from .host.session import GAME_SID, LOBBY_SID, ONLINE_ROOM_PREFIX, ONLINE_ROOM_SID
+from .host.settings import Settings
 from .host.tool_access import tool_access_allowed
 from .online import EgressPolicy, OnlineError, OnlineLink
 from .online_media import OnlineMediaStore
@@ -772,45 +773,56 @@ class GamehubPlugin(BasePlugin):
     async def api_page_session(self):
         return await self._call(self.api.page_session())
 
+    async def _call_online(self, request: Request, operation: str | None = None):
+        try:
+            if operation is None:
+                return self._online_web.status(request)
+            return await self._online_web.write(request, operation)
+        except OnlineError as exc:
+            return _online_response(error=exc)
+        except Exception:  # noqa: BLE001 - HTTP boundary
+            logger.exception(f"{PLUGIN_ID}: online API failure")
+            return _online_response(error=OnlineError("internal", 500))
+
     @register.api(method="GET", path="/online", auth=True)
     async def api_online_status(self, request: Request):
-        return self._online_web.status(request)
+        return await self._call_online(request)
 
     @register.api(method="POST", path="/online/login", auth=True)
     async def api_online_login(self, request: Request):
-        return await self._online_web.write(request, "login")
+        return await self._call_online(request, "login")
 
     @register.api(method="POST", path="/online/logout", auth=True)
     async def api_online_logout(self, request: Request):
-        return await self._online_web.write(request, "logout")
+        return await self._call_online(request, "logout")
 
     @register.api(method="POST", path="/online/preferences", auth=True)
     async def api_online_preferences(self, request: Request):
-        return await self._online_web.write(request, "preferences")
+        return await self._call_online(request, "preferences")
 
     @register.api(method="POST", path="/online/connect", auth=True)
     async def api_online_connect(self, request: Request):
-        return await self._online_web.write(request, "connect")
+        return await self._call_online(request, "connect")
 
     @register.api(method="POST", path="/online/disconnect", auth=True)
     async def api_online_disconnect(self, request: Request):
-        return await self._online_web.write(request, "disconnect")
+        return await self._call_online(request, "disconnect")
 
     @register.api(method="POST", path="/online/profile", auth=True)
     async def api_online_profile(self, request: Request):
-        return await self._online_web.write(request, "profile")
+        return await self._call_online(request, "profile")
 
     @register.api(method="POST", path="/online/command", auth=True)
     async def api_online_command(self, request: Request):
-        return await self._online_web.write(request, "command")
+        return await self._call_online(request, "command")
 
     @register.api(method="POST", path="/online/agent/join", auth=True)
     async def api_online_agent_join(self, request: Request):
-        return await self._online_web.write(request, "agent_join")
+        return await self._call_online(request, "agent_join")
 
     @register.api(method="POST", path="/online/agent/control", auth=True)
     async def api_online_agent_control(self, request: Request):
-        return await self._online_web.write(request, "agent_control")
+        return await self._call_online(request, "agent_control")
 
     @register.api(method="GET", path="/online/chat/history", auth=True)
     async def api_online_chat_history(self, scope: str = "", room: str = "", limit: str = ""):

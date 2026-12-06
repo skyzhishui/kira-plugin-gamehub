@@ -22,32 +22,32 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
     "shared/online-core.js": ["./online.js", "./online.js", "./online.js"],
   };
   const minimumRevisions = new Map([
-    ["index.html → ./hub.js", 73],
-    ["hub.js → ./online-hub.js", 73],
-    ["online-hub.js → ./shared/online-core.js", 42],
+    ["index.html → ./hub.js", 78],
+    ["hub.js → ./online-hub.js", 78],
+    ["online-hub.js → ./shared/online-core.js", 47],
     // The allow-http preference write and the two-step forget helper live in the
     // link-control module: bump it whenever it changes so the page never pairs
     // new markup with an old control.
-    ["online-hub.js → ./online-link-control.js", 7],
-    ["online-hub.js → ./chat-panel.js", 21],
-["online-hub.js → ./online-room.js", 13],
+    ["online-hub.js → ./online-link-control.js", 10],
+    ["online-hub.js → ./chat-panel.js", 27],
+    ["online-hub.js → ./online-room.js", 20],
     ["online-hub.js → ./chat-live.js", 4],
-    ["online-hub.js → ./shared/match-render.js", 20],
-    ["online-room.js → ./shared/match-render.js", 20],
-    ["online-room.js → ./shared/online-core.js", 42],
+    ["online-hub.js → ./shared/match-render.js", 24],
+    ["online-room.js → ./shared/match-render.js", 24],
+    ["online-room.js → ./shared/online-core.js", 47],
     // kira-media 是插件自己的附件层（§1 起），与共享 k18 组分开计版本。
-    ["online-room.js → ./shared/kira-media.js", 1],
-    ["online-room.js → ./lobby-media.js", 42],
+    ["online-room.js → ./shared/kira-media.js", 3],
+    ["online-room.js → ./lobby-media.js", 47],
     ["shared/match-render.js → ../games/doudizhu/table.js", 17],
     ["shared/match-render.js → ../games/registry.js", 17],
     ["shared/match-render.js → ./mode.js", 18],
-    ["shared/online-core.js → ./online.js", 42],
-    ["match.html → ./match.js", 73],
+    ["shared/online-core.js → ./online.js", 47],
+    ["match.html → ./match.js", 78],
     // Both importers must bypass the pre-k21 media-only WS replay behavior.
-    ["match.js → ./chat-panel.js", 21],
+    ["match.js → ./chat-panel.js", 27],
     // The rendered core moved to shared/match-render.js: match.js must bypass any
     // pre-k19 copy of it, and the module graph must keep one mode.js instance.
-    ["match.js → ./shared/match-render.js", 20],
+    ["match.js → ./shared/match-render.js", 24],
     // The registry itself gained a revision: every page that imports it must
     // bypass the pre-k17 copy, or old module URLs (uno?v=3 / doudizhu?v=k16)
     // keep loading from the browser cache after an upgrade.

@@ -13,12 +13,12 @@
  *   and collapsed via CSS :empty
  */
 
-import { api, ApiError, MatchConnection, readSessionToken, writeSessionToken } from "./shared/api.js?v=k18";
-import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k18";
+import { api, ApiError, MatchConnection, readSessionToken, writeSessionToken } from "./shared/api.js?v=k19";
+import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k19";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
 import { confettiBurst } from "./shared/confetti.js";
-import { createChatPanel } from "./chat-panel.js?v=k23";
+import { createChatPanel } from "./chat-panel.js?v=k27";
 import {
   fetchUiConfig,
   isChatReadOnly,
@@ -27,7 +27,7 @@ import {
   chatStatusText,
   createSpeechBubbleFeed,
   CHAT_READ_ONLY_HINT,
-} from "./shared/chat.js?v=k18";
+} from "./shared/chat.js?v=k19";
 import {
   createBubbleQueue,
   BUBBLE_MIN_SHOW_MS,
@@ -61,8 +61,8 @@ import {
   isCardGame,
   delegateWord,
   waitingOnSeat,
-} from "./shared/match-render.js?v=k22";
-import "./shared/atmo.js";
+} from "./shared/match-render.js?v=k24";
+import "./shared/atmo.js?v=k1";
 
 const $ = (id) => document.getElementById(id);
 

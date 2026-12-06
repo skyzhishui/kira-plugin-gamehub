@@ -99,3 +99,46 @@ test("state normalization retains the server allow_http flag for login", () => {
   assert.equal(normalizeOnlineStateKira({ allow_http: "true" }).allowHttp, false);
   assert.equal(normalizeOnlineStateKira(null).allowHttp, false);
 });
+test("credential_storage maps the local reason code and never echoes response text", () => {
+  const prefix = "本机无法安全读取或保存在线大厅凭据。";
+  const permissions = "请检查插件数据目录的访问权限；类 Unix 凭据需为当前账户独占的 0600 文件。";
+  for (const errorCopy of [errorCopyNori, errorCopyKira]) {
+    assert.equal(errorCopy("credential_storage", "ignored text", "", "permissions"), prefix + permissions,
+      "known reason code keeps the actionable local sentence");
+    const fallback = errorCopy("credential_storage", "");
+    assert.match(fallback, /无法安全保存/, "missing reason falls back to the generic local copy");
+    const remote = errorCopy("credential_storage", "remote-supplied secret text");
+    assert.match(remote, /无法安全保存/);
+    assert.doesNotMatch(remote, /remote-supplied secret text/, "must never display arbitrary response text");
+    assert.equal(errorCopy("credential_storage", prefix + permissions), fallback,
+      "matching prose alone is no longer trusted; only the code is");
+    assert.equal(errorCopy("credential_storage", "", "", "constructor"), fallback,
+      "inherited object keys are not reason codes");
+    const unauthorized = errorCopy("unauthorized", "remote-supplied secret text");
+    assert.match(unauthorized, /令牌/, "other known codes still use the copy table");
+    assert.doesNotMatch(unauthorized, /remote-supplied secret text/);
+    assert.equal(errorCopy("unknown_code", "raw fallback"), "raw fallback", "unknown code fallback unchanged");
+  }
+});
+
+test("API errors carry the reason code from the envelope", async () => {
+  const { ApiError, api } = await import("../shared/api.js");
+  const previous = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    ok: false,
+    code: "credential_storage",
+    reason: "permissions",
+    error: "本机无法安全读取或保存在线大厅凭据。远端注入的句子",
+  }), { status: 503, headers: { "Content-Type": "application/json" } });
+  try {
+    await assert.rejects(api("/online"), (err) => {
+      assert.ok(err instanceof ApiError);
+      assert.equal(err.status, 503);
+      assert.equal(err.code, "credential_storage");
+      assert.equal(err.reason, "permissions");
+      return true;
+    });
+  } finally {
+    globalThis.fetch = previous;
+  }
+});

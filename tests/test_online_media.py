@@ -2,20 +2,61 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
+import os
+import stat
 from io import BytesIO
+from types import SimpleNamespace
 
+import online_media
 import pytest
+from online_media import OnlineMediaStore, media_url
 from PIL import Image
-
-from online_media import OnlineMediaError, OnlineMediaStore, media_url
 
 
 def _png() -> bytes:
     buffer = BytesIO()
     Image.new("RGB", (2, 2), "red").save(buffer, "PNG")
     return buffer.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_windows_caches_uploads_and_downloads_without_fchmod(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(online_media, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    data = _png()
+
+    async def fetch(kind, media_id):
+        return data
+
+    store = OnlineMediaStore(tmp_path, fetch=fetch)
+    assert store.cache("image", "a" * 64, data)
+    await store.ensure("image", "b" * 64)
+    for media_id in ("a" * 64, "b" * 64):
+        path = store.locate("image", media_id)
+        assert path is not None and path.read_bytes() == data
+    assert not list(tmp_path.rglob(".media-*"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file mode semantics")
+def test_posix_cache_uses_private_mode_and_does_not_publish_on_chmod_failure(
+    tmp_path, monkeypatch
+):
+    store = OnlineMediaStore(tmp_path)
+    data = _png()
+    assert store.cache("image", "a" * 64, data)
+    path = store.locate("image", "a" * 64)
+    assert path is not None and stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    def deny_chmod(fd, mode):
+        raise PermissionError
+
+    monkeypatch.setattr(os, "fchmod", deny_chmod)
+    assert not store.cache("image", "b" * 64, data)
+    assert store.locate("image", "b" * 64) is None
+    assert not list(tmp_path.rglob(".media-*"))
 
 
 @pytest.mark.asyncio
