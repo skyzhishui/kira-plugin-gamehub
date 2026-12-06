@@ -1,18 +1,16 @@
 import asyncio
 import importlib
-import json
+import os
 import socket
 import stat
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock
-
-import pytest
+from unittest.mock import AsyncMock, Mock
 
 import online
+import pytest
 from online import OnlineError, OnlineLink, _Install
-
 
 ORIGIN = "https://authority.example"
 FIXED = "F" * 43
@@ -75,13 +73,15 @@ async def test_restart_requires_an_explicit_stored_opt_in(tmp_path, authority, a
 
     install = tmp_path / "online-install.json"
     prefs = tmp_path / "online-preferences.json"
-    assert stat.S_IMODE(install.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(install.stat().st_mode) == 0o600
     assert FIXED not in install.read_text()
     if auto_login is None:
         assert not prefs.exists()
     else:
-        assert stat.S_IMODE(prefs.stat().st_mode) == 0o600
-        assert json.loads(prefs.read_text()) == {"auto_login": auto_login, "allow_http": False}
+        if os.name == "posix":
+            assert stat.S_IMODE(prefs.stat().st_mode) == 0o600
+        assert online._read_local_json(prefs) == {"auto_login": auto_login, "allow_http": False}
     authority.calls.clear()
     authority.pin.reset_mock()
     restarted = OnlineLink(tmp_path, authority)
@@ -105,8 +105,10 @@ async def test_restart_requires_an_explicit_stored_opt_in(tmp_path, authority, a
 async def test_invalid_or_false_preference_does_not_start_readers(tmp_path, authority, stored):
     _Install(ORIGIN, INSTALL_ID, UIDS, INSTANCE).persist(tmp_path / "online-install.json")
     prefs = tmp_path / "online-preferences.json"
-    prefs.write_text("{" if stored == "corrupt" else json.dumps({"auto_login": stored}))
-    prefs.chmod(0o600)
+    if stored == "corrupt":
+        prefs.write_text("{")
+    else:
+        online._write_local_json(prefs, {"auto_login": stored})
     link = OnlineLink(tmp_path, authority)
     try:
         await link.start()
@@ -127,26 +129,26 @@ async def test_login_storage_failure_keeps_existing_preference_and_allows_recove
     link = OnlineLink(tmp_path, authority)
     install = tmp_path / "online-install.json"
     prefs = tmp_path / "online-preferences.json"
-    replace = online.os.replace
-    unlink = Path.unlink
+    write = online._write_local_json
+    unlink = online.secure_store.remove_local_file
 
-    def fail_replace(src, dst):
-        if dst == tmp_path / f"online-{failed_file}.json":
-            raise OSError("replace failed")
-        replace(src, dst)
+    def fail_write(path, payload):
+        if path == tmp_path / f"online-{failed_file}.json":
+            raise OSError("write failed")
+        write(path, payload)
 
-    def fail_unlink(path, **kwargs):
+    def fail_unlink(path):
         if failed_rollback and path == install:
             raise OSError("rollback failed")
-        unlink(path, **kwargs)
+        unlink(path)
 
     try:
         if previous is not None:
             await link.set_auto_login(previous)
         before = prefs.read_bytes() if prefs.exists() else None
         with monkeypatch.context() as patch:
-            patch.setattr(online.os, "replace", fail_replace)
-            patch.setattr(Path, "unlink", fail_unlink)
+            patch.setattr(online, "_write_local_json", fail_write)
+            patch.setattr(online.secure_store, "remove_local_file", fail_unlink)
             with pytest.raises(OnlineError, match="^credential_storage$") as error:
                 await link.login(ORIGIN, FIXED, auto_login=not previous)
 
@@ -171,7 +173,7 @@ async def test_login_storage_failure_keeps_existing_preference_and_allows_recove
         else:
             await link.login(ORIGIN, FIXED, auto_login=not previous)
             await link.wait_connected()
-            assert json.loads(prefs.read_text()) == {"auto_login": not previous, "allow_http": False}
+            assert online._read_local_json(prefs) == {"auto_login": not previous, "allow_http": False}
         assert link.state()["connected"] is True
     finally:
         await link.close()
@@ -233,15 +235,16 @@ async def test_allow_http_preference_persists_and_restores(tmp_path, authority):
         state = link.state()
         assert state["allow_http"] is state["allow_http_locked"] is False
         await link.set_allow_http(True)
-        assert stat.S_IMODE(prefs.stat().st_mode) == 0o600
-        assert json.loads(prefs.read_text()) == {"auto_login": False, "allow_http": True}
+        if os.name == "posix":
+            assert stat.S_IMODE(prefs.stat().st_mode) == 0o600
+        assert online._read_local_json(prefs) == {"auto_login": False, "allow_http": True}
         assert link.state()["allow_http"] is True
         # The startup preference and the http opt-in share one file, so neither write may drop the other.
         await link.set_auto_login(True)
-        assert json.loads(prefs.read_text()) == {"auto_login": True, "allow_http": True}
+        assert online._read_local_json(prefs) == {"auto_login": True, "allow_http": True}
         await link.set_allow_http(False)
         assert link.state()["allow_http"] is False
-        assert json.loads(prefs.read_text()) == {"auto_login": True, "allow_http": False}
+        assert online._read_local_json(prefs) == {"auto_login": True, "allow_http": False}
         await link.set_allow_http(True)
     finally:
         await link.close()
@@ -269,7 +272,7 @@ async def test_host_policy_allow_http_is_a_floor_for_the_runtime_toggle(tmp_path
         await link.set_allow_http(False)
         state = link.state()
         assert state["allow_http"] is True and state["allow_http_locked"] is True
-        assert json.loads(prefs.read_text()) == {"auto_login": False, "allow_http": False}
+        assert online._read_local_json(prefs) == {"auto_login": False, "allow_http": False}
         await link.set_allow_http(True)
         assert link.state()["allow_http"] is True
     finally:
@@ -350,18 +353,19 @@ async def test_disconnect_invalidates_roles_and_notifies_before_transport_cleanu
 
 async def test_unreadable_install_never_activates_and_can_be_forgotten(tmp_path, authority):
     install = tmp_path / "online-install.json"
-    install.write_text("{}")
-    install.chmod(0o600)
+    online._write_local_json(install, {})
     link = OnlineLink(tmp_path, authority)
     try:
         await link.set_auto_login(True)
         await link.start()
         assert link.state()["configured"] and not link.state()["active"]
         assert link.state()["base_url"] is None
-        with pytest.raises(OnlineError, match="^credential_storage$"):
+        with pytest.raises(OnlineError, match="^credential_storage$") as error:
             await link.connect()
-        with pytest.raises(OnlineError, match="^already_configured$"):
+        assert error.value.reason == "corrupt"
+        with pytest.raises(OnlineError, match="^credential_storage$") as error:
             await link.login(ORIGIN, FIXED)
+        assert error.value.reason == "corrupt"
         authority.pin.assert_not_awaited()
         await link.logout()
         assert not install.exists() and not link.state()["configured"]
@@ -369,7 +373,7 @@ async def test_unreadable_install_never_activates_and_can_be_forgotten(tmp_path,
         await link.close()
 
 
-async def test_fastapi_facade_validates_session_operations(tmp_path, authority, monkeypatch):
+async def test_fastapi_facade_validates_session_operations(tmp_path, authority, monkeypatch, caplog):
     pytest.importorskip("fastapi")
     pytest.importorskip("httpx")
     from fastapi import FastAPI, Request
@@ -425,6 +429,25 @@ async def test_fastapi_facade_validates_session_operations(tmp_path, authority, 
             local_display.assert_not_awaited()
             authority.pin.assert_not_awaited()
 
+            sensitive = "unexpected token or absolute path"
+
+            def fail_state(**_):
+                raise RuntimeError(sensitive)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(link, "state", fail_state)
+                patch.setattr(link, "login", AsyncMock(side_effect=RuntimeError(sensitive)))
+                for response in (await client.get("/online"), await client.post("/online/login", json=login)):
+                    assert response.status_code == 500 and response.headers["Cache-Control"] == "no-store"
+                    assert response.json()["code"] == "internal" and response.json()["data"] is None
+                    assert sensitive not in response.text and FIXED not in response.text
+                patch.setattr(link, "login", AsyncMock(side_effect=OnlineError(
+                    "credential_storage", 503, reason="owner_mismatch",
+                )))
+                response = await client.post("/online/login", json=login)
+                assert response.status_code == 503 and response.json()["reason"] == "owner_mismatch"
+            assert sum(record.exc_info is not None for record in caplog.records) >= 2
+
             state = await post("login", login)
             assert state["active"] is state["auto_login"] is True
             assert (await post("preferences", {"auto_login": False}))["connected"] is True
@@ -440,5 +463,73 @@ async def test_fastapi_facade_validates_session_operations(tmp_path, authority, 
             app.state.disable_auth = False
             assert (await post("connect", {}))["connected"] is True
             assert (await post("logout", {}))["configured"] is False
+    finally:
+        await link.close()
+
+
+
+@pytest.mark.asyncio
+async def test_login_and_preference_report_unsupported_storage_without_enrolling(tmp_path, authority, monkeypatch):
+    store = online.secure_store
+    monkeypatch.setattr(store, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(store, "_dpapi_functions", Mock(side_effect=store.StorageError("unsupported")))
+    link = OnlineLink(tmp_path, authority)
+    try:
+        await link.start()
+        assert link.state()["configured"] is False
+        with pytest.raises(OnlineError, match="^not_configured$"):
+            await link.connect()
+        for operation in (link.set_auto_login(True), link.login(ORIGIN, FIXED)):
+            with pytest.raises(OnlineError, match="^credential_storage$") as error:
+                await operation
+            assert error.value.status == 503 and error.value.reason == "unsupported"
+        assert link.state()["auto_login"] is False
+        assert not list(tmp_path.iterdir())
+        authority.pin.assert_not_awaited()
+    finally:
+        await link.close()
+
+
+@pytest.mark.asyncio
+async def test_enrollment_failure_not_masked_by_failed_transport_close(tmp_path, authority, monkeypatch):
+    class BrokenTransport:
+        def __init__(self, *_):
+            pass
+
+        async def json(self, *_, **__):
+            raise OnlineError("unauthorized", 401)
+
+        async def close(self):
+            raise RuntimeError("broken cleanup")
+
+    monkeypatch.setattr(online, "_Transport", BrokenTransport)
+    link = OnlineLink(tmp_path, authority)
+    try:
+        with pytest.raises(OnlineError, match="^unauthorized$") as error:
+            await link.login(ORIGIN, FIXED)
+        assert error.value.status == 401
+    finally:
+        await link.close()
+
+
+@pytest.mark.asyncio
+async def test_activation_failure_keeps_committed_install_for_connect(tmp_path, authority, monkeypatch):
+    activate = OnlineLink._activate
+
+    def fail_activate(self, *args, **kwargs):
+        activate(self, *args, **kwargs)
+        raise RuntimeError("activation failed")
+
+    link = OnlineLink(tmp_path, authority)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(OnlineLink, "_activate", fail_activate)
+            with pytest.raises(RuntimeError, match="^activation failed$"):
+                await link.login(ORIGIN, FIXED, auto_login=True)
+        assert link.state()["configured"] is True and link.state()["active"] is False
+        await link.connect()
+        await link.wait_connected()
+        assert link.state()["connected"] is True
+        assert ("/v1/auth/enroll/refresh", INSTANCE) in authority.calls
     finally:
         await link.close()

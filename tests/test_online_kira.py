@@ -5,6 +5,7 @@ import hashlib
 import importlib
 import json
 import logging
+import os
 import re
 import secrets
 import stat
@@ -14,7 +15,6 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-
 from test_online_link import _wait_for, authority
 
 
@@ -39,9 +39,10 @@ def kira(monkeypatch):
 
 def _bind(kira, plugin):
     from fastapi import FastAPI
+
+    from core.plugin import registry
     from webui.plugin_bindings import PluginWebBindings
     from webui.utils import _access_token_fingerprint, _create_jwt_token
-    from core.plugin import registry
 
     comps = registry._plugin_components
     app = FastAPI()
@@ -197,6 +198,9 @@ async def test_host_auth_write_gate_and_request_contract(kira, tmp_path, monkeyp
 
             monkeypatch.setattr(agent, "join_current_room", reject_admission)
             await check("agent/join", 409, "room_not_joinable", json={})
+            with monkeypatch.context() as patch:
+                patch.setattr(plugin._online_web, "write", AsyncMock(side_effect=RuntimeError("private failure")))
+                await check("logout", 500, "internal", json={})
             app.state.disable_auth = True
             web.cookies.set("kira_token", session("disabled"))
             await check("logout", 403, "online_read_only", json={})
@@ -225,12 +229,14 @@ async def _plugin(kira, tmp_path, monkeypatch, provider):
 async def test_online_sticker_live_and_history_ids_serve_the_same_bytes(kira, tmp_path, monkeypatch, scope):
     import base64
     import hashlib
-    from core.chat.message_elements import Sticker
-    from core.chat import message_history as host_history
+
     from host.lobby_media import attachment
     from httpx import ASGITransport, AsyncClient
     from online import LobbyMediaWrite
     from test_remote_chat import _animated_image
+
+    from core.chat import message_history as host_history
+    from core.chat.message_elements import Sticker
 
     data, opaque = _animated_image("GIF"), "a" * 64
     digest = hashlib.sha256(data).hexdigest()
@@ -423,8 +429,9 @@ async def test_fixed_token_login_and_restart_screening(
             assert len(set(uids.values())) == 2
             saved = first.data_dir / "online-install.json"
             contents = saved.read_text()
-            data = json.loads(contents)
-            assert stat.S_IMODE(saved.stat().st_mode) == 0o600
+            data = importlib.import_module(f"{kira.__package__}.secure_store").read_secret_json(saved)
+            if os.name == "posix":
+                assert stat.S_IMODE(saved.stat().st_mode) == 0o600
             assert data["uids"] == uids
             assert data["token_len"] == len(fixed)
             assert data["token_sha256"] == hashlib.sha256(fixed.encode()).hexdigest()

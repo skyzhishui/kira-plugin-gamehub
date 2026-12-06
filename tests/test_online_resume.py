@@ -11,12 +11,10 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from aiohttp import WSMsgType
-
 from online import EgressPolicy, OnlineLink, _read_resume, _write_local_json
 
 ROOM = "a" * 16
@@ -207,7 +205,7 @@ async def test_manual_reconnect_keeps_resume_intent_after_a_write_failure(tmp_pa
         old_role.room_id = ROOM
         link._set_room(old_role, {"room_id": ROOM})
         with monkeypatch.context() as patch:
-            patch.setattr("online.tempfile.mkstemp", fail_write)
+            patch.setattr("online.secure_store.write_advisory_json", fail_write)
             link._remember_resume()
         assert _read_resume(tmp_path / "online-resume.json") == {}
 
@@ -308,7 +306,9 @@ async def test_logout_does_not_depend_on_removing_the_advisory_record(tmp_path, 
     agent = FakeSocket(AGENT, [welcome(AGENT)])
     link, transport = start_link(tmp_path, monkeypatch, {"rooms": {"human": ROOM}},
                                  {"human": human, "agent": agent})
-    unlink = Path.unlink
+    from online import secure_store
+
+    unlink = secure_store.remove_local_file
 
     def fail_resume_unlink(path, *args, **kwargs):
         if path == tmp_path / "online-resume.json":
@@ -318,7 +318,7 @@ async def test_logout_does_not_depend_on_removing_the_advisory_record(tmp_path, 
     try:
         await activate(link, transport)
         await wait_for(lambda: link.role_view("human") is not None)
-        monkeypatch.setattr(Path, "unlink", fail_resume_unlink)
+        monkeypatch.setattr(secure_store, "remove_local_file", fail_resume_unlink)
         await link.logout()
         assert not (tmp_path / "online-install.json").exists()
         assert (tmp_path / "online-resume.json").is_file()

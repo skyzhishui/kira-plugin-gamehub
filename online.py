@@ -21,8 +21,6 @@ import math
 import os
 import re
 import socket
-import stat
-import tempfile
 import time
 from collections import OrderedDict
 from collections.abc import Callable
@@ -33,17 +31,28 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, WSMsgType
+from aiohttp import (
+    ClientError,
+    ClientSession,
+    ClientTimeout,
+    DummyCookieJar,
+    TCPConnector,
+    WSMsgType,
+)
 from aiohttp.abc import AbstractResolver
 from yarl import URL
 
 if __package__:
+    from . import secure_store
     from .engine import games
-    from .host.lobby_media import Attachment, MAX_BYTES as _MAX_MEDIA_UPLOAD, MEDIA_ID, MEDIA_KINDS
+    from .host.lobby_media import MAX_BYTES as _MAX_MEDIA_UPLOAD
+    from .host.lobby_media import MEDIA_ID, MEDIA_KINDS, Attachment
     from .live_chat import MSG_ID, LiveChatStore, room_store_key, valid_chat_event
 else:  # Standalone plugin tests.
+    import secure_store
     from engine import games
-    from host.lobby_media import Attachment, MAX_BYTES as _MAX_MEDIA_UPLOAD, MEDIA_ID, MEDIA_KINDS
+    from host.lobby_media import MAX_BYTES as _MAX_MEDIA_UPLOAD
+    from host.lobby_media import MEDIA_ID, MEDIA_KINDS, Attachment
     from live_chat import MSG_ID, LiveChatStore, room_store_key, valid_chat_event
 
 try:
@@ -113,9 +122,11 @@ _SERVER_ERRORS = {
 
 
 class OnlineError(Exception):
-    def __init__(self, code: str, status: int = 400, *, room_id: str | None = None) -> None:
+    def __init__(self, code: str, status: int = 400, *, room_id: str | None = None,
+                 reason: str | None = None) -> None:
         super().__init__(code)
         self.code, self.status, self.room_id = code, status, room_id
+        self.reason = reason if code == "credential_storage" and reason in secure_store.REASON_TEXT else None
 
 
 class _SocketSendFenced(Exception):
@@ -511,8 +522,6 @@ class _Install:
         return cls(origin, install_id, uids, token, token_len, token_sha)
 
     def persist(self, path: Path) -> None:
-        if not hasattr(os, "fchmod") or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "geteuid"):
-            raise OSError("secure credential storage is unavailable")
         payload = {"origin": self.origin, "installation_id": self.installation_id,
                    "uids": self.uids, "instance_token": self.token}
         if self.token_len is not None and self.token_sha256 is not None:
@@ -522,19 +531,7 @@ class _Install:
 
 
 def _write_local_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            os.fchmod(out.fileno(), 0o600)
-            json.dump(payload, out)
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(temp, path)
-    except BaseException:
-        with suppress(OSError):
-            os.unlink(temp)
-        raise
+    secure_store.write_secret_json(path, payload)
 
 
 def _install_fingerprint(install: _Install) -> tuple[int, bytes] | None:
@@ -544,36 +541,29 @@ def _install_fingerprint(install: _Install) -> tuple[int, bytes] | None:
 
 
 def _read_local_json(path: Path) -> dict | None:
-    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "geteuid"):
-        raise OnlineError("credential_storage", 503)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.geteuid():
-            raise OnlineError("credential_storage", 503)
-        raw = stream.read(4097)
-        if len(raw) > 4096:
-            raise OnlineError("credential_storage", 503)
-        return _decode(raw)
+        return secure_store.read_secret_json(path)
+    except OSError as exc:
+        raise _storage_failure(exc) from None
+
+
+def _storage_failure(exc: OSError) -> OnlineError:
+    return OnlineError("credential_storage", 503, reason=secure_store.storage_reason(exc))
 
 
 def _read_install(path: Path) -> _Install | None:
     data = _read_local_json(path)
-    return _Install.parse(data) if data is not None else None
+    try:
+        return _Install.parse(data) if data is not None else None
+    except OnlineError:
+        raise OnlineError("credential_storage", 503, reason="corrupt") from None
 
 
 def _read_resume(path: Path) -> dict:
     """Read advisory subscription intent; the authority reauthorizes it on reconnect."""
     try:
-        with path.open("rb") as stream:
-            data = stream.read(65537)
-        if len(data) > 65536:
-            return {}
-        raw = json.loads(data.decode("utf-8"))
-    except (OSError, ValueError, RecursionError):
+        raw = secure_store.read_advisory_json(path)
+    except OSError:
         return {}
     if not isinstance(raw, dict):
         return {}
@@ -663,7 +653,7 @@ class OnlineLink:
         self._callbacks: dict[str, list[Callable]] = {kind: [] for kind in _ROLES}
         self._gate = asyncio.Lock()
         self._closed = False
-        self._storage_error = False
+        self._storage_error: str | None = None
         self._lobby: dict | None = None
         self._on_lobby_chat = on_lobby_chat
         self._on_chat_mirror = on_chat_mirror
@@ -705,20 +695,20 @@ class OnlineLink:
             preferences = _read_local_json(self._preferences_path)
             self._auto_login = preferences is not None and preferences.get("auto_login") is True
             self._allow_http_pref = preferences is not None and preferences.get("allow_http") is True
-        except (OSError, OnlineError):
-            _LOG.warning("GameHub online preferences could not be read")
+        except OnlineError as exc:
+            _LOG.warning(f"GameHub online preferences could not be read ({exc.reason})")
         self._apply_allow_http()
         self._load_saved_install()
 
     def _load_saved_install(self) -> None:
         try:
             self._saved_install = _read_install(self._path)
-        except (OSError, OnlineError):
+        except OnlineError as exc:
             self._saved_install = None
-            self._storage_error = True
-            _LOG.warning("GameHub online credentials could not be read")
+            self._storage_error = exc.reason or "io"
+            _LOG.warning(f"GameHub online credentials could not be read ({self._storage_error})")
         else:
-            self._storage_error = False
+            self._storage_error = None
 
     def _connect_saved(self, install: _Install) -> None:
         # Keep current subscription intent across a temporary disconnect, even if its last write failed.
@@ -741,8 +731,8 @@ class OnlineLink:
         try:
             _write_local_json(self._preferences_path,
                               {"auto_login": self._auto_login, "allow_http": self._allow_http_pref})
-        except OSError:
-            raise OnlineError("credential_storage", 503) from None
+        except OSError as exc:
+            raise _storage_failure(exc) from None
 
     def _save_auto_login(self, auto_login: bool) -> None:
         previous = self._auto_login
@@ -796,7 +786,7 @@ class OnlineLink:
             else:
                 self._load_configuration()
             if self._storage_error:
-                raise OnlineError("credential_storage", 503)
+                raise OnlineError("credential_storage", 503, reason=self._storage_error)
             if self._saved_install is None:
                 raise OnlineError("not_configured", 409)
             self._connect_saved(self._saved_install)
@@ -844,14 +834,28 @@ class OnlineLink:
         async with self._gate:
             if self._closed:
                 raise OnlineError("online_unavailable", 503)
-            self._load_configuration()
-            if self._saved_install is not None or self._storage_error:
+            if self._configuration_loaded and self._install is None:
+                self._load_saved_install()
+            else:
+                self._load_configuration()
+            if self._storage_error:
+                raise OnlineError("credential_storage", 503, reason=self._storage_error)
+            if self._saved_install is not None:
                 raise OnlineError("already_configured", 409)
             if auto_login is not None and type(auto_login) is not bool:
                 raise OnlineError("invalid_request")
             if not _matches(_FIXED, fixed):
                 raise OnlineError("invalid_token")
-            transport = _Transport(origin, await self._policy.pin(origin))
+            try:
+                secure_store.platform_capability()
+            except OSError as exc:
+                raise _storage_failure(exc) from None
+            resolver = await self._policy.pin(origin)
+            try:
+                transport = _Transport(origin, resolver)
+            except (OSError, ValueError, RuntimeError):
+                _LOG.exception("GameHub online transport initialization failed")
+                raise OnlineError("online_unavailable", 503) from None
             try:
                 reply = await transport.json("/v1/auth/enroll", fixed, body={})
                 profiles, tokens = reply.get("profiles"), reply.get("tokens")
@@ -869,26 +873,31 @@ class OnlineLink:
                                   token_sha256=hashlib.sha256(fixed.encode()).hexdigest())
                 try:
                     install.persist(self._path)
-                except OSError:
-                    raise OnlineError("credential_storage", 503) from None
+                except OSError as exc:
+                    raise _storage_failure(exc) from None
                 if auto_login is not None:
                     try:
                         self._save_auto_login(auto_login)
                     except OnlineError:
                         # Undo the new credential write; if that fails, keep it available for recovery.
                         try:
-                            self._path.unlink(missing_ok=True)
+                            secure_store.remove_local_file(self._path)
                         except OSError:
                             self._saved_install = install
                             self._resume = {}
                             _LOG.warning("GameHub online credentials could not be rolled back")
                         raise
+                self._saved_install = install
+                self._resume = {}
+                self._activate(install, transport=transport, roles=roles)
             except BaseException:
-                await transport.close()
+                # Keep committed credentials on activation failure so Connect can recover.
+                with suppress(Exception):
+                    if self._transport is transport:
+                        await self._disconnect()
+                    else:
+                        await transport.close()
                 raise
-            self._saved_install = install
-            self._resume = {}
-            self._activate(install, transport=transport, roles=roles)
             for kind, role in roles.items():
                 name = (displays or {}).get(kind, "").strip()[:80].rstrip()
                 # Naming is optional and must not publish admission credentials. A fixed-token
@@ -912,15 +921,15 @@ class OnlineLink:
             if self._closed:
                 raise OnlineError("online_unavailable", 503)
             try:
-                self._path.unlink(missing_ok=True)
-            except OSError:
-                raise OnlineError("credential_storage", 503) from None
+                secure_store.remove_local_file(self._path)
+            except OSError as exc:
+                raise _storage_failure(exc) from None
             try:
-                self._resume_path.unlink(missing_ok=True)
+                secure_store.remove_local_file(self._resume_path)
             except OSError:
                 # The advisory record must not block logout.
                 _LOG.warning("GameHub online resume record could not be removed")
-            self._saved_install, self._storage_error = None, False
+            self._saved_install, self._storage_error = None, None
             self._resume, self._resume_last, self._resume_retry_at = {}, None, 0.0
             await self._disconnect()
 
@@ -1014,7 +1023,7 @@ class OnlineLink:
         install = self._saved_install
         connected = human is not None and human.ready.is_set() and human.socket is not None and not human.socket.closed
         data = deepcopy({
-            "configured": install is not None or self._storage_error,
+            "configured": install is not None or self._storage_error is not None,
             "active": self._install is not None, "auto_login": self._auto_login,
             "connected": connected, "writable": not self._closed and allow_write,
             "allow_http": self._policy.allow_http,
@@ -1263,9 +1272,9 @@ class OnlineLink:
             return
         try:
             if deleting:
-                self._resume_path.unlink(missing_ok=True)
+                secure_store.remove_local_file(self._resume_path)
             else:
-                _write_local_json(self._resume_path, record)
+                secure_store.write_advisory_json(self._resume_path, record)
         except OSError:
             self._resume_retry_at = time.monotonic() + 5.0
             _LOG.warning("GameHub online resume record could not be written")
