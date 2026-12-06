@@ -595,7 +595,6 @@ export function createChatPanel({
     }
     if (added) {
       // ordered 模式：历史窗口保持原序，只把实时尾按权威 ID 排一次序。
-      let reordered = false;
       if (orderKey && list.length > historyBoundary + 1) {
         const head = list.slice(0, historyBoundary);
         const tail = list.slice(historyBoundary);
@@ -608,29 +607,27 @@ export function createChatPanel({
           if (kb == null) return -1;
           return String(ka) < String(kb) ? -1 : 1;
         });
-        reordered = before !== tail.map((m) => m.id).join("\u0000");
-        if (reordered) list = head.concat(tail);
+        if (before !== tail.map((m) => m.id).join("\u0000")) list = head.concat(tail);
       }
-      const lastAddedIndex = Math.max(...merged.added.map((m) => list.indexOf(m)));
-      const emptyNode = scroller.children[0] && scroller.children[0].classList.contains("chat-win-empty");
-      const canTrimInPlace = trimmed > 0 && !reordered && !emptyNode && lastAddedIndex === list.length - 1
-        && scroller.children.length >= trimmed;
-      // Full rebuild only for: empty state, first fill, reorder, or a new message
-      // that is not at the tail. Over-limit trimming removes head rows only,
-      // instead of rebuilding the whole table on every incoming message.
-      if (scroller.children.length === 0 || previousLength === 0 || reordered
-        || lastAddedIndex !== list.length - 1 || (trimmed > 0 && !canTrimInPlace)) {
+      const rows = scroller.children;
+      const retained = rows.length - trimmed;
+      // Before changing the DOM, verify that the surviving rows and all new
+      // messages would produce exactly the final order after merging and trimming.
+      const canUpdateInPlace = previousLength > 0 && rows.length === previousLength
+        && retained >= 0 && retained + added === list.length
+        && list.every((m, i) => m.id === (i < retained
+          ? rows[i + trimmed].dataset.msgId
+          : merged.added[i - retained].id));
+      if (!canUpdateInPlace) {
         renderList();
-      } else if (canTrimInPlace) {
+      } else {
         // Removing head rows shifts everything up. Capture the first visible
         // message, then put it back at the same screen offset after the trim +
         // append; do not rely on the browser's overflow anchoring.
-        const anchor = nearBottom ? null : captureVisibleAnchor();
-        for (let i = 0; i < trimmed; i += 1) scroller.children[0].remove();
-        merged.added.forEach((m) => scroller.appendChild(messageRow(m, { fresh: true })));
+        const anchor = trimmed > 0 && !nearBottom ? captureVisibleAnchor() : null;
+        for (let i = 0; i < trimmed; i += 1) rows[0].remove();
+        list.slice(retained).forEach((m) => scroller.appendChild(messageRow(m, { fresh: true })));
         if (anchor) restoreVisibleAnchor(anchor);
-      } else {
-        merged.added.forEach((m) => scroller.appendChild(messageRow(m, { fresh: true })));
       }
       unread = nextUnread({ unread, collapsed, addedCount: added, nearBottom });
       renderBadge();

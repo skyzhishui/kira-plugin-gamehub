@@ -353,6 +353,7 @@ function el(tag, cls, text) {
  * （插件缺席的真 404 每个 TTL 最多多一次请求，可忽略；弱网恢复后无需整页刷新）。 */
 const AVATAR_FAIL_TTL_MS = 5 * 60 * 1000;
 const failedAvatarSrcs = new Map();
+const retrySeatAvatar = new WeakMap();
 /** Stable avatar nodes: once a src has decoded, never repaint the letter fallback
  * under it on a re-render. The browser cache supplies the bitmap immediately. */
 const loadedAvatarSrcs = new Set();
@@ -378,7 +379,14 @@ function seatAvatarFallback(name, thinking, agent) {
 }
 
 export function seatAvatarEl(src, name, thinking, { agent = false } = {}) {
-  if (avatarKnownFailed(src)) return seatAvatarFallback(name, thinking, agent);
+  const failedFallback = () => {
+    const fallback = seatAvatarFallback(name, thinking, agent);
+    retrySeatAvatar.set(fallback, () => {
+      if (!avatarKnownFailed(src)) fallback.replaceWith(seatAvatarEl(src, name, thinking, { agent }));
+    });
+    return fallback;
+  };
+  if (avatarKnownFailed(src)) return failedFallback();
   const loaded = loadedAvatarSrcs.has(src);
   const av = document.createElement("img");
   av.className = "seat-avatar" + (agent ? " agent-avatar" : "") + (thinking ? " wiggle" : "");
@@ -396,7 +404,7 @@ export function seatAvatarEl(src, name, thinking, { agent = false } = {}) {
     loadedAvatarSrcs.delete(src);
     failedAvatarSrcs.set(src, Date.now() + AVATAR_FAIL_TTL_MS);
     if (!av.isConnected) return; // 已被重渲染换下：换新节点自己走占位分支
-    av.replaceWith(seatAvatarFallback(name, thinking, agent));
+    av.replaceWith(failedFallback());
   });
   return av;
 }
@@ -529,8 +537,17 @@ export function createMatchRender({
 
   function seats(match, key = null) {
     if (!seatsHost || !match) return;
-    const nextKey = key == null ? seatSignature(match) : String(key);
-    if (nextKey === lastSeatsKey) return;
+    const matchKey = key == null ? seatSignature(match) : String(key);
+    // UI config can arrive after the first frame without changing the delegate name.
+    const nextKey = avatars === localAvatarOf
+      ? JSON.stringify([matchKey, getAgentAvatar(), getHostAvatar()])
+      : matchKey;
+    if (nextKey === lastSeatsKey) {
+      for (const fallback of seatsHost.querySelectorAll(".seat-avatar.avatar-fallback")) {
+        retrySeatAvatar.get(fallback)?.();
+      }
+      return;
+    }
     lastSeatsKey = nextKey;
     const box = seatsHost;
     box.textContent = "";
@@ -577,15 +594,12 @@ export function createMatchRender({
       const pic = typeof avatars === "function"
         ? avatars({ match, seat, index: i, identity, name, thinking, three, cardGame })
         : null;
-      let avatar = null;
-      if (pic && pic.src) avatar = seatAvatarEl(pic.src, name, thinking, { agent: !!pic.agent });
-      else if (pic && pic.fallback) avatar = seatAvatarFallback(name, thinking, !!pic.agent);
-
       // 牌桌（斗地主三席 / UNO 两人局）：头像在左并带「剩余张数」角标
       // （公开信息），头像/身份/思考/气泡仍按座位一比一归属，绝不串台。
       if (three || cardGame) {
         const wrap = el("span", "seat-av-wrap");
-        if (avatar) wrap.appendChild(avatar);
+        if (pic && pic.src) wrap.appendChild(seatAvatarEl(pic.src, name, thinking, { agent: !!pic.agent }));
+        else if (pic && pic.fallback) wrap.appendChild(seatAvatarFallback(name, thinking, !!pic.agent));
         const count = seatCountOf(match, i);
         if (count != null) {
           const badge = el("span", "dz-count-badge", String(count));

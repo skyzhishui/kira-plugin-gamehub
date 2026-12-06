@@ -23,6 +23,9 @@ import {
   statusInfo,
   waitingOnSeat,
 } from "../shared/match-render.js";
+import {
+  getAgentAvatar, getHostAvatar, getHostAgentName, setAgentAvatar, setHostAvatar, setHostAgentName,
+} from "../shared/mode.js?v=k19";
 
 /* ---------------- 最小假 DOM ---------------- */
 
@@ -77,6 +80,10 @@ class FakeEl {
   hasAttribute(key) { return this.attrs[key] != null; }
   removeAttribute(key) { delete this.attrs[key]; }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+  querySelectorAll(selector) {
+    const classes = selector.slice(1).split(".");
+    return findAll(this, (node) => classes.every((cls) => hasClass(node, cls)));
+  }
   appendChild(child) {
     child.parentNode = this;
     this.children.push(child);
@@ -358,6 +365,84 @@ test("座位卡片：虚位补位可按页面关闭（在线房间的座位完�
   const online = mount({ ghostSeats: false });
   online.renderer.seats({ kind: "gomoku", me: -1, seats: [seat({ name: "阿空" })], status: {}, view: {} });
   assert.equal(byClass(online.seatsHost, "ghost-seat").length, 0, "在线房间不补空位");
+}));
+
+test("seat avatars pick up late UI config without a delegate rename", () => withDom(() => {
+  const previous = [getAgentAvatar(), getHostAvatar(), getHostAgentName()];
+  const { renderer, seatsHost } = mount({ delegateName: getHostAgentName });
+  const base = {
+    kind: "doudizhu", me: 0,
+    seats: [seat({ name: "Player" }), seat({ kind: "ai", name: "AI" }), seat({ kind: "ai", name: "Rival" })],
+    mode_options: { seat_drivers: ["human", "turn", "agent"] }, status: {}, view: {},
+  };
+  const avatars = () => byClass(seatsHost, "seat").map((card) => findClass(card, "seat-avatar")[0]);
+  try {
+    const defaultAvatar = setAgentAvatar();
+    setHostAvatar();
+    setHostAgentName();
+    assert.equal(getHostAgentName(), "AI");
+    renderer.seats(base);
+    assert.equal(avatars()[1].tagName, "SPAN");
+    assert.equal(avatars()[2].src, defaultAvatar);
+
+    setHostAgentName("AI");
+    const uploaded = setAgentAvatar("/api/plugin/kira-plugin-gamehub/agent-avatar?v=uploaded");
+    renderer.seats(base);
+    assert.equal(avatars()[2].src, uploaded);
+
+    const reference = setHostAvatar("/api/plugin/kira-plugin-gamehub/host-avatar?v=reference");
+    renderer.seats(base);
+    assert.equal(avatars()[1].src, reference);
+    const current = avatars();
+    renderer.seats({ ...base, version: 2 });
+    avatars().forEach((node, i) => assert.equal(node, current[i]));
+  } finally {
+    setAgentAvatar(previous[0]);
+    setHostAvatar(previous[1]);
+    setHostAgentName(previous[2]);
+  }
+}));
+
+test("unchanged seats retry only expired failed avatars in place", (t) => withDom(() => {
+  const now = t.mock.method(Date, "now", () => 0);
+  const { renderer, seatsHost } = mount({ avatars: ({ index }) => ({ src: `/retry-avatar-${index}.png` }) });
+  const base = {
+    kind: "doudizhu", me: 0,
+    seats: [seat({ name: "Player" }), seat({ kind: "ai", name: "AI" }), seat({ kind: "ai", name: "Rival" })],
+    status: {}, view: {},
+  };
+  const avatars = () => findClass(seatsHost, "seat-avatar");
+  renderer.seats(base);
+  const cards = [...seatsHost.children];
+  const [first, second, successful] = avatars();
+  first.listeners.error[0]();
+  successful.listeners.load[0]();
+  now.mock.mockImplementation(() => 100);
+  second.listeners.error[0]();
+  const [firstFallback, secondFallback] = avatars();
+  assert.equal(firstFallback.tagName, "SPAN");
+  assert.equal(secondFallback.tagName, "SPAN");
+
+  now.mock.mockImplementation(() => 299_999);
+  renderer.seats(base);
+  assert.equal(avatars()[0], firstFallback);
+  assert.equal(avatars()[1], secondFallback);
+
+  now.mock.mockImplementation(() => 300_000);
+  renderer.seats(base);
+  const [retry] = avatars();
+  assert.equal(retry.tagName, "IMG");
+  assert.equal(retry.src, first.src);
+  assert.equal(avatars()[1], secondFallback);
+  assert.equal(avatars()[2], successful);
+  cards.forEach((card, i) => assert.equal(seatsHost.children[i], card));
+
+  now.mock.mockImplementation(() => 300_100);
+  renderer.seats(base);
+  assert.equal(avatars()[0], retry);
+  assert.equal(avatars()[1].tagName, "IMG");
+  assert.equal(avatars()[1].src, second.src);
+  assert.equal(avatars()[2], successful);
 }));
 
 test("座位卡片：avatars 覆盖只认座位上的权威头像，不借用本地素材", () => withDom(() => {

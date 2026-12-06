@@ -18,7 +18,7 @@ import { spectatorMode, enterSpectator } from "./shared/spectator.js?v=k19";
 import { errorText } from "./shared/i18n.js";
 import { toast } from "./shared/toast.js";
 import { confettiBurst } from "./shared/confetti.js";
-import { createChatPanel } from "./chat-panel.js?v=k25";
+import { createChatPanel } from "./chat-panel.js?v=k26";
 import {
   fetchUiConfig,
   isChatReadOnly,
@@ -61,7 +61,7 @@ import {
   isCardGame,
   delegateWord,
   waitingOnSeat,
-} from "./shared/match-render.js?v=k23";
+} from "./shared/match-render.js?v=k24";
 import "./shared/atmo.js?v=k1";
 
 const $ = (id) => document.getElementById(id);

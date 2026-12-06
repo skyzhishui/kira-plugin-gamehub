@@ -1137,6 +1137,35 @@ test("app.css：房间卡片保持收紧后的行距，别被悄悄放大回去"
   assert.doesNotMatch(card, /\bheight:\s*\d+px/);
 });
 
+test("app.css：开局前房间聊天抽屉在横屏短窗口里不越出视口（下限跟着 65vh 收）", () => {
+  // <=719 的抽屉口径：fixed + max-height: 65vh（min-height 归零）。
+  const drawerNarrow = mediaSpans(css, "@media (max-width: 719px)")
+    .map(([from, to]) => css.slice(from, to)).join("\n");
+  const drawer = ruleOf(drawerNarrow, ".chat-win");
+  assert.match(drawer, /position:\s*fixed/);
+  assert.match(drawer, /max-height:\s*65vh/);
+  assert.match(drawer, /min-height:\s*0/);
+
+  // <=640 的开局前补丁不能再用绝对 px 下限反压 max-height：min-height 赢过
+  // max-height，568x320 横屏时 360px 的面板会从底部 8px 处向上顶出视口，
+  // 抬头与折叠按钮（都是 flex: none）就跟着跑到屏幕外。
+  const mobile = mediaSpans(css, "@media (max-width: 640px)")
+    .map(([from, to]) => css.slice(from, to)).join("\n");
+  const preGame = ruleOf(mobile, ".online-room .room-side.is-pre-game .side-chat .chat-win");
+  assert.match(preGame, /min-height:\s*min\(\s*360px\s*,\s*65vh\s*\)/,
+    "下限要和抽屉的 65vh 用同一个上限");
+  assert.doesNotMatch(preGame, /min-height:\s*\d+px/, "绝对 px 下限会压过 max-height");
+
+  // 抽屉贴着 bottom: 8px，可用高度就是 65vh：横屏短窗口取 65vh 才不会溢出，
+  // 高视口（65vh > 360px）仍取 360px，保留可用消息区。
+  const top = (vh) => vh - 8 - Math.min(360, vh * 0.65);
+  assert.ok(top(320) >= 44, `568x320 的抽屉顶部要给抬头留位置：${top(320)}`);
+  assert.ok(top(360) >= 44, `640x360 的抽屉顶部要给抬头留位置：${top(360)}`);
+  assert.equal(Math.min(360, 320 * 0.65), 208, "320 高时取 65vh（208px），不取 360px");
+  assert.equal(Math.min(360, 844 * 0.65), 360, "竖屏高视口仍按 360px 留可用高度");
+  assert.equal(Math.min(360, 800 * 0.65), 360, "桌面高度不受影响");
+});
+
 test("放大按钮只挂在大厅聊天列，且带 aria 关联", () => {
   const h = harness({ narrow: true });
   const column = h.build([line(1, noon(0))]);

@@ -1108,6 +1108,7 @@ test("面板：>上限裁剪时向上阅读的可见消息保持原位", async (
     const anchor = scroller.children.find((row) => row.dataset.msgId === "m100");
     env.panel.sync([msg("new-tail", 1_700_000_000_000 + CHAT_KEEP_MAX * 1000, "agent", "A", "新消息")]);
     assert.equal(scroller.children.length, CHAT_KEEP_MAX);
+    assert.deepEqual(scroller.children.map((row) => row.dataset.msgId), env.panel.state().list.map((m) => m.id));
     const moved = scroller.children.find((row) => row.dataset.msgId === "m100");
     assert.equal(moved.getBoundingClientRect().top, 0, "裁剪头部后锚点不跳");
     assert.equal(anchor, moved, "原位删除保留未受影响的行节点");
@@ -1137,6 +1138,29 @@ test("面板：>上限时多行到达且含乱序，重绘仍按可见消息锚�
     const moved = scroller.children.find((row) => row.dataset.msgId === "m100");
     assert.ok(moved, "锚点消息仍在窗口内");
     assert.equal(moved.getBoundingClientRect().top, 0, "多行/乱序重绘后阅读位置不跳");
+    assert.deepEqual(scroller.children.map((row) => row.dataset.msgId), env.panel.state().list.map((m) => m.id));
+  } finally {
+    env.restore();
+  }
+});
+
+test("chat trim does not append incoming rows already trimmed from state", async () => {
+  const host = new FakeEl("div");
+  const start = 1_700_000_000_000;
+  const messages = Array.from({ length: CHAT_KEEP_MAX }, (_, i) =>
+    msg(`m${i}`, start + i * 1000, "agent", "A", `Message ${i}`));
+  const env = mountPanel({ panelHost: host, handler: () => ok({ enabled: true, messages }) });
+  try {
+    await env.panel.load();
+    const scroller = byClass(host, "chat-win-list")[0];
+    env.panel.sync([
+      msg("already-trimmed", start - 1, "agent", "A", "Too old"),
+      msg("new-tail", start + CHAT_KEEP_MAX * 1000, "agent", "A", "New tail"),
+    ]);
+    const ids = scroller.children.map((row) => row.dataset.msgId);
+    assert.deepEqual(ids, env.panel.state().list.map((m) => m.id));
+    assert.equal(ids[0], "m1");
+    assert.ok(!ids.includes("already-trimmed"));
   } finally {
     env.restore();
   }

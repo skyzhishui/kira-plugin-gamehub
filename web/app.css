@@ -5562,7 +5562,9 @@ html.dark {
   .online-room .room-side .log-panel { max-height: 340px; }
   .online-room .room-side .log-list { max-height: 280px; }
   .online-room .room-side .chat-win-list { max-height: 260px; }
-  .online-room .room-side.is-pre-game .side-chat .chat-win { min-height: 360px; }
+  /* Keep the minimum within the fixed drawer's 65vh cap on short landscape
+   * viewports, while retaining 360px of chat space on taller screens. */
+  .online-room .room-side.is-pre-game .side-chat .chat-win { min-height: min(360px, 65vh); }
 }
 
 /* Touch devices: three oversized aurora blobs over a tall viewport are the most

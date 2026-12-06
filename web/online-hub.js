@@ -22,8 +22,8 @@ import { toast } from "./shared/toast.js";
 import { GAME_NAMES } from "./shared/matches.js?v=k18";
 import { confettiBurst } from "./shared/confetti.js";
 // 在线房间与本地对局页共用同一套渲染核心与聊天面板。
-import { createMatchRender, delegateWord, turnVerb } from "./shared/match-render.js?v=k23";
-import { createChatPanel } from "./chat-panel.js?v=k25";
+import { createMatchRender, delegateWord, turnVerb } from "./shared/match-render.js?v=k24";
+import { createChatPanel } from "./chat-panel.js?v=k26";
 import { focusKeyOf, restoreFocus } from "./shared/focus-keep.js";
 import {
   chatLineMessage,
@@ -39,7 +39,7 @@ import {
   roomSeatChips,
   roomStatusOverride,
   settledText,
-} from "./online-room.js?v=k17";
+} from "./online-room.js?v=k20";
 import {
   BOARD_KINDS,
   MAX_CHAT_MENTIONS,
@@ -510,10 +510,10 @@ function clearTimers() {
 
 /* ---------------- 渲染：人物 / 头像 ---------------- */
 
-/* 头像失败负缓存：大厅每次轮询都会重建节点，坏的 URL 不该每拍重请求一次。
- * 与对局页同一思路（TTL 到期自动重试），错误事件不区分 404 与弱网。 */
+/* Failed sources share a cooldown; cached avatar nodes retry in place. */
 const AVATAR_FAIL_TTL_MS = 5 * 60 * 1000;
 const failedAvatarSrcs = new Map();
+const avatarRetries = new WeakMap();
 /** A src that already decoded stays decoded: skip the letter fallback repaint and
  * decode eagerly so a roster/room rebuild doesn't flash initials first. */
 const loadedAvatarSrcs = new Set();
@@ -526,6 +526,10 @@ function avatarKnownFailed(src) {
     return false;
   }
   return true;
+}
+
+function retryFailedAvatars(slot) {
+  for (const box of slot.querySelectorAll(".online-avatar")) avatarRetries.get(box)?.();
 }
 
 /** 本机人类身份：只有它才配「你」的描边，别把名册里每个人都画成自己。 */
@@ -586,32 +590,41 @@ function avatarNode(person, { you = false } = {}) {
     origin: location.origin,
     baseUrl: ONLINE.data && ONLINE.data.base_url,
   });
-  if (!src || avatarKnownFailed(src)) {
+  if (!src) {
     paintFallback();
     return box;
   }
-  const loaded = loadedAvatarSrcs.has(src);
-  // Already decoded once → let the cached bitmap fill the circle; painting the
-  // letter underneath first is what made every poll look like a flicker.
-  if (!loaded) paintFallback();
-  const img = document.createElement("img");
-  img.alt = "";
-  img.loading = loaded ? "eager" : "lazy";
-  img.decoding = "async";
-  img.referrerPolicy = "no-referrer";
-  img.addEventListener("load", () => {
-    loadedAvatarSrcs.add(src);
-    failedAvatarSrcs.delete(src);
-    clearFallback();
-  }, { once: true });
-  img.addEventListener("error", () => {
-    loadedAvatarSrcs.delete(src);
-    failedAvatarSrcs.set(src, Date.now() + AVATAR_FAIL_TTL_MS);
-    img.remove();
-    paintFallback();
-  }, { once: true });
-  img.src = src;
-  box.appendChild(img);
+  const tryImage = () => {
+    if (avatarKnownFailed(src)) {
+      if (!fallbackNode) paintFallback();
+      avatarRetries.set(box, tryImage);
+      return;
+    }
+    avatarRetries.delete(box);
+    const loaded = loadedAvatarSrcs.has(src);
+    // Previously decoded images can skip the initial-letter repaint.
+    if (!loaded) paintFallback();
+    const img = document.createElement("img");
+    img.alt = "";
+    img.loading = loaded ? "eager" : "lazy";
+    img.decoding = "async";
+    img.referrerPolicy = "no-referrer";
+    img.addEventListener("load", () => {
+      loadedAvatarSrcs.add(src);
+      failedAvatarSrcs.delete(src);
+      clearFallback();
+    }, { once: true });
+    img.addEventListener("error", () => {
+      loadedAvatarSrcs.delete(src);
+      failedAvatarSrcs.set(src, Date.now() + AVATAR_FAIL_TTL_MS);
+      img.remove();
+      paintFallback();
+      avatarRetries.set(box, tryImage);
+    }, { once: true });
+    img.src = src;
+    box.appendChild(img);
+  };
+  tryImage();
   return box;
 }
 
@@ -712,6 +725,7 @@ function startProfileEdit(row, person) {
       }
       toast("大厅称呼已更新", "ok");
       await loadOnline({ quiet: true });
+      if (session !== onlineSession) return;
       // A no-op save leaves the profile card unchanged, so the memoized
       // re-render would keep the editor open; close it explicitly instead.
       stop();
@@ -1975,9 +1989,11 @@ function renderProfiles() {
   const key = JSON.stringify([
     profiles.human, profiles.agent, ONLINE.data.writable,
     ONLINE.data.connected, ONLINE.avatarPublish, profilesShareName(profiles),
-    slot.firstChild ? 1 : 0,
   ]);
-  if (key === ONLINE.profilesKey) return;
+  if (key === ONLINE.profilesKey && slot.firstChild) {
+    retryFailedAvatars(slot);
+    return;
+  }
   ONLINE.profilesKey = key;
   slot.textContent = "";
   for (const [kind, person] of [["human", profiles.human], ["agent", profiles.agent]]) {
@@ -2123,18 +2139,20 @@ function lobbyBlocksKey(roster, rooms) {
 function renderLobbyBlocks(slot, lobby) {
   const key = lobbyBlocksKey(lobby.roster, lobby.rooms);
   const chatColumn = ONLINE.lobbyChat ? ONLINE.lobbyChat.col : null;
-  if (key !== ONLINE.lobbyBlocksKey || !slot.querySelector(".roster-block") || !slot.querySelector(".rooms-block")) {
+  const oldRoster = slot.querySelector(".roster-block");
+  const oldRooms = slot.querySelector(".rooms-block");
+  if (key !== ONLINE.lobbyBlocksKey || !oldRoster || !oldRooms) {
     ONLINE.lobbyBlocksKey = key;
     // Replace only the two content blocks. The chat column is a resident node:
     // never move or clear it, so scroll, focus and running animations stay put.
     const nextRoster = rosterBlock(lobby.roster);
     const nextRooms = roomsBlock(lobby);
-    const oldRoster = slot.querySelector(".roster-block");
-    const oldRooms = slot.querySelector(".rooms-block");
     if (oldRoster) oldRoster.replaceWith(nextRoster);
     else slot.appendChild(nextRoster);
     if (oldRooms) oldRooms.replaceWith(nextRooms);
     else slot.appendChild(nextRooms);
+  } else {
+    retryFailedAvatars(oldRoster);
   }
   if (!chatColumn) {
     slot.appendChild(lobbyChatColumn());
@@ -2715,9 +2733,8 @@ function renderAgentRoom() {
     agent ? [agent.identity_id, agent.display] : null,
     data.spectatorRoom ? 1 : 0,
     data.room ? [data.room.id, data.room.status, data.room.agentDriving, data.room.seat] : null,
-    slot.firstChild ? 1 : 0,
   ]);
-  if (key === ONLINE.agentRoomKey) return;
+  if (key === ONLINE.agentRoomKey && slot.firstChild) return;
   ONLINE.agentRoomKey = key;
   slot.textContent = "";
   slot.appendChild(renderAgentPanel());
@@ -3340,6 +3357,7 @@ function updateRoomShell(shell, room, ctx) {
     // arriving changes the room UI key but not the board; skip the redundant update.
     const boardKey = JSON.stringify([
       match.kind, match.view, match.me, room.status, ONLINE.moveBusy, shell.watch, room.agentDriving,
+      match.kind === "aeroplane" ? match.seats.map((seat) => seat.name) : null,
     ]);
     if (boardKey === shell.boardKey) {
       // No visual board change.
@@ -3515,21 +3533,22 @@ function syncRoomChat(shell, room) {
 /**
  * Poll fallback: the room frame no longer rebuilds on chat, so a dropped WS line
  * must still appear. Merge the authoritative `room.chat` slice through the same
- * store (msg_id dedup) and hand only genuinely new lines to the panel.
+ * store (msg_id dedup) and sync both new rows and corrections to the live tail.
  */
 function reconcileRoomChat(room) {
   const entry = ONLINE.roomChat;
   const shell = ONLINE.roomShell;
   if (!room || !entry || !shell || !shell.chat || entry.id !== room.id) return;
   if (!Array.isArray(room.chat) || !room.chat.length) return;
-  const messages = [];
+  const accepted = new Set();
   for (const raw of room.chat) {
-    const { added } = entry.store.appendLive(raw);
-    for (const line of added) {
-      const message = chatLineMessage(line, entry.index);
-      if (message) messages.push(message);
-    }
+    const { added, updated } = entry.store.appendLive({ ...raw, sender: raw.display });
+    for (const line of [...added, ...updated]) accepted.add(line);
   }
+  const messages = [...accepted]
+    .filter((line) => entry.store.byId(line.msgId) === line)
+    .map((line) => chatLineMessage(line, entry.index))
+    .filter(Boolean);
   if (messages.length) shell.chat.sync(messages);
 }
 
