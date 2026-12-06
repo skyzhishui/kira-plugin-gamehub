@@ -12,8 +12,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 
 try:
@@ -31,9 +33,21 @@ DOWNLOAD_CONCURRENCY = 4
 DOWNLOAD_RETRIES = 2
 
 _LOBBY_MEDIA_TYPES = {
-    "image": frozenset({"image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp"}),
-    "voice": frozenset({"audio/mpeg", "audio/ogg", "audio/wav", "audio/flac", "audio/aac",
-                        "audio/mp4", "audio/webm", "audio/amr"}),
+    "image": frozenset(
+        {"image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp"}
+    ),
+    "voice": frozenset(
+        {
+            "audio/mpeg",
+            "audio/ogg",
+            "audio/wav",
+            "audio/flac",
+            "audio/aac",
+            "audio/mp4",
+            "audio/webm",
+            "audio/amr",
+        }
+    ),
 }
 MEDIA_URL_PREFIX = "/api/plugin/kira-plugin-gamehub/online/chat/media"
 
@@ -55,9 +69,16 @@ def _media_path(base: Path, kind: str, media_id: str) -> Path:
 class OnlineMediaStore:
     """有界本地媒体缓存：``ensure`` 排队下载，``locate`` 只读已缓存文件。"""
 
-    def __init__(self, base: Path, *, max_bytes: int = CACHE_MAX_BYTES, max_age_s: float = CACHE_MAX_AGE_S,
-                 concurrency: int = DOWNLOAD_CONCURRENCY, retries: int = DOWNLOAD_RETRIES,
-                 fetch: object | None = None) -> None:
+    def __init__(
+        self,
+        base: Path,
+        *,
+        max_bytes: int = CACHE_MAX_BYTES,
+        max_age_s: float = CACHE_MAX_AGE_S,
+        concurrency: int = DOWNLOAD_CONCURRENCY,
+        retries: int = DOWNLOAD_RETRIES,
+        fetch: object | None = None,
+    ) -> None:
         self._base = Path(base)
         self._max_bytes = max_bytes
         self._max_age_s = max_age_s
@@ -83,8 +104,10 @@ class OnlineMediaStore:
         loader = fetch if fetch is not None else self._fetch
         if loader is None:
             return None
-        task = asyncio.create_task(self._download(kind, media_id, loader),
-                                   name=f"gamehub-online-media-{media_id[:8]}")
+        task = asyncio.create_task(
+            self._download(kind, media_id, loader),
+            name=f"gamehub-online-media-{media_id[:8]}",
+        )
         self._inflight[key] = task
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -101,12 +124,16 @@ class OnlineMediaStore:
                         break
                     except asyncio.CancelledError:
                         raise
-                    except Exception as exc:  # loader may raise the online client's own error type
+                    except (
+                        Exception
+                    ) as exc:  # loader may raise the online client's own error type
                         last_error = exc
                         if attempt < self._retries:
                             await asyncio.sleep(0.5 * (attempt + 1))
                 if not data:
-                    raise OnlineMediaError(f"download failed: {last_error!r}") from last_error
+                    raise OnlineMediaError(
+                        f"download failed: {last_error!r}"
+                    ) from last_error
                 if len(data) > DOWNLOAD_MAX_BYTES:
                     raise OnlineMediaError("media too large")
                 # authority 的 media_id 是不透明主键（随机数+身份+类型+内容），
@@ -117,13 +144,19 @@ class OnlineMediaStore:
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - 单条媒体失败只影响该占位
-            logger.warning("在线聊天媒体下载失败 kind=%s media_id=%s", kind, media_id[:8])
+            logger.warning(
+                "在线聊天媒体下载失败 kind=%s media_id=%s", kind, media_id[:8]
+            )
         finally:
             self._inflight.pop((kind, media_id), None)
 
     def cache(self, kind: str, media_id: str, data: bytes) -> bool:
         """Cache already validated local upload bytes under one online key."""
-        if not self._valid(kind, media_id) or not isinstance(data, bytes) or not 0 < len(data) <= DOWNLOAD_MAX_BYTES:
+        if (
+            not self._valid(kind, media_id)
+            or not isinstance(data, bytes)
+            or not 0 < len(data) <= DOWNLOAD_MAX_BYTES
+        ):
             return False
         if self.locate(kind, media_id) is not None:
             return True
@@ -131,7 +164,9 @@ class OnlineMediaStore:
             self._write(kind, media_id, data)
             self._sweep(force=True)
         except OSError:
-            logger.warning("在线聊天媒体本地缓存失败 kind=%s media_id=%s", kind, media_id[:8])
+            logger.warning(
+                "在线聊天媒体本地缓存失败 kind=%s media_id=%s", kind, media_id[:8]
+            )
             return False
         return True
 
@@ -141,16 +176,16 @@ class OnlineMediaStore:
         fd, temp = tempfile.mkstemp(dir=target.parent, prefix=".media-")
         try:
             with os.fdopen(fd, "wb") as out:
-                os.fchmod(out.fileno(), 0o600)
+                # Windows uses the cache directory's ACL, not POSIX mode bits.
+                if sys.platform != "win32":
+                    os.fchmod(out.fileno(), 0o600)
                 out.write(data)
                 out.flush()
                 os.fsync(out.fileno())
             os.replace(temp, target)
         finally:
-            try:
+            with suppress(FileNotFoundError):
                 os.unlink(temp)
-            except FileNotFoundError:
-                pass
 
     # ── 读取（页面认证端点）─────────────────────────────────────────
     def locate(self, kind: str, media_id: str) -> Path | None:
@@ -159,7 +194,10 @@ class OnlineMediaStore:
             return None
         path = _media_path(self._base, kind, media_id)
         try:
-            if not path.is_file() or time.time() - path.stat().st_mtime > self._max_age_s:
+            if (
+                not path.is_file()
+                or time.time() - path.stat().st_mtime > self._max_age_s
+            ):
                 return None
         except OSError:
             return None
@@ -180,7 +218,11 @@ class OnlineMediaStore:
         except OSError:
             return None
         content_type = sniff_media_type(head)
-        return content_type if content_type in _LOBBY_MEDIA_TYPES.get(kind, frozenset()) else None
+        return (
+            content_type
+            if content_type in _LOBBY_MEDIA_TYPES.get(kind, frozenset())
+            else None
+        )
 
     # ── 限额回收 ─────────────────────────────────────────────────────
     def _sweep(self, *, force: bool = False) -> None:
@@ -224,8 +266,11 @@ class OnlineMediaStore:
 
     @staticmethod
     def _valid(kind: str, media_id: object) -> bool:
-        return (kind in MEDIA_KINDS and isinstance(media_id, str)
-                and MEDIA_ID.fullmatch(media_id) is not None)
+        return (
+            kind in MEDIA_KINDS
+            and isinstance(media_id, str)
+            and MEDIA_ID.fullmatch(media_id) is not None
+        )
 
     async def close(self) -> None:
         tasks = tuple(self._tasks)

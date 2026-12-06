@@ -881,7 +881,9 @@ def _read(path: Path, *, secret: bool) -> dict | None:
             # The labelled scope alone selects the optional context. A blob that
             # only decrypts under the other scope is not the file this store
             # wrote, so a mislabelled envelope is corruption, never a fallback.
-            plaintext = _dpapi(blob, decrypt=True, machine=result["alg"] == _MACHINE_ALG)
+            plaintext = _dpapi(
+                blob, decrypt=True, machine=result["alg"] == _MACHINE_ALG
+            )
             if plaintext is None:
                 raise StorageError("corrupt")
             result = _json_dict(plaintext, _MAX_PAYLOAD)

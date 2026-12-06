@@ -11,6 +11,8 @@ from unittest.mock import Mock
 
 import pytest
 
+# Keep the shared local import separate under either host's Ruff source roots.
+# isort: split
 import secure_store as store
 
 posix = pytest.mark.skipif(os.name != "posix", reason="POSIX file semantics")
@@ -365,10 +367,8 @@ def test_check_writable_reports_the_first_failure_without_a_leftover(
 ):
     target = tmp_path / "online-install.json"
     original = fake_windows.side_effect
-    fake_windows.side_effect = (
-        lambda raw, *, decrypt, machine: (
-            None if decrypt else original(raw, decrypt=decrypt, machine=machine)
-        )
+    fake_windows.side_effect = lambda raw, *, decrypt, machine: (
+        None if decrypt else original(raw, decrypt=decrypt, machine=machine)
     )
     with pytest.raises(store.StorageError, match="^corrupt$"):
         store.check_writable(target)
@@ -384,7 +384,9 @@ def test_read_local_file_is_windows_only(tmp_path):
 
 
 @pytest.mark.parametrize("machine", [False, True])
-def test_windows_decrypts_under_the_labelled_scope_only(tmp_path, fake_windows, machine):
+def test_windows_decrypts_under_the_labelled_scope_only(
+    tmp_path, fake_windows, machine
+):
     path = tmp_path / "install.json"
     blob = fake_windows(b'{"ok":true}', decrypt=False, machine=machine)
     envelope = {
