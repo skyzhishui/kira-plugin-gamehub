@@ -1768,7 +1768,24 @@ class TurnDirector:
                     if grant.deadline - now > 0.5:
                         grant.remind_at = min(grant.deadline, now + _REMIND_RETRY_S)
                         continue
+                    # Brink: an open run that never answers (request mark
+                    # without a response, valid for ``_LLM_RUN_TTL_S``) would
+                    # otherwise push the point past the deadline and lose the
+                    # reminder for the whole turn. Spend it here — the last
+                    # moment an online notice is still deliverable — instead of
+                    # dropping it. One attempt only; the fill path below is
+                    # untouched.
                     grant.remind_at = 0.0
+                    if now < grant.deadline and not grant.nudged:
+                        match = getattr(room, "match", None)
+                        if match is not None and await self._nudge(grant, match):
+                            grant.nudged = True
+                            logger.info(
+                                "turn director: server-clock bound, reminded at "
+                                "the brink of the deadline (%s seat %s)",
+                                grant.match_id, grant.seat,
+                            )
+                    continue
                 if in_flight:
                     # Progress observed: extend the silence window and keep
                     # waiting. In F1 short-window mode the extension is capped

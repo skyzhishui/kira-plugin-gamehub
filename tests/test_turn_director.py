@@ -2045,3 +2045,57 @@ async def test_shorten_window_drops_the_reminder_point_past_the_deadline():
         assert grant.remind_at == 0.0
     finally:
         await director.stop()
+
+
+async def test_early_reminder_fires_at_the_brink_when_a_run_never_answers(
+    monkeypatch,
+):
+    """A request mark without a response must not swallow the one reminder.
+
+    ``_turn_in_flight`` treats "request sent, no response yet" as busy for
+    ``_LLM_RUN_TTL_S``, so a dead run would defer the reminder one step at a
+    time until the deadline and then drop it — the online notice is never
+    deliverable again. At the brink the reminder is spent instead.
+    """
+    rooms, _plugin, _recorder, director = _harness_bound(
+        turn_play_timeout_s=30.0, turn_fallback_delay_s=0.02,
+    )
+    rooms.event_hook = None
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+    now = time.monotonic()
+    grant = _remind_grant(room, deadline=now + 0.4, remind_at=now - 0.01, key="k10")
+    director._grants[room.match.id] = grant
+    # A real open run: request marked, no response — not a faked signal.
+    director.note_llm_request("s")
+    assert await director._turn_in_flight(grant) is True
+
+    nudges: list[Any] = []
+    fills: list[Any] = []
+
+    async def fake_nudge(g, _match):
+        nudges.append(g)
+        return True
+
+    async def fake_fill(*_args, **_kwargs):
+        fills.append(grant)
+        return True
+
+    async def fake_search(_match, _seat):
+        return "H9"
+
+    director._nudge = fake_nudge
+    director._fill = fake_fill
+    monkeypatch.setattr(director_module, "search_bot_move", fake_search)
+    task = asyncio.create_task(director._watchdog(grant, room))
+    try:
+        await _wait(lambda: bool(nudges), timeout=2.0)
+        assert grant.nudged is True
+        assert grant.remind_at == 0.0
+        await asyncio.sleep(0.3)
+        assert len(nudges) == 1, "the reminder is spent once"
+        assert not fills, "an in-flight turn must not be overwritten by the bot"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await director.stop()
