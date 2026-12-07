@@ -1979,3 +1979,69 @@ async def test_early_reminder_skips_the_fallback_grace(monkeypatch):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await director.stop()
+
+
+def _bare_grant(*, deadline: float, remind_at: float, key: str):
+    return director_module.TurnGrant(
+        match_id="m" * 8,
+        seat=1,
+        key=key,
+        kind="nori_turn",
+        deadline=deadline,
+        remind_at=remind_at,
+    )
+
+
+async def test_shorten_window_repoints_a_stale_reminder_point():
+    """A failure must not leave the reminder point behind the new deadline.
+
+    Online: server clock 60s arms the reminder at 35s; a rejection at 5s cuts
+    the deadline to ``now + turn_text_retry_s``. The stale point would either
+    never fire (past the new deadline — the reminder is lost for the turn) or
+    fire right after the corrective notice (parked on an in-flight probe step).
+    """
+    _rooms, _plugin, _recorder, director = _harness_bound(
+        turn_text_retry_s=25.0, turn_play_timeout_s=90.0,
+    )
+    try:
+        now = time.monotonic()
+        grant = _bare_grant(deadline=now + 60.0, remind_at=now + 35.0, key="k6")
+        director._shorten_window(grant)
+
+        assert grant.deadline <= now + 25.0 + 0.01
+        assert grant.remind_at > now, "must not fire right after the corrective"
+        assert grant.remind_at < grant.deadline, "must still fire before the deadline"
+        # Same lead rule as ``grant_turn``: at most half of what is left.
+        assert grant.deadline - grant.remind_at <= 12.5 + 0.01
+
+        # An in-flight probe step must not survive as a duplicate reminder.
+        probe = _bare_grant(deadline=now + 60.0, remind_at=now + 1.0, key="k7")
+        director._shorten_window(probe)
+        assert probe.remind_at > now + 1.0
+    finally:
+        await director.stop()
+
+
+async def test_shorten_window_never_arms_a_reminder_for_a_local_grant():
+    """Local rooms have no server clock: ``remind_at`` stays 0 (unchanged)."""
+    _rooms, _plugin, _recorder, director = _harness_bound(turn_text_retry_s=25.0)
+    try:
+        now = time.monotonic()
+        grant = _bare_grant(deadline=now + 90.0, remind_at=0.0, key="k8")
+        director._shorten_window(grant)
+        assert grant.remind_at == 0.0
+        assert grant.short_deadline > 0
+    finally:
+        await director.stop()
+
+
+async def test_shorten_window_drops_the_reminder_point_past_the_deadline():
+    """Nothing is deliverable past the deadline: the point is dropped, not kept."""
+    _rooms, _plugin, _recorder, director = _harness_bound(turn_text_retry_s=0.5)
+    try:
+        now = time.monotonic()
+        grant = _bare_grant(deadline=now - 0.01, remind_at=now - 0.05, key="k9")
+        director._shorten_window(grant)
+        assert grant.remind_at == 0.0
+    finally:
+        await director.stop()

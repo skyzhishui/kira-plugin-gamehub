@@ -1035,6 +1035,13 @@ class TurnDirector:
         Same semantics as the F1 text nudge: ``note_progress`` may still
         re-arm the watchdog but never past ``short_deadline``; only an open
         LLM run can buy more time, and never past ``short_ceiling``.
+
+        A server-clock bound grant keeps its one reminder, re-pointed at the
+        shortened deadline with the same lead rule as ``grant_turn``: a stale
+        point would either never fire (it sat past the new deadline, so the
+        reminder is lost for the whole turn) or fire right after the
+        corrective notice (it was parked on an in-flight probe step). Local
+        grants carry no reminder point and stay untouched.
         """
         now = time.monotonic()
         retry_s = max(0.5, float(_cfg(self._plugin, "turn_text_retry_s", 25.0)))
@@ -1042,6 +1049,12 @@ class TurnDirector:
         grant.short_deadline = now + retry_s
         grant.short_ceiling = now + max(retry_s, timeout_s)
         grant.deadline = min(grant.deadline, grant.short_deadline)
+        if grant.remind_at > 0:
+            remaining = grant.deadline - now
+            if remaining > 0:
+                grant.remind_at = grant.deadline - min(retry_s, remaining / 2)
+            else:
+                grant.remind_at = 0.0  # past the deadline: nothing is deliverable
 
     async def _text_nudge(self, grant: TurnGrant, *, spawned_at: float) -> None:
         """Corrective nudge after a text-only reply (F1); shortens the window.
