@@ -107,6 +107,9 @@ _GRANT_RETENTION_S = 300.0
 # A request mark older than this without any response counts as a dead run
 # (failed/aborted) and stops marking the session busy (F3 TTL).
 _LLM_RUN_TTL_S = 300.0
+# How far the one early reminder is re-armed while an LLM run is still open:
+# keeps the reminder from being dropped at its point without busy-waiting.
+_REMIND_RETRY_S = 1.0
 _STAGE_SEEN_LIMIT = 2048
 
 DEFAULT_AGENT_NAME = "nori"
@@ -1401,8 +1404,16 @@ class TurnDirector:
                 # The server turn clock is shorter: fire the one reminder just
                 # before that deadline, while ``turn_is_current()`` still holds
                 # (online notices are dropped once the deadline has passed).
-                retry_s = max(0.5, float(_cfg(self._plugin, "turn_text_retry_s", 25.0)))
-                grant.remind_at = max(time.monotonic(), grant.deadline - retry_s)
+                # The lead is capped at half of what is left, so a server clock
+                # shorter than ``turn_text_retry_s`` cannot arm the reminder at
+                # "now" and burn it before the model ever answered.
+                now = time.monotonic()
+                remaining = grant.deadline - now
+                if remaining > 0:
+                    retry_s = max(
+                        0.5, float(_cfg(self._plugin, "turn_text_retry_s", 25.0))
+                    )
+                    grant.remind_at = grant.deadline - min(retry_s, remaining / 2)
             grant.session_id = await self._resolve_session(room, match_id)
             grant.shared_session = grant.session_id == GAME_SID
             self._grants[match_id] = grant
@@ -1717,13 +1728,14 @@ class TurnDirector:
                     return
                 if self._stopping or getattr(self._plugin, "stopping", False):
                     return
+                in_flight = await self._turn_in_flight(grant)
                 if (
                     grant.remind_at > 0
                     and not grant.nudged
                     and time.monotonic() >= grant.remind_at
                 ):
-                    grant.remind_at = 0.0  # one attempt only: never busy-wait
-                    if not await self._turn_in_flight(grant):
+                    if not in_flight:
+                        grant.remind_at = 0.0  # one attempt only: never busy-wait
                         match = getattr(room, "match", None)
                         if match is not None and await self._nudge(grant, match):
                             grant.nudged = True
@@ -1732,8 +1744,18 @@ class TurnDirector:
                                 "before the deadline (%s seat %s)",
                                 grant.match_id, grant.seat,
                             )
-                    continue
-                in_flight = await self._turn_in_flight(grant)
+                        continue
+                    # A run is still answering: keep the one reminder armed
+                    # instead of dropping it, but step the point forward so the
+                    # loop never busy-waits. Once the deadline itself passed
+                    # nothing can be delivered online (``turn_is_current()`` is
+                    # already False), so the point is dropped and the normal
+                    # in-flight handling below takes over.
+                    now = time.monotonic()
+                    if grant.deadline - now > 0.5:
+                        grant.remind_at = min(grant.deadline, now + _REMIND_RETRY_S)
+                        continue
+                    grant.remind_at = 0.0
                 if in_flight:
                     # Progress observed: extend the silence window and keep
                     # waiting. In F1 short-window mode the extension is capped

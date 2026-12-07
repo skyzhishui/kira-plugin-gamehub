@@ -1777,3 +1777,159 @@ async def test_finish_cancels_an_in_flight_notice_task():
         release.set()
         director_module.send_notice = original
     await director.stop()
+
+
+async def test_grant_turn_never_arms_the_reminder_at_now_for_a_short_server_clock():
+    """A server clock shorter than ``turn_text_retry_s`` must not burn the reminder.
+
+    Arming it at "now" would fire the single reminder before the model ever
+    answered, and the reminder that matters (close to the deadline) would be
+    gone. The lead is capped at half of the remaining window instead.
+    """
+    rooms, _plugin, _recorder, director = _harness_bound(turn_text_retry_s=25.0)
+    rooms.event_hook = None
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+    real_snapshot = room.turn_snapshot
+
+    async def snapshot_with_short_deadline(seat):
+        snap = await real_snapshot(seat)
+        snap["deadline"] = time.monotonic() + 6.0
+        return snap
+
+    room.turn_snapshot = snapshot_with_short_deadline
+    grant = await director.grant_turn(room, 1, "nori_turn")
+    try:
+        assert grant is not None
+        assert grant.remind_at > time.monotonic(), "must not fire immediately"
+        assert grant.remind_at < grant.deadline
+        # At most half of the remaining window (6s server clock -> <= 3s lead).
+        assert grant.deadline - grant.remind_at <= 3.5
+    finally:
+        await director.stop()
+
+
+def _remind_grant(room, *, deadline: float, remind_at: float, key: str):
+    match = room.match
+    return director_module.TurnGrant(
+        match_id=match.id,
+        seat=1,
+        key=key,
+        kind="nori_turn",
+        session_id="s",
+        notice_sent=True,
+        move_count=len(match.log),
+        deadline=deadline,
+        remind_at=remind_at,
+        match_kind=match.kind,
+        room=room,
+    )
+
+
+async def test_watchdog_keeps_the_reminder_armed_while_a_run_is_in_flight(
+    monkeypatch,
+):
+    """An in-flight run must not swallow the one reminder for good.
+
+    Dropping the point at the first in-flight check loses the reminder for the
+    whole turn, and online it can never be re-sent at the deadline (the notice
+    is dropped once the turn is no longer current).
+    """
+    rooms, _plugin, _recorder, director = _harness_bound(
+        turn_play_timeout_s=30.0, turn_fallback_delay_s=0.02,
+    )
+    rooms.event_hook = None
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+    now = time.monotonic()
+    grant = _remind_grant(room, deadline=now + 30.0, remind_at=now - 0.01, key="k3")
+    director._grants[room.match.id] = grant
+    nudges: list[Any] = []
+    fills: list[Any] = []
+    calls = {"n": 0}
+
+    async def fake_in_flight(_grant):
+        calls["n"] += 1
+        return calls["n"] <= 2  # two in-flight checks, then the run is done
+
+    async def fake_nudge(g, _match):
+        nudges.append(g)
+        return True
+
+    async def fake_fill(*_args, **_kwargs):
+        fills.append(grant)
+        return True
+
+    async def fake_search(_match, _seat):
+        return "H9"
+
+    director._turn_in_flight = fake_in_flight
+    director._nudge = fake_nudge
+    director._fill = fake_fill
+    monkeypatch.setattr(director_module, "search_bot_move", fake_search)
+    monkeypatch.setattr(director_module, "_REMIND_RETRY_S", 0.05)
+    task = asyncio.create_task(director._watchdog(grant, room))
+    try:
+        await _wait(lambda: calls["n"] >= 2)
+        assert not nudges, "no reminder while a run is still answering"
+        assert grant.remind_at > 0, "the reminder must stay armed, not be dropped"
+        await _wait(lambda: bool(nudges))
+        assert grant.nudged is True
+        assert grant.remind_at == 0.0
+        await asyncio.sleep(0.2)
+        assert len(nudges) == 1, "the early reminder fires only once"
+        assert not fills, "the early reminder must never trigger the bot fill"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await director.stop()
+
+
+async def test_watchdog_drops_the_reminder_once_the_deadline_passed_in_flight(
+    monkeypatch,
+):
+    """Past the deadline nothing can be delivered online: drop the point quietly.
+
+    The grant keeps its normal in-flight handling (bounded extension), and the
+    reminder is not retried into a notice the room would refuse.
+    """
+    rooms, _plugin, _recorder, director = _harness_bound(
+        turn_play_timeout_s=30.0, turn_fallback_delay_s=0.02,
+    )
+    rooms.event_hook = None
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+    now = time.monotonic()
+    grant = _remind_grant(room, deadline=now - 0.01, remind_at=now - 0.05, key="k4")
+    director._grants[room.match.id] = grant
+    nudges: list[Any] = []
+    fills: list[Any] = []
+
+    async def fake_in_flight(_grant):
+        return True
+
+    async def fake_nudge(g, _match):
+        nudges.append(g)
+        return True
+
+    async def fake_fill(*_args, **_kwargs):
+        fills.append(grant)
+        return True
+
+    async def fake_search(_match, _seat):
+        return "H9"
+
+    director._turn_in_flight = fake_in_flight
+    director._nudge = fake_nudge
+    director._fill = fake_fill
+    monkeypatch.setattr(director_module, "search_bot_move", fake_search)
+    task = asyncio.create_task(director._watchdog(grant, room))
+    try:
+        await asyncio.sleep(0.3)
+        assert grant.remind_at == 0.0
+        assert not nudges, "a notice past the deadline cannot be delivered"
+        assert not fills, "an in-flight turn must not be overwritten by the bot"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await director.stop()
