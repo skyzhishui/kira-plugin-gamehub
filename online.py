@@ -921,7 +921,7 @@ class OnlineLink:
         policy: EgressPolicy | None = None,
         *,
         on_lobby_chat: Callable | None = None,
-        on_lobby_result: Callable[[dict], object] | None = None,
+        on_lobby_result: Callable[[object, str, str, dict], object] | None = None,
         on_chat_mirror: Callable[[str, dict], None] | None = None,
         on_chat_media: Callable[[dict], object] | None = None,
         cache_chat_media: Callable[[str, str, str, bytes], None] | None = None,
@@ -2908,6 +2908,7 @@ class OnlineLink:
             or frame.get("room") is not None
             or payload.get("scope") != {"type": "lobby", "id": "lobby"}
             or payload.get("visibility") != "public"
+            or payload.get("role") == "system"
             or not valid_chat_event(payload)
         ):
             return
@@ -2963,17 +2964,27 @@ class OnlineLink:
             or frame.get("room") is not None
             or payload.get("scope") != {"type": "lobby", "id": "lobby"}
             or payload.get("visibility") != "public"
+            or payload.get("role") != "system"
+            or not isinstance(payload.get("sender"), dict)
+            or payload["sender"].get("identity_id") != ""
             or not valid_chat_event(payload)
         ):
             return
         role.lobby_seq = seq
         self._store.append("lobby", payload)
-        if role.kind != "agent" or self._on_lobby_result is None:
+        if role.kind == "agent":
+            if self._on_lobby_result is None:
+                return
+            try:
+                await self._on_lobby_result(self, role.kind, generation, payload)
+            except Exception:
+                _LOG.warning("GameHub online lobby result callback failed")
             return
-        try:
-            await self._on_lobby_result(payload)
-        except Exception:
-            _LOG.warning("GameHub online lobby result callback failed")
+        # Human socket only: the authority never replays this event, so archive
+        # it silently while the agent is absent. With an agent present the
+        # agent socket injects it instead, so this cannot double-archive.
+        if self.lobby_agent_scope() is None:
+            self._emit_chat_mirror("lobby", payload)
 
     async def _socket_command(
         self,

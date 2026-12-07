@@ -82,7 +82,7 @@ import {
   chatSocketUrl,
   createChatLink,
   createChatStore,
-} from "./chat-live.js?v=k5";
+} from "./chat-live.js?v=k6";
 
 const $ = (id) => document.getElementById(id);
 
