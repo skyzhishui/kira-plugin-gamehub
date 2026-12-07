@@ -1933,3 +1933,49 @@ async def test_watchdog_drops_the_reminder_once_the_deadline_passed_in_flight(
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await director.stop()
+
+
+async def test_early_reminder_skips_the_fallback_grace(monkeypatch):
+    """Waking for the reminder must not add the deadline's fallback grace.
+
+    With a short server clock the lead can be smaller than
+    ``turn_fallback_delay_s``; adding the grace would push the reminder past
+    the deadline, where an online notice is dropped — the exact failure this
+    change removes. The deadline wake still keeps its grace before any fill.
+    """
+    rooms, _plugin, _recorder, director = _harness_bound(
+        turn_play_timeout_s=30.0, turn_fallback_delay_s=5.0,
+    )
+    rooms.event_hook = None
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+    now = time.monotonic()
+    grant = _remind_grant(room, deadline=now + 30.0, remind_at=now - 0.01, key="k5")
+    director._grants[room.match.id] = grant
+    nudges: list[Any] = []
+    fills: list[Any] = []
+
+    async def fake_nudge(g, _match):
+        nudges.append(g)
+        return True
+
+    async def fake_fill(*_args, **_kwargs):
+        fills.append(grant)
+        return True
+
+    async def fake_search(_match, _seat):
+        return "H9"
+
+    director._nudge = fake_nudge
+    director._fill = fake_fill
+    monkeypatch.setattr(director_module, "search_bot_move", fake_search)
+    task = asyncio.create_task(director._watchdog(grant, room))
+    try:
+        await _wait(lambda: bool(nudges), timeout=2.0)
+        assert grant.nudged is True
+        assert time.monotonic() < grant.deadline, "reminder must land before the deadline"
+        assert not fills
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await director.stop()

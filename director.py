@@ -1927,7 +1927,12 @@ class TurnDirector:
         loop re-arms itself instead of filling a live turn. A pending
         ``grant.remind_at`` (server-clock bound grant) wakes the loop earlier
         so the one reminder can still be delivered while the turn is current.
+
+        The fallback grace only belongs to the *deadline*: waking early for the
+        reminder must not add it, or a short server clock (lead < grace) would
+        push the reminder past the deadline, where online notices are dropped.
         """
+        woke_for_reminder = False
         while True:
             if self._stopping or getattr(self._plugin, "stopping", False):
                 return
@@ -1938,8 +1943,13 @@ class TurnDirector:
                 target = min(target, grant.remind_at)
             remaining = target - time.monotonic()
             if remaining <= 0:
+                woke_for_reminder = target < grant.deadline
                 break
             await asyncio.sleep(min(remaining, 5.0))
+        if woke_for_reminder:
+            # The deadline has not passed yet: handle the reminder now. A later
+            # wake on the deadline itself still gets the grace before any fill.
+            return
         grace = float(_cfg(self._plugin, "turn_fallback_delay_s", 1.0))
         if grace <= 0:
             return
