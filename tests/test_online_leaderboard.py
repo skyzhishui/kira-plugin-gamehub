@@ -178,6 +178,35 @@ async def test_leaderboard_offset_cap_does_not_cap_scores_or_total(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_leaderboard_value_bound_is_the_browser_safe_integer(tmp_path):
+    """A page at the JS safe-integer bound is echoed; one above it is rejected."""
+    link = _human_link(tmp_path)
+    bound = (1 << 53) - 1
+    _capture(
+        link,
+        _page(
+            total=bound,
+            entries=[{"rank": 1, "identity_id": HUMAN, "display": "X", "points": bound}],
+        ),
+    )
+    result = await link.leaderboard("all", 50, 0)
+    assert result["total"] == bound
+    assert result["entries"][0]["points"] == bound
+
+    for page in (
+        _page(total=1 << 53),
+        _page(
+            entries=[
+                {"rank": 1, "identity_id": HUMAN, "display": "X", "points": 1 << 53}
+            ]
+        ),
+    ):
+        _capture(link, page)
+        with pytest.raises(OnlineError, match="remote_protocol"):
+            await link.leaderboard("all", 50, 0)
+
+
+@pytest.mark.asyncio
 async def test_leaderboard_never_re_sorts_or_re_scores_the_authority(tmp_path):
     """The server is the only ranker/scorer: the plugin echoes its order."""
     link = _human_link(tmp_path)
@@ -407,9 +436,13 @@ def facade_type(monkeypatch):
     return importlib.import_module(f"{package.__name__}.host.online_web").OnlineWeb
 
 
-def _app(facade_type, link):
+def _app(facade_type, link, *, disable_auth=False):
     facade = facade_type(SimpleNamespace(online_link=link))
     app = fastapi.FastAPI()
+    # Tests default to the authenticated WebUI; ``None`` leaves it unset so the
+    # no-auth branch can be exercised too.
+    if disable_auth is not None:
+        app.state.disable_auth = disable_auth
 
     @app.get("/online/leaderboard")
     async def leaderboard(request: fastapi.Request):
@@ -418,8 +451,10 @@ def _app(facade_type, link):
     return app
 
 
-async def _get(facade_type, link, query=""):
-    transport = httpx.ASGITransport(app=_app(facade_type, link))
+async def _get(facade_type, link, query="", *, disable_auth=False):
+    transport = httpx.ASGITransport(
+        app=_app(facade_type, link, disable_auth=disable_auth)
+    )
     async with httpx.AsyncClient(
         transport=transport, base_url="https://kira.example"
     ) as client:
@@ -469,6 +504,24 @@ async def test_leaderboard_route_rejects_bad_query(facade_type, query):
     assert response.status_code == 400
     body = response.json()
     assert body["ok"] is False and body["code"] == "invalid_request"
+    assert link.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disable_auth", [True, None])
+async def test_leaderboard_route_hidden_in_no_auth_mode(facade_type, disable_auth):
+    """A no-auth sentinel must not read a previously configured account's ranking."""
+    link = _FakeLink(result=_page())
+    response = await _get(facade_type, link, disable_auth=disable_auth)
+    assert response.status_code == 503
+    body = response.json()
+    assert body["ok"] is False and body["code"] == "online_unavailable"
+    assert link.calls == []
+
+    # Query validation still runs first: a bad query is 400, not 503.
+    response = await _get(facade_type, link, "?kind=bogus", disable_auth=disable_auth)
+    assert response.status_code == 400
+    assert response.json()["code"] == "invalid_request"
     assert link.calls == []
 
 

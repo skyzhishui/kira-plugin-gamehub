@@ -250,6 +250,18 @@ test("已经在该房或正在观战该房时不给重复入口", () => {
   }
 });
 
+test("自己仍坐在另一个房间里时只留静态状态（观战会被服务端拒绝）", () => {
+  const h = harness({
+    activity: { room_id: ROOM, kind: "gomoku", status: "playing" },
+    room: { id: ROOM2 },
+  });
+  const row = h.context.rosterRow(h.context.ONLINE.data.lobby.roster[0]);
+  assert.equal(findButton(row, "游戏中"), null, "在别的房间时不该摆按钮");
+  const chip = row.children[1].children.find((node) => node.className.includes("roster-activity"));
+  assert.ok(chip && chip.tagName !== "BUTTON", "退化成静态状态");
+  assert.equal(chip.title, "你还在自己的房间里，先离开房间再观战");
+});
+
 test("本机 AI 正在该房时不摆一个点了必然失败的观战按钮", () => {
   const h = harness({
     activity: { room_id: ROOM, kind: "gomoku", status: "playing" },

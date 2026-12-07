@@ -148,9 +148,11 @@ LEADERBOARD_LIMIT_DEFAULT = 50
 LEADERBOARD_LIMIT_MAX = 50
 # Pagination window matches the server's public cap; it is not a score cap.
 LEADERBOARD_OFFSET_MAX = 1_000_000
-# Scores and aggregate totals are independently bounded by the safe integer
-# range, so a large point total is never rejected by the page offset cap.
-LEADERBOARD_VALUE_MAX = (1 << 63) - 1
+# Scores and aggregate totals are independently bounded by the JavaScript
+# safe-integer range: a value above this cannot be represented exactly by the
+# browser's JSON number parsing, so such a page is a protocol violation. The
+# plugin never invents or rounds points, so it rejects rather than truncates.
+LEADERBOARD_VALUE_MAX = (1 << 53) - 1
 _REST_WRITES = {
     "room.join": "join",
     "room.leave": "leave",

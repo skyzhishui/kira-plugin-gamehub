@@ -892,7 +892,6 @@ html.dark .hub-tab.is-active { background: rgba(255, 255, 255, 0.08); }
  * baseline size: a 1440p window gets more columns/rows and air, not bigger
  * letters. */
 .leader-dialog {
-  position: relative;
   width: var(--leader-width);
   max-height: calc(100dvh - 24px);
   overflow: hidden;
@@ -5777,8 +5776,15 @@ body.chat-expanded .hub {
     border-left: 0;
     border-right: 0;
   }
-  .lobby-chat.is-expanded > .block-head { padding: 6px var(--chat-gutter); border-radius: 0; }
-  .lobby-chat.is-expanded .lobby-compose { border-radius: 0; }
+  .lobby-chat.is-expanded > .block-head {
+    padding: max(6px, env(safe-area-inset-top)) calc(var(--chat-gutter) + env(safe-area-inset-right)) 6px calc(var(--chat-gutter) + env(safe-area-inset-left));
+    border-radius: 0;
+  }
+  .lobby-chat.is-expanded .lobby-compose {
+    padding-left: calc(var(--chat-gutter) + env(safe-area-inset-left));
+    padding-right: calc(var(--chat-gutter) + env(safe-area-inset-right));
+    border-radius: 0;
+  }
 }
 
 /* Touch: collapse and composer also get 44px hit areas. The desktop 38px row is too

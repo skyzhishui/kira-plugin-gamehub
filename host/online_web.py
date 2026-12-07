@@ -145,6 +145,10 @@ class OnlineWeb:
         """Read-only proxy for the authority's ranking; no local scoring."""
         try:
             kind, limit, offset = _leaderboard_query(request)
+            # Same isolation as ``status``: a no-auth sentinel must not read a
+            # previously configured account's ranking.
+            if getattr(request.app.state, "disable_auth", True) is not False:
+                raise OnlineError("online_unavailable", 503)
             link = getattr(self._plugin, "online_link", None)
             if link is None:
                 raise OnlineError("online_unavailable", 503)

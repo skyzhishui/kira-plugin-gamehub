@@ -502,6 +502,59 @@ test("Reconnect while the dialog is open reloads once from offset 0, without sta
   assert.deepEqual(h.rows().map((row) => h.rowName(row)), ["新行"]);
 });
 
+/* ---------------- Session (lobby) switches ---------------- */
+
+test("Session switch in flight: the previous lobby's page never lands, one fresh request", async () => {
+  const h = harness();
+  h.open();
+  assert.equal(h.calls.length, 1);
+  assert.match(h.calls[0].path, /kind=all&limit=50&offset=0/);
+
+  // The poll reports another lobby while the first page is still in flight.
+  h.online.data.base_url = "https://lobby-b.example";
+  h.board.syncConnection(true);
+  assert.equal(h.calls.length, 2, "the new session issues exactly one page request");
+  assert.match(h.calls[1].path, /kind=all&limit=50&offset=0/);
+  // Nothing from the old lobby is on screen while the new page loads.
+  assert.equal(h.rows().length, 0);
+
+  // The late page from lobby A is discarded, not appended to lobby B.
+  h.calls[0].resolve(page("all", [entry(1, "id_a", "旧大厅", 99, "human")], { total: 1 }));
+  await flush();
+  assert.equal(h.rows().length, 0, "rows from the previous lobby must not land");
+  assert.doesNotMatch(nodeText(h.body()), /旧大厅/);
+  assert.equal(h.calls.length, 2, "the discarded page must not trigger a third request");
+
+  h.calls[1].resolve(page("all", [entry(1, "id_b", "新大厅", 8, "human")], { total: 1 }));
+  await flush();
+  assert.deepEqual(h.rows().map((row) => h.rowName(row)), ["新大厅"]);
+});
+
+test("Connected→connected lobby switch clears rows and reloads exactly once", async () => {
+  const h = harness();
+  h.open();
+  h.calls[0].resolve(page("all", [entry(1, "id_a", "旧行", 9, "human")], { total: 1 }));
+  await flush();
+  assert.deepEqual(h.rows().map((row) => h.rowName(row)), ["旧行"]);
+
+  h.online.data.base_url = "https://lobby-b.example";
+  h.board.syncConnection(true);
+  assert.equal(h.rows().length, 0, "the old lobby's rows are dropped immediately");
+  assert.equal(h.calls.length, 2, "one reload for the new session");
+  assert.match(h.calls[1].path, /kind=all&limit=50&offset=0/);
+
+  // Further polls with the same session must not stack another request.
+  h.board.syncConnection(true);
+  h.board.syncConnection(true);
+  assert.equal(h.calls.length, 2, "no request stacking while the reload is in flight");
+
+  h.calls[1].resolve(page("all", [entry(1, "id_b", "新行", 8, "agent")], { total: 1 }));
+  await flush();
+  assert.deepEqual(h.rows().map((row) => h.rowName(row)), ["新行"]);
+  h.board.syncConnection(true);
+  assert.equal(h.calls.length, 2, "same session after load stays quiet");
+});
+
 /* ---------------- Static structure ---------------- */
 
 test("Entry button follows the online tab; dialog has total plus six boards, load more, close", () => {

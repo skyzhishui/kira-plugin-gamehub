@@ -58,10 +58,19 @@ export function createLeaderboard({ online = null, api, errorText = () => "", sh
     status: "idle", // idle | loading | ready | error | more | offline
     error: "",
     seq: 0,
+    // Lobby (base_url) that produced the rows currently on screen. A page fetched
+    // from another lobby must never be appended to this one.
+    session: "",
     // "error" / "more" while a retry was started from the retry button itself:
     // the rerender destroys that node, so the next matching retry takes focus.
     focusRetry: "",
   };
+
+  /** Identity of the online session: rows belong to one server (base_url). */
+  function sessionKey() {
+    const data = (online && online.data) || {};
+    return String(data.base_url || "");
+  }
 
   function renderTabs() {
     const host = $("leaderboard-kinds");
@@ -252,6 +261,21 @@ export function createLeaderboard({ online = null, api, errorText = () => "", sh
     }
   }
 
+  /** Drop every row that belongs to the previous lobby and fetch the new
+   * session's first page. A base_url switch never keeps the old server's rows. */
+  function reloadForSession() {
+    state.entries = [];
+    state.total = null;
+    state.offset = 0;
+    state.hasMore = false;
+    state.error = "";
+    state.focusRetry = "";
+    state.session = sessionKey();
+    state.status = "loading";
+    render();
+    load({ reset: true, quiet: true });
+  }
+
   async function load({ reset = false, quiet = false } = {}) {
     if (!(online && online.data && online.data.connected)) {
       // The table lives on the online server: don't fire a doomed request.
@@ -260,6 +284,7 @@ export function createLeaderboard({ online = null, api, errorText = () => "", sh
       state.hasMore = false;
       state.status = "offline";
       state.error = "";
+      state.session = sessionKey();
       ++state.seq;
       render();
       return;
@@ -280,11 +305,19 @@ export function createLeaderboard({ online = null, api, errorText = () => "", sh
     const seq = ++state.seq;
     const kind = state.kind;
     const offset = state.offset;
+    const session = sessionKey();
+    state.session = session;
     try {
       const data = await api(leaderboardPath(kind, offset));
       // Tab switched / dialog reopened / newer request: drop a late old result
       // instead of overwriting the board currently on screen.
       if (seq !== state.seq || kind !== state.kind) return;
+      // The online session moved to another lobby while this page was in flight:
+      // its rows belong to the old server, so read the new one from offset 0.
+      if (session !== sessionKey()) {
+        reloadForSession();
+        return;
+      }
       const page = normalizeLeaderboard(data, kind);
       const merged = offset === 0 ? page.entries : [...state.entries, ...page.entries];
       const seen = new Set();
@@ -300,6 +333,12 @@ export function createLeaderboard({ online = null, api, errorText = () => "", sh
       state.error = "";
     } catch (err) {
       if (seq !== state.seq || kind !== state.kind) return;
+      // A failed page from the previous lobby must not paint an error over the
+      // new lobby's board; start the new session clean instead.
+      if (session !== sessionKey()) {
+        reloadForSession();
+        return;
+      }
       const status = Number(err && err.status) || 0;
       const code = String((err && err.code) || "");
       // Older servers lack the endpoint: say so instead of blaming the network.
@@ -381,14 +420,16 @@ export function createLeaderboard({ online = null, api, errorText = () => "", sh
       state.hasMore = false;
       state.status = "offline";
       state.error = "";
+      state.session = sessionKey();
       state.focusRetry = "";
       render();
       return;
     }
-    // Reconnected while the dialog stayed open: reload from offset 0 once. The
-    // load flips status to loading synchronously, so later polls cannot stack a
-    // second request (and the offline render already removed stale rows).
-    if (state.status === "offline") load({ reset: true, quiet: true });
+    // Reconnected or moved to another lobby while the dialog stayed open: clear
+    // the old rows and reload from offset 0 once. The load flips status to
+    // loading synchronously, so later polls with the same session cannot stack a
+    // second request.
+    if (state.status === "offline" || state.session !== sessionKey()) reloadForSession();
   }
 
   return { init, open, close, syncConnection };

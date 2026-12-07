@@ -125,7 +125,8 @@ function el(tag, cls, text) {
  * 某人正在公开房里玩：名册状态本身就是观战入口。
  * 点击只走页面注入的 onWatch(roomId)（复用既有 spectateRoom），所以这里没有
  * 第二套订阅/错误/退出流程。只读部署、缺少能力、自己所在的房、本机 AI 正在
- * 玩的房、以及正在观战的房都退化成静态标签，不做一个点了必然失败的动作。
+ * 玩的房、正在观战的房、以及自己仍坐在另一个房间里（观战会被拒）都退化成
+ * 静态标签，不做一个点了必然失败的动作。
  */
 export function rosterActivityButton(person, {
   online = null,
@@ -143,12 +144,16 @@ export function rosterActivityButton(person, {
   const mine = !!(data.room && data.room.id === roomId);
   const watching = !!(data.spectatorRoom && data.spectatorRoom.id === roomId);
   const ownAgent = !!ownAgentRoom(roomId);
-  const watchable = data.writable !== false && capability("spectate") && !mine && !watching && !ownAgent;
+  // spectateRoom() refuses while the local player sits in any room, so a button
+  // rendered from another room would only ever toast.
+  const inRoom = !!data.room;
+  const watchable = data.writable !== false && capability("spectate") && !mine && !watching && !ownAgent && !inRoom;
   const label = `${game}游戏中`;
   if (!watchable) {
     const chip = el("span", "roster-activity is-static", label);
     chip.title = mine ? "你正在这一局里" : watching ? "你正在观战这一局"
-      : ownAgent ? "你的 AI 正在这一局里" : "这台机器现在不能从这里观战";
+      : ownAgent ? "你的 AI 正在这一局里" : inRoom ? "你还在自己的房间里，先离开房间再观战"
+        : "这台机器现在不能从这里观战";
     return chip;
   }
   const btn = el("button", "roster-activity", label);
