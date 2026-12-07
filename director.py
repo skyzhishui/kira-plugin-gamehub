@@ -206,6 +206,9 @@ class TurnGrant:
     # LLM run still can, and never past ``short_ceiling``. 0 = normal mode.
     short_deadline: float = 0.0
     short_ceiling: float = 0.0
+    # When the server turn clock is shorter, the one reminder fires before
+    # the deadline (0 = use the deadline itself).
+    remind_at: float = 0.0
     turn_task: asyncio.Task[Any] | None = None
     watchdog: asyncio.Task[Any] | None = None
 
@@ -1023,6 +1026,20 @@ class TurnDirector:
             for sid in sorted(marks, key=marks.get)[: len(marks) - keep]:
                 marks.pop(sid, None)
 
+    def _shorten_window(self, grant: TurnGrant) -> None:
+        """Cut the post-failure wait down to ``turn_text_retry_s``.
+
+        Same semantics as the F1 text nudge: ``note_progress`` may still
+        re-arm the watchdog but never past ``short_deadline``; only an open
+        LLM run can buy more time, and never past ``short_ceiling``.
+        """
+        now = time.monotonic()
+        retry_s = max(0.5, float(_cfg(self._plugin, "turn_text_retry_s", 25.0)))
+        timeout_s = float(_cfg(self._plugin, "turn_play_timeout_s", 90.0))
+        grant.short_deadline = now + retry_s
+        grant.short_ceiling = now + max(retry_s, timeout_s)
+        grant.deadline = min(grant.deadline, grant.short_deadline)
+
     async def _text_nudge(self, grant: TurnGrant, *, spawned_at: float) -> None:
         """Corrective nudge after a text-only reply (F1); shortens the window.
 
@@ -1087,12 +1104,7 @@ class TurnDirector:
         # shortened deadline must lead straight to the fill, not to a second
         # generic reminder that re-arms the full window.
         grant.nudged = True
-        now = time.monotonic()
-        retry_s = max(0.5, float(_cfg(self._plugin, "turn_text_retry_s", 25.0)))
-        timeout_s = float(_cfg(self._plugin, "turn_play_timeout_s", 90.0))
-        grant.short_deadline = now + retry_s
-        grant.short_ceiling = now + max(retry_s, timeout_s)
-        grant.deadline = min(grant.deadline, grant.short_deadline)
+        self._shorten_window(grant)
         logger.info(
             "turn director: text-only reply, corrective nudge sent (%s seat %s, %s/%s)",
             grant.match_id,
@@ -1124,12 +1136,22 @@ class TurnDirector:
 
         ``reason="format"`` marks a syntactic rejection (tag nested in
         ``<msg>``, attribute-form / empty body) versus an illegal action.
+
+        Every rejection also shortens the wait to ``turn_text_retry_s`` (the
+        F1 window), so a model that exhausts the budget or loses the notice
+        send cannot sit out the full silence timeout.
         """
         if self._stopping or not self._is_current(grant):
             return
         # Record first: even a budgeted-out rejection keeps its context trail.
         if (grant.match_kind or self._match_kind(grant.match_id)) != "uno":
             grant.last_rejection = (str(move or "").strip(), str(error or "").strip())
+        # Every failed submission shortens the wait (same F1 window), including
+        # an exhausted budget and a failed notice send: the model must not sit
+        # out the full silence timeout before the rule bot takes over.
+        # ``nudged`` stays untouched on purpose — the watchdog's one reminder
+        # is still available.
+        self._shorten_window(grant)
         cap = int(_cfg(self._plugin, "turn_text_retry_max", 2))
         if grant.tag_retries >= max(0, cap):
             return
@@ -1376,6 +1398,11 @@ class TurnDirector:
             )
             if snap.get("deadline") is not None:
                 grant.deadline = min(grant.deadline, float(snap["deadline"]))
+                # The server turn clock is shorter: fire the one reminder just
+                # before that deadline, while ``turn_is_current()`` still holds
+                # (online notices are dropped once the deadline has passed).
+                retry_s = max(0.5, float(_cfg(self._plugin, "turn_text_retry_s", 25.0)))
+                grant.remind_at = max(time.monotonic(), grant.deadline - retry_s)
             grant.session_id = await self._resolve_session(room, match_id)
             grant.shared_session = grant.session_id == GAME_SID
             self._grants[match_id] = grant
@@ -1690,6 +1717,22 @@ class TurnDirector:
                     return
                 if self._stopping or getattr(self._plugin, "stopping", False):
                     return
+                if (
+                    grant.remind_at > 0
+                    and not grant.nudged
+                    and time.monotonic() >= grant.remind_at
+                ):
+                    grant.remind_at = 0.0  # one attempt only: never busy-wait
+                    if not await self._turn_in_flight(grant):
+                        match = getattr(room, "match", None)
+                        if match is not None and await self._nudge(grant, match):
+                            grant.nudged = True
+                            logger.info(
+                                "turn director: server-clock bound, reminded "
+                                "before the deadline (%s seat %s)",
+                                grant.match_id, grant.seat,
+                            )
+                    continue
                 in_flight = await self._turn_in_flight(grant)
                 if in_flight:
                     # Progress observed: extend the silence window and keep
@@ -1859,14 +1902,19 @@ class TurnDirector:
 
         ``grant.deadline`` is a *silence* deadline: ``note_progress`` pushes it
         forward whenever the host does real work on the turn, and the watchdog
-        loop re-arms itself instead of filling a live turn.
+        loop re-arms itself instead of filling a live turn. A pending
+        ``grant.remind_at`` (server-clock bound grant) wakes the loop earlier
+        so the one reminder can still be delivered while the turn is current.
         """
         while True:
             if self._stopping or getattr(self._plugin, "stopping", False):
                 return
             if grant.state != ST_ACTIVE:
                 return
-            remaining = grant.deadline - time.monotonic()
+            target = grant.deadline
+            if grant.remind_at > 0 and not grant.nudged:
+                target = min(target, grant.remind_at)
+            remaining = target - time.monotonic()
             if remaining <= 0:
                 break
             await asyncio.sleep(min(remaining, 5.0))

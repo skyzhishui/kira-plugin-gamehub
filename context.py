@@ -509,8 +509,9 @@ def _turn_requirements(plugin: Any, match: Any, grant: Any) -> str:
     example = example_move(match, seat_index)
     if example:
         format_bits.append(
-            f"示例：<{play}>{example}</{play}>"
-            "（示例只展示格式，具体动作按本块最新局面决定）。"
+            f"示例：<msg>我先看看局面。</msg><{play}>{example}</{play}>"
+            "（标签紧跟<msg>之后、位于回复末尾；"
+            "示例只展示形状与格式，具体动作按本块最新局面决定）。"
         )
     if format_bits:
         lines.append("- 格式：" + "".join(format_bits))

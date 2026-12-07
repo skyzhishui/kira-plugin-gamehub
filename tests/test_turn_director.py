@@ -1503,6 +1503,230 @@ async def test_note_tag_rejected_only_counts_delivered_notices():
     await director.stop()
 
 
+async def test_note_tag_rejected_shortens_the_wait_window():
+    """A delivered rejection notice cuts the wait to ``turn_text_retry_s``.
+
+    The notice triggers a retry run; that run must not sit out the full
+    silence timeout, so the grant switches to the F1 short window. The
+    watchdog's one reminder stays available (``nudged`` untouched).
+    """
+    rooms, _plugin, _recorder, director = _harness_bound(
+        turn_play_timeout_s=90.0, turn_text_retry_s=2.0,
+    )
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+    await _wait(lambda: director.grant_of(room.match.id) is not None)
+    grant = director.grant_of(room.match.id)
+
+    await director.note_tag_rejected("s", grant, "zz", "无效动作")
+
+    assert grant.tag_retries == 1
+    assert grant.short_deadline > 0
+    assert grant.deadline <= grant.short_deadline
+    assert grant.nudged is False
+    await director.stop()
+
+
+async def test_note_tag_rejected_shortens_the_window_even_when_budget_is_gone():
+    """An exhausted budget still shortens the wait (no silent full timeout)."""
+    rooms, _plugin, recorder, director = _harness_bound(
+        turn_play_timeout_s=90.0, turn_text_retry_s=2.0, turn_text_retry_max=2,
+    )
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+    await _wait(lambda: director.grant_of(room.match.id) is not None)
+    grant = director.grant_of(room.match.id)
+    await _wait(lambda: bool(recorder.sent))
+    sent_before = len(recorder.sent)
+    grant.tag_retries = 2  # budget exhausted
+
+    await director.note_tag_rejected("s", grant, "zz", "无效动作")
+
+    assert len(recorder.sent) == sent_before, "no retry notice past the budget"
+    assert grant.short_deadline > 0
+    assert grant.deadline <= grant.short_deadline
+    await director.stop()
+
+
+async def test_note_tag_rejected_shortens_the_window_when_the_send_fails():
+    """A failed notice send must not leave the full silence window running."""
+    rooms, _plugin, _recorder, director = _harness_bound(
+        turn_play_timeout_s=90.0, turn_text_retry_s=2.0,
+    )
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+    await _wait(lambda: director.grant_of(room.match.id) is not None)
+    grant = director.grant_of(room.match.id)
+
+    original = director_module.send_notice
+
+    async def failing(plugin, sid, text, **kwargs):
+        return False
+
+    director_module.send_notice = failing
+    try:
+        await director.note_tag_rejected("s", grant, "zz", "无效动作")
+    finally:
+        director_module.send_notice = original
+
+    assert grant.tag_retries == 0  # nothing delivered
+    assert grant.short_deadline > 0
+    assert grant.deadline <= grant.short_deadline
+    await director.stop()
+
+
+async def test_grant_turn_reminds_before_a_server_bound_deadline():
+    """A server-clamped deadline arms the reminder before that deadline.
+
+    Online notices are dropped once the turn deadline passed, so the one
+    reminder must fire while the turn is still current.
+    """
+    rooms, _plugin, _recorder, director = _harness_bound(turn_text_retry_s=5.0)
+    rooms.event_hook = None
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+    real_snapshot = room.turn_snapshot
+
+    async def snapshot_with_deadline(seat):
+        snap = await real_snapshot(seat)
+        snap["deadline"] = time.monotonic() + 30.0
+        return snap
+
+    room.turn_snapshot = snapshot_with_deadline
+    grant = await director.grant_turn(room, 1, "nori_turn")
+    try:
+        assert grant is not None
+        assert grant.remind_at > 0
+        assert grant.remind_at < grant.deadline
+    finally:
+        await director.stop()
+
+
+async def test_grant_turn_without_a_server_deadline_never_arms_a_reminder():
+    """Local rooms have no server clock: ``remind_at`` stays 0 (unchanged)."""
+    rooms, _plugin, _recorder, director = _harness_bound(turn_text_retry_s=5.0)
+    rooms.event_hook = None
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+
+    grant = await director.grant_turn(room, 1, "nori_turn")
+    try:
+        assert grant is not None
+        assert grant.remind_at == 0.0
+    finally:
+        await director.stop()
+
+
+async def test_watchdog_reminds_before_the_deadline_and_never_fills_from_it(
+    monkeypatch,
+):
+    """The early reminder fires once, clears itself, and never bot-fills."""
+    rooms, _plugin, _recorder, director = _harness_bound(
+        turn_play_timeout_s=30.0, turn_fallback_delay_s=0.02,
+    )
+    rooms.event_hook = None
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+    match = room.match
+    now = time.monotonic()
+    grant = director_module.TurnGrant(
+        match_id=match.id,
+        seat=1,
+        key="k",
+        kind="nori_turn",
+        session_id="s",
+        notice_sent=True,
+        move_count=len(match.log),
+        deadline=now + 30.0,
+        remind_at=now - 0.01,
+        match_kind=match.kind,
+        room=room,
+    )
+    director._grants[match.id] = grant
+    nudges: list[Any] = []
+    fills: list[Any] = []
+
+    async def fake_nudge(g, _match):
+        nudges.append(g)
+        return True
+
+    async def fake_fill(*_args, **_kwargs):
+        fills.append(grant)
+        return True
+
+    director._nudge = fake_nudge
+    director._fill = fake_fill
+    async def fake_search(_match, _seat):
+        return "H9"
+
+    monkeypatch.setattr(director_module, "search_bot_move", fake_search)
+    task = asyncio.create_task(director._watchdog(grant, room))
+    try:
+        await _wait(lambda: bool(nudges))
+        assert grant.nudged is True
+        assert grant.remind_at == 0.0
+        await asyncio.sleep(0.2)
+        assert len(nudges) == 1, "the early reminder fires only once"
+        assert not fills, "the early reminder must never trigger the bot fill"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await director.stop()
+
+
+async def test_watchdog_without_a_remind_point_still_fills_at_the_deadline(
+    monkeypatch,
+):
+    """``remind_at == 0`` keeps the pre-change path: no early nudge, fill."""
+    rooms, _plugin, _recorder, director = _harness_bound(
+        turn_play_timeout_s=30.0, turn_fallback_delay_s=0.02,
+    )
+    rooms.event_hook = None
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+    grant = director_module.TurnGrant(
+        match_id=room.match.id,
+        seat=1,
+        key="k2",
+        kind="nori_turn",
+        session_id="s",
+        notice_sent=True,
+        nudged=True,  # the reminder is already spent: straight to the fill
+        move_count=len(room.match.log),
+        deadline=time.monotonic() + 0.05,
+        match_kind=room.match.kind,
+        room=room,
+    )
+    assert grant.remind_at == 0.0
+    director._grants[room.match.id] = grant
+    nudges: list[Any] = []
+    fills: list[Any] = []
+
+    async def fake_nudge(g, _match):
+        nudges.append(g)
+        return True
+
+    async def fake_fill(*_args, **_kwargs):
+        fills.append(grant)
+        return True
+
+    director._nudge = fake_nudge
+    director._fill = fake_fill
+    async def fake_search(_match, _seat):
+        return "H9"
+
+    monkeypatch.setattr(director_module, "search_bot_move", fake_search)
+    task = asyncio.create_task(director._watchdog(grant, room))
+    try:
+        await _wait(lambda: bool(fills))
+        assert not nudges
+        assert grant.state == "filled"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await director.stop()
+
+
 async def test_note_response_without_offered_surface_never_nudges():
     """Fail-closed: a grant whose tools were never offered gets no nudge (P2)."""
     rooms, _plugin, recorder, director = _harness_bound(
