@@ -332,11 +332,14 @@ class OnlineRooms:
             await dispatcher(room, {**event, "match": room.match})
 
     async def _room_lifecycle(self, room_id):
-        """The paired AI auto-readies on entry; the owner also starts when ready.
+        """The paired AI auto-readies on entry; the owner auto-starts a full table.
 
-        The authority still validates every write. When the AI is not a member of
-        the current room (the human holds the single installation seat), nothing
-        happens: the AI only chats and never gets a move grant.
+        The authority still validates every write. Automatic start uses the
+        capacity-gated ``can_auto_start`` hint; a human-requested start uses the
+        room control path directly and keeps the authority's min/max rule. When
+        the AI is not a member of the current room (the human holds the single
+        installation seat), nothing happens: the AI only chats and never gets a
+        move grant.
         """
         info = self.link.agent_room()
         if info is None or info.get("id") != room_id or not info.get("seated"):
@@ -344,7 +347,7 @@ class OnlineRooms:
         try:
             if not info.get("ready"):
                 await self.link.command("room.ready", room=room_id, payload={"ready": True}, kind="agent")
-            elif info.get("owned") and info.get("can_start"):
+            elif info.get("owned") and info.get("can_auto_start"):
                 await self.link.command("room.start", room=room_id, payload={}, kind="agent")
         except OnlineError:
             from core.plugin import logger

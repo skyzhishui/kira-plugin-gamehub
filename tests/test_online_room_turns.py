@@ -346,12 +346,12 @@ async def test_ai_auto_readies_and_owner_auto_starts_when_ready():
     director = TurnDirector(plugin)
     plugin._director = director
     link = Link(data)
-    link.lifecycle = {"id": data["room_id"], "status": "waiting", "seated": True, "owned": True, "ready": False, "can_start": False}
+    link.lifecycle = {"id": data["room_id"], "status": "waiting", "seated": True, "owned": True, "ready": False, "can_start": False, "can_auto_start": False}
     online = OnlineRooms(plugin, link)
     try:
         await online._receive(data)
         assert link.writes == [("room.ready", {"room": data["room_id"], "payload": {"ready": True}, "kind": "agent"})]
-        link.lifecycle = {**link.lifecycle, "ready": True, "can_start": True}
+        link.lifecycle = {**link.lifecycle, "ready": True, "can_start": True, "can_auto_start": True}
         await online._receive(data)
         assert link.writes[-1] == ("room.start", {"room": data["room_id"], "payload": {}, "kind": "agent"})
     finally:

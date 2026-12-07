@@ -6,7 +6,7 @@
   <title>游戏中心</title>
   <meta name="referrer" content="no-referrer">
   <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20100%20100'%3E%3Ctext%20y='.9em'%20font-size='90'%3E%E2%99%9F%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="./app.css?v=k39">
+  <link rel="stylesheet" href="./app.css?v=k40">
   <script>
     /* 主题跟随 KiraAI WebUI（本页不提供独立切换），与宿主 stores/app.ts 同一口径：
        localStorage["theme"]（"light"|"dark"）→ documentElement 上的 dark 类；
@@ -48,41 +48,43 @@
             <p class="hero-sub">与<span id="hero-agent">AI</span>对坐一局，或让陪练陪你练手</p>
           </div>
         </div>
-        <!-- 横幅下方一条细导航：连接状态 / 玩家身份 / 在线大厅 / 视图切换，桌面同一行放完 -->
+        <!-- 横幅下方一条细控制条：连接状态 / 身份 / 大厅入口 / 视图切换，桌面一行左对齐 -->
         <div class="hero-bar">
-          <span id="hub-conn" class="conn-chip loading"><i class="dot"></i><span id="hub-conn-label">加载中</span></span>
-          <details id="identity" class="identity">
-            <summary>
-              <i class="id-dot" aria-hidden="true"></i>
-              <span id="identity-label">玩家身份</span>
-            </summary>
-            <div class="identity-body">
-              <p id="identity-meta" class="identity-meta">读取中…</p>
-              <label class="id-field">棋桌昵称
-                <input id="identity-nick" maxlength="40" autocomplete="off" spellcheck="false" aria-describedby="identity-nick-err">
-              </label>
-              <p id="identity-nick-err" class="id-err hidden" role="alert"></p>
-              <p class="identity-note">昵称只用于棋桌上显示，可随时修改；进行中的对局不受影响。</p>
-              <button id="identity-save" class="btn primary sm" type="button">保存身份</button>
+          <div class="bar-meta">
+            <span id="hub-conn" class="conn-chip loading"><i class="dot"></i><span id="hub-conn-label">加载中</span></span>
+            <details id="identity" class="identity">
+              <summary>
+                <i class="id-dot" aria-hidden="true"></i>
+                <span id="identity-label">玩家身份</span>
+              </summary>
+              <div class="identity-body">
+                <p id="identity-meta" class="identity-meta">读取中…</p>
+                <label class="id-field">棋桌昵称
+                  <input id="identity-nick" maxlength="40" autocomplete="off" spellcheck="false" aria-describedby="identity-nick-err">
+                </label>
+                <p id="identity-nick-err" class="id-err hidden" role="alert"></p>
+                <p class="identity-note">昵称只用于棋桌上显示，可随时修改；进行中的对局不受影响。</p>
+                <button id="identity-save" class="btn primary sm" type="button">保存身份</button>
 
-              <div class="avatar-row">
-                <img id="avatar-preview" class="avatar-preview" src="./assets/agent-avatar.png" alt="对手头像预览">
-                <div class="avatar-controls">
-                  <p class="id-field">对手头像
-                    <span class="avatar-hint">PNG / JPG / WebP，4MB 以内</span>
-                  </p>
-                  <div class="avatar-actions">
-                    <label class="btn sm avatar-pick">
-                      更换头像
-                      <input id="avatar-file" class="avatar-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif">
-                    </label>
-                    <button id="avatar-reset" class="btn sm ghost" type="button">恢复默认</button>
+                <div class="avatar-row">
+                  <img id="avatar-preview" class="avatar-preview" src="./assets/agent-avatar.png" alt="对手头像预览">
+                  <div class="avatar-controls">
+                    <p class="id-field">对手头像
+                      <span class="avatar-hint">PNG / JPG / WebP，4MB 以内</span>
+                    </p>
+                    <div class="avatar-actions">
+                      <label class="btn sm avatar-pick">
+                        更换头像
+                        <input id="avatar-file" class="avatar-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif">
+                      </label>
+                      <button id="avatar-reset" class="btn sm ghost" type="button">恢复默认</button>
+                    </div>
+                    <p id="avatar-err" class="id-err hidden" role="alert"></p>
                   </div>
-                  <p id="avatar-err" class="id-err hidden" role="alert"></p>
                 </div>
               </div>
-            </div>
-          </details>
+            </details>
+          </div><!-- /.bar-meta -->
           <!-- 在线大厅：Kira 宿主鉴权后的服务端登录入口。固定令牌只提交一次
                （不落浏览器存储、不进链接），本机棋桌与对局完全不受影响；
                读不到在线接口时整张卡隐藏。 -->
@@ -163,13 +165,18 @@
           </details>
           <!-- 视图切换：本地棋桌 / 在线大厅。两个面板互斥，各自占满页面宽度。
                并入 hero-bar 同一行，省掉单独一条 tab 导航带来的整行高度。 -->
-          <nav class="hub-tabs" role="tablist" aria-label="游戏中心视图">
-            <button id="tab-local" class="hub-tab is-active" type="button" role="tab"
-                    aria-selected="true" aria-controls="panel-local">本地棋桌</button>
-            <button id="tab-online" class="hub-tab" type="button" role="tab"
-                    aria-selected="false" aria-controls="panel-online" tabindex="-1">
-              在线大厅<span id="tab-online-count" class="chip tab-count hidden"></span>
-            </button>
+          <nav class="hub-tabs" aria-label="游戏中心导航">
+            <div class="hub-tablist" role="tablist" aria-label="游戏中心视图">
+              <button id="tab-local" class="hub-tab is-active" type="button" role="tab"
+                      aria-selected="true" aria-controls="panel-local">本地棋桌</button>
+              <button id="tab-online" class="hub-tab" type="button" role="tab"
+                      aria-selected="false" aria-controls="panel-online" tabindex="-1">
+                在线大厅<span id="tab-online-count" class="chip tab-count hidden"></span>
+              </button>
+            </div>
+            <!-- 排行榜紧跟在视图切换旁：它是打开弹窗的动作按钮，不是第三个视图 tab。 -->
+            <button id="leaderboard-open" class="hub-tab hub-tab-action" type="button" title="查看在线大厅排行榜"
+                    aria-haspopup="dialog" aria-controls="leaderboard-dialog">排行榜</button>
           </nav>
         </div>
       </header>
@@ -270,6 +277,29 @@
     </form>
   </dialog>
 
-<script type="module" src="./hub.js?v=k78"></script>
+<!-- 排行榜：只读服务端表格；总榜加六个棋种分榜，按服务端分页，绝不在本地排名或算分。 -->
+  <dialog id="leaderboard-dialog" class="hub-dialog leader-dialog" aria-labelledby="leaderboard-title">
+    <div class="dialog-form leader-form">
+      <header class="dialog-head leader-head">
+        <span class="leader-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <div class="leader-title-wrap">
+          <h2 id="leaderboard-title">排行榜</h2>
+          <p class="dialog-note">成绩由在线大厅服务器结算；点棋种可以切换分榜。</p>
+        </div>
+        <button id="leaderboard-close" class="dialog-x" type="button" aria-label="关闭排行榜">×</button>
+      </header>
+      <div id="leaderboard-kinds" class="leader-tabs" role="tablist" aria-label="排行榜棋种"></div>
+      <div id="leaderboard-body" class="leader-body" role="tabpanel" tabindex="0" aria-live="polite">
+        <p class="leader-note">正在读取排行榜…</p>
+      </div>
+      <footer class="dialog-actions leader-foot">
+        <span id="leaderboard-count" class="leader-count"></span>
+        <button id="leaderboard-more" class="btn ghost sm hidden" type="button">加载更多</button>
+        <button id="leaderboard-close-foot" class="btn ghost sm" type="button">关闭</button>
+      </footer>
+    </div>
+  </dialog>
+
+<script type="module" src="./hub.js?v=k79"></script>
 </body>
 </html>

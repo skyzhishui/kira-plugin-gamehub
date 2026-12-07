@@ -62,6 +62,10 @@ except ImportError:  # Standalone plugin tests.
 
     _LOG = logging.getLogger(__name__)
 _ROLES = ("human", "agent")
+# Public display-name cap enforced on leaderboard rows. The KiraAI local
+# profile projection keeps its own, looser limit, so this constant only
+# bounds rows read from the authority's ranking page.
+MAX_ONLINE_DISPLAY = 80
 _UID = re.compile(r"id_[A-Za-z0-9_-]{22}")
 _INSTALL_ID = re.compile(r"install:[A-Za-z0-9_-]{22}")
 _FIXED = re.compile(r"[A-Za-z0-9_-]{43,256}")
@@ -130,6 +134,23 @@ _ACTION_FIELDS = {
     "action",
 }
 _ROOM_STATUSES = ("waiting", "starting", "playing", "settled", "archived", "abandoned")
+# Read-only authoritative leaderboard contract (mirrors the server's public API).
+LEADERBOARD_KINDS = (
+    "all",
+    "gomoku",
+    "reversi",
+    "chess",
+    "uno",
+    "doudizhu",
+    "aeroplane",
+)
+LEADERBOARD_LIMIT_DEFAULT = 50
+LEADERBOARD_LIMIT_MAX = 50
+# Pagination window matches the server's public cap; it is not a score cap.
+LEADERBOARD_OFFSET_MAX = 1_000_000
+# Scores and aggregate totals are independently bounded by the safe integer
+# range, so a large point total is never rejected by the page offset cap.
+LEADERBOARD_VALUE_MAX = (1 << 63) - 1
 _REST_WRITES = {
     "room.join": "join",
     "room.leave": "leave",
@@ -667,6 +688,40 @@ def _roster_row(value: object) -> dict | None:
     return None
 
 
+def _activity(value: object) -> dict | None:
+    """Optional presence hint: the single room this identity is playing in.
+
+    Unknown extra keys are dropped rather than failing the whole roster row;
+    a malformed hint is simply omitted, matching the other defensive lobby
+    projections. Status is fixed to ``playing`` so the roster never advertises
+    a waiting room as live activity.
+    """
+    if not isinstance(value, dict):
+        return None
+    room_id, kind, status = value.get("room_id"), value.get("kind"), value.get("status")
+    if not _matches(_ROOM, room_id) or not _matches(_GAME, kind) or status != "playing":
+        return None
+    return {"room_id": room_id, "kind": kind, "status": "playing"}
+
+
+def _lobby_row(value: object, *, sibling_activity: object = None) -> dict | None:
+    """Lobby roster row: the public profile plus an optional activity hint.
+
+    ``activity`` may be nested in the roster row (lobby.state roster) or sent
+    beside the profile (presence frames). It never enters ``_profile`` output,
+    so the local profile cache and ``GET /online`` stay profile-only.
+    """
+    person = _roster_row(value)
+    if person is None:
+        return None
+    activity = _activity(value.get("activity") if isinstance(value, dict) else None)
+    if activity is None:
+        activity = _activity(sibling_activity)
+    if activity is not None:
+        person["activity"] = activity
+    return person
+
+
 def _room_version(value: object) -> bool:
     return type(value) is int and 0 <= value < (1 << 63)
 
@@ -726,6 +781,79 @@ def _card(value: object) -> dict | None:
     if _matches(_UID, value.get("host_identity")):
         card["host_identity"] = value["host_identity"]
     return card
+
+
+def _leaderboard_page(raw: object, kind: str, limit: int, offset: int) -> dict:
+    """Validate one authoritative leaderboard page and keep only contract fields.
+
+    The server is the only scorer and ranker. This layer must not re-sort,
+    re-rank, or invent points; it only rejects malformed envelopes and strips
+    any unexpected wire fields before the browser sees them. The echoed page
+    window must match the bounded request so a server bug cannot shift rows
+    behind a client cursor.
+    """
+    if not isinstance(raw, dict) or raw.get("kind") != kind:
+        raise OnlineError("remote_protocol", 502)
+    entries, total = raw.get("entries"), raw.get("total")
+    page_limit, page_offset = raw.get("limit"), raw.get("offset")
+    if (
+        not isinstance(entries, list)
+        or len(entries) > limit
+        or type(total) is not int
+        or not 0 <= total <= LEADERBOARD_VALUE_MAX
+        or type(page_limit) is not int
+        or page_limit != limit
+        or type(page_offset) is not int
+        or page_offset != offset
+    ):
+        raise OnlineError("remote_protocol", 502)
+    rows = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise OnlineError("remote_protocol", 502)
+        rank, uid, display, points = (
+            entry.get("rank"),
+            entry.get("identity_id"),
+            entry.get("display"),
+            entry.get("points"),
+        )
+        if (
+            type(rank) is not int
+            or rank < 1
+            or not _matches(_UID, uid)
+            or not isinstance(display, str)
+            or len(display) > MAX_ONLINE_DISPLAY
+            or _SECRET_TEXT.search(display)
+            or type(points) is not int
+            or not 0 <= points <= LEADERBOARD_VALUE_MAX
+        ):
+            raise OnlineError("remote_protocol", 502)
+        row = {"rank": rank, "identity_id": uid, "display": display, "points": points}
+        # Public identity kind is authoritative and optional. Older servers
+        # omit it and a deleted identity may send null; never infer it from the
+        # UID or display text, just leave it absent for the client fallback.
+        if entry.get("kind") in ("human", "agent"):
+            row["kind"] = entry["kind"]
+        rows.append(row)
+    return {
+        "kind": kind,
+        "entries": rows,
+        "total": total,
+        "limit": page_limit,
+        "offset": page_offset,
+    }
+
+
+def _leaderboard_args(kind: object, limit: object, offset: object) -> None:
+    if kind not in LEADERBOARD_KINDS:
+        raise OnlineError("invalid_request")
+    if (
+        type(limit) is not int
+        or not 1 <= limit <= LEADERBOARD_LIMIT_MAX
+        or type(offset) is not int
+        or not 0 <= offset <= LEADERBOARD_OFFSET_MAX
+    ):
+        raise OnlineError("invalid_request")
 
 
 @dataclass(frozen=True)
@@ -1480,6 +1608,38 @@ class OnlineLink:
                 rooms.add(room)
         return sorted(rooms)
 
+    async def leaderboard(self, kind: str, limit: int, offset: int) -> dict:
+        """Read the authority's leaderboard; the plugin keeps no local scores.
+
+        Uses the existing human session bearer and transport timeout exactly
+        like other REST reads. Authority errors (unsupported, unavailable,
+        invalid kind, auth) pass through the normal ``OnlineError`` mapping.
+        """
+        _leaderboard_args(kind, limit, offset)
+        if self._closed:
+            raise OnlineError("online_unavailable", 503)
+        if self._install is None:
+            # A saved but inactive installation is offline, not unregistered.
+            raise (
+                OnlineError("not_connected", 503)
+                if self._saved_install is not None
+                else OnlineError("not_configured", 409)
+            )
+        role = self._roles.get("human")
+        if (
+            role is None
+            or not role.ready.is_set()
+            or role.socket is None
+            or role.socket.closed
+        ):
+            raise OnlineError("not_connected", 503)
+        page = await self._request(
+            role,
+            "/v1/leaderboard",
+            query={"kind": kind, "limit": limit, "offset": offset},
+        )
+        return _leaderboard_page(page, kind, limit, offset)
+
     def agent_room(self) -> dict | None:
         """Project safe scalars. Never return an agent's private projection here."""
         role = self._roles.get("agent")
@@ -1498,19 +1658,25 @@ class OnlineLink:
         mine = self._agent_chair(room)
         ready = mine is not None and mine.get("ready") is True
         game = games.maybe_get(kind)
-        # This is an advisory hint: the authority also checks memberships
-        # that have not yet acquired a chair, and revalidates every write.
+        # The authority revalidates every write. Two separate hints are exposed:
+        # `can_start` keeps the pre-existing human-request range (min..max) so a
+        # human can still ask the AI to start a short-handed UNO/aeroplane room;
+        # `can_auto_start` additionally requires every catalog capacity seat, so
+        # only the automatic executor waits for a full table.
+        seats_ready = all(
+            row["seat"] is not None and row["ready"]
+            for row in room.get("occupants", [])
+        ) and all(chair.get("ready") is True for chair in occupied)
         can_start = (
             status == "waiting"
             and owned
             and ready
             and game is not None
             and game.players.min <= len(occupied) <= game.players.max
-            and all(
-                row["seat"] is not None and row["ready"]
-                for row in room.get("occupants", [])
-            )
-            and all(chair.get("ready") is True for chair in occupied)
+            and seats_ready
+        )
+        can_auto_start = (
+            can_start and game is not None and len(occupied) == game.players.max
         )
         return {
             "id": room_id,
@@ -1519,6 +1685,7 @@ class OnlineLink:
             "owned": owned,
             "ready": ready,
             "can_start": can_start,
+            "can_auto_start": can_auto_start,
             "agent_driving": self.agent_driving(room),
             "seated": True,
         }
@@ -2708,7 +2875,7 @@ class OnlineLink:
                     "roster": [
                         person
                         for row in payload["roster"][:512]
-                        if (person := _roster_row(row)) is not None
+                        if (person := _lobby_row(row)) is not None
                     ],
                 }
             if rid is not None:
@@ -2718,18 +2885,30 @@ class OnlineLink:
         elif role.kind == "human" and self._lobby is not None:
             if typ == "presence" and _matches(_UID, payload.get("identity_id")):
                 uid = payload["identity_id"]
-                roster = [
-                    row
-                    for row in self._lobby["roster"]
-                    if isinstance(row, dict) and row.get("identity_id") != uid
-                ]
-                profile = _roster_row(payload.get("profile"))
+                roster = [row for row in self._lobby["roster"] if isinstance(row, dict)]
+                profile = _lobby_row(payload.get("profile"), sibling_activity=payload.get("activity"))
+                index = next(
+                    (
+                        i
+                        for i, row in enumerate(roster)
+                        if row.get("identity_id") == uid
+                    ),
+                    None,
+                )
                 if (
                     payload.get("online") is True
                     and profile is not None
                     and profile["identity_id"] == uid
                 ):
-                    roster.append(profile)
+                    if index is None:
+                        roster.append(profile)
+                    else:
+                        # Update in place so activity set/clear and profile
+                        # edits do not reshuffle the visible roster order.
+                        roster[index] = profile
+                elif index is not None:
+                    # Offline presence removes the entry, same as before.
+                    roster.pop(index)
                 self._lobby["roster"] = roster[-512:]
             elif typ == "lobby.directory":
                 removed, upserts = payload.get("removed"), payload.get("upserts")

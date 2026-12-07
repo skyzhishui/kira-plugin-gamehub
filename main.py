@@ -777,6 +777,8 @@ class GamehubPlugin(BasePlugin):
         try:
             if operation is None:
                 return self._online_web.status(request)
+            if operation == "leaderboard":
+                return await self._online_web.leaderboard(request)
             return await self._online_web.write(request, operation)
         except OnlineError as exc:
             return _online_response(error=exc)
@@ -787,6 +789,10 @@ class GamehubPlugin(BasePlugin):
     @register.api(method="GET", path="/online", auth=True)
     async def api_online_status(self, request: Request):
         return await self._call_online(request)
+
+    @register.api(method="GET", path="/online/leaderboard", auth=True)
+    async def api_online_leaderboard(self, request: Request):
+        return await self._call_online(request, "leaderboard")
 
     @register.api(method="POST", path="/online/login", auth=True)
     async def api_online_login(self, request: Request):

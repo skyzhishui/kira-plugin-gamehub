@@ -170,6 +170,7 @@ def test_kira_registered_online_route_and_tool_sets():
               if r["func"].__module__ == MAIN.__name__ and r["path"].startswith("/online")}
     assert online == {
         ("GET", "/online"): True,
+        ("GET", "/online/leaderboard"): True,
         ("GET", "/online/chat/history"): True,
         ("GET", "/online/chat/media/{kind}/{media_id}"): True,
         **{("POST", f"/online/{op}"): True for op in (
