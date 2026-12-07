@@ -2099,3 +2099,108 @@ async def test_early_reminder_fires_at_the_brink_when_a_run_never_answers(
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await director.stop()
+
+
+async def test_reminder_step_never_lands_on_the_deadline(monkeypatch):
+    """The in-flight step must stay strictly before the deadline.
+
+    With ``deadline - now`` in (0.5, 1.0] the old step clamped the point onto
+    the deadline itself; that wake carries the fallback grace and lands past
+    the deadline, where an online notice is dropped — the reminder is lost.
+    """
+    rooms, _plugin, _recorder, director = _harness_bound(
+        turn_play_timeout_s=30.0, turn_fallback_delay_s=0.02,
+    )
+    rooms.event_hook = None
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+    now = time.monotonic()
+    grant = _remind_grant(room, deadline=now + 0.8, remind_at=now - 0.01, key="k11")
+    director._grants[room.match.id] = grant
+    director.note_llm_request("s")  # a real open run that never answers
+    nudges: list[Any] = []
+    fills: list[Any] = []
+
+    async def fake_nudge(g, _match):
+        nudges.append(g)
+        return True
+
+    async def fake_fill(*_args, **_kwargs):
+        fills.append(grant)
+        return True
+
+    async def fake_search(_match, _seat):
+        return "H9"
+
+    director._nudge = fake_nudge
+    director._fill = fake_fill
+    monkeypatch.setattr(director_module, "search_bot_move", fake_search)
+    task = asyncio.create_task(director._watchdog(grant, room))
+    try:
+        await _wait(lambda: bool(nudges), timeout=2.0)
+        assert grant.nudged is True
+        assert grant.remind_at == 0.0
+        await asyncio.sleep(0.3)
+        assert len(nudges) == 1
+        assert not fills
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await director.stop()
+
+
+async def test_watchdog_never_fills_before_a_deadline_moved_during_the_check(
+    monkeypatch,
+):
+    """A rejection landing during the in-flight check must not trigger a fill.
+
+    ``_wait_deadline`` woke for the old reminder point; while the check yields,
+    ``note_tag_rejected`` re-points the reminder into the future and shortens
+    the deadline. Filling now would take the retry away from the model.
+    """
+    rooms, _plugin, _recorder, director = _harness_bound(
+        turn_play_timeout_s=30.0, turn_text_retry_s=25.0,
+        turn_fallback_delay_s=0.02,
+    )
+    rooms.event_hook = None
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+    now = time.monotonic()
+    grant = _remind_grant(room, deadline=now + 30.0, remind_at=now - 0.01, key="k12")
+    # The reminder is still unspent when the loop wakes for its point...
+    director._grants[room.match.id] = grant
+    nudges: list[Any] = []
+    fills: list[Any] = []
+
+    async def rejecting_in_flight(g):
+        # ...and while the check yields, a rejection re-points the reminder into
+        # the future and the corrective consumes the one reminder.
+        director._shorten_window(g)
+        g.nudged = True
+        return False
+
+    async def fake_nudge(g, _match):
+        nudges.append(g)
+        return True
+
+    async def fake_fill(*_args, **_kwargs):
+        fills.append(grant)
+        return True
+
+    async def fake_search(_match, _seat):
+        return "H9"
+
+    director._turn_in_flight = rejecting_in_flight
+    director._nudge = fake_nudge
+    director._fill = fake_fill
+    monkeypatch.setattr(director_module, "search_bot_move", fake_search)
+    task = asyncio.create_task(director._watchdog(grant, room))
+    try:
+        await asyncio.sleep(0.3)
+        assert not fills, "must not fill before the shortened deadline"
+        assert grant.deadline > time.monotonic(), "the retry window is still open"
+        assert grant.state == "active"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await director.stop()

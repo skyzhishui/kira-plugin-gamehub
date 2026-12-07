@@ -1766,7 +1766,13 @@ class TurnDirector:
                     # in-flight handling below takes over.
                     now = time.monotonic()
                     if grant.deadline - now > 0.5:
-                        grant.remind_at = min(grant.deadline, now + _REMIND_RETRY_S)
+                        # Step forward, but never onto the deadline itself: a
+                        # point equal to the deadline wakes with the fallback
+                        # grace attached and lands past it, where an online
+                        # notice can no longer be delivered.
+                        grant.remind_at = now + min(
+                            _REMIND_RETRY_S, (grant.deadline - now) / 2
+                        )
                         continue
                     # Brink: an open run that never answers (request mark
                     # without a response, valid for ``_LLM_RUN_TTL_S``) would
@@ -1824,6 +1830,13 @@ class TurnDirector:
                         "(%s seat %s)",
                         grant.match_id, grant.seat,
                     )
+                elif time.monotonic() < grant.deadline:
+                    # The window moved while we were checking: a rejection (or
+                    # the F1 corrective) re-pointed the reminder into the future
+                    # and shortened the deadline, so this wake was for the old
+                    # reminder point. Never fill before the deadline — the model
+                    # keeps the retry window it was just given.
+                    continue
                 snap = await room.turn_snapshot(grant.seat)
                 if not self._is_current(grant):
                     return
