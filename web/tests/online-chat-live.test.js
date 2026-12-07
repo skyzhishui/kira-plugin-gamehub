@@ -162,6 +162,22 @@ test("「你」按本机人类身份判定，不按 player 角色：观战发言
   assert.equal(normalizeChatLine({ role: "player", text: "按 uid 认", uid: "u1" }, { mineId: "u1" }).mine, true);
 });
 
+test("系统播报保留 system 角色与原文，并且永远不是「你」", () => {
+  const system = {
+    role: "system", sender: "对局播报", uid: "", mine: true,
+    text: "对局结束 · 五子棋：小林 胜（黑连五）",
+  };
+  const one = normalizeChatLine(system, { mineId: "u1" });
+  assert.equal(one.role, "system");
+  assert.equal(one.mine, false);
+  assert.equal(one.text, system.text, "服务端文案原样保留");
+  const store = createChatStore();
+  store.setHistory([line(1, { ...system, msg_id: mid(1) })]);
+  store.appendLive(line(2, { ...system, msg_id: mid(2) }));
+  assert.deepEqual([store.byId(mid(1)).role, store.byId(mid(1)).mine], ["system", false]);
+  assert.deepEqual([store.byId(mid(2)).role, store.byId(mid(2)).mine], ["system", false]);
+});
+
 test("本机人类观战的历史/实时行都保留 mine；agent 行始终不是「你」", () => {
   const store = createChatStore({ scope: "room" });
   store.setHistory([

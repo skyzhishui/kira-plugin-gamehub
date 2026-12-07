@@ -921,6 +921,7 @@ class OnlineLink:
         policy: EgressPolicy | None = None,
         *,
         on_lobby_chat: Callable | None = None,
+        on_lobby_result: Callable[[dict], object] | None = None,
         on_chat_mirror: Callable[[str, dict], None] | None = None,
         on_chat_media: Callable[[dict], object] | None = None,
         cache_chat_media: Callable[[str, str, str, bytes], None] | None = None,
@@ -945,6 +946,7 @@ class OnlineLink:
         self._storage_error: str | None = None
         self._lobby: dict | None = None
         self._on_lobby_chat = on_lobby_chat
+        self._on_lobby_result = on_lobby_result
         self._on_chat_mirror = on_chat_mirror
         self._on_chat_media = on_chat_media
         self._cache_chat_media = cache_chat_media
@@ -2715,6 +2717,8 @@ class OnlineLink:
                 tracked[0].set_result((typ, {}))
         elif typ == "lobby.chat":
             await self._live_lobby_chat(role, frame, payload)
+        elif typ == "lobby.result":
+            await self._live_lobby_result(role, frame, payload)
         elif role.kind == "human" and self._lobby is not None:
             if typ == "presence" and _matches(_UID, payload.get("identity_id")):
                 uid = payload["identity_id"]
@@ -2939,6 +2943,37 @@ class OnlineLink:
             return  # agent 连接在：由 agent socket 的 handoff 负责，human 不重复落库
         # agent 缺席：远端大厅消息静默落库一条，不触发 AI。
         self._emit_chat_mirror("lobby", payload)
+
+    async def _live_lobby_result(self, role: _Role, frame: dict, payload: dict) -> None:
+        """Mirror one game-result broadcast into the lobby, injecting it once.
+
+        Both sockets can receive the same frame. The live store dedupes by
+        ``msg_id`` and only the agent socket hands it to the host session, so a
+        human-only mirror never produces a second event.
+        """
+        generation, seq = role.lobby_generation, payload.get("seq")
+        if (
+            generation is None
+            or not self.lobby_ingress_live(role.kind, generation)
+            or self._roles.get(role.kind) is not role
+            or type(seq) is not int
+            or not role.lobby_seq < seq < (1 << 63)
+            or frame.get("seq") != seq
+            or frame.get("rid") is not None
+            or frame.get("room") is not None
+            or payload.get("scope") != {"type": "lobby", "id": "lobby"}
+            or payload.get("visibility") != "public"
+            or not valid_chat_event(payload)
+        ):
+            return
+        role.lobby_seq = seq
+        self._store.append("lobby", payload)
+        if role.kind != "agent" or self._on_lobby_result is None:
+            return
+        try:
+            await self._on_lobby_result(payload)
+        except Exception:
+            _LOG.warning("GameHub online lobby result callback failed")
 
     async def _socket_command(
         self,

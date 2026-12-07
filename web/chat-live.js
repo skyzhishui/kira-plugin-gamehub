@@ -19,7 +19,7 @@ export const LIVE_TAIL_MAX = 200;
 export const GAP_RETRY_LIMIT = 3;
 const MEDIA_ID_RE = /^[0-9a-f]{64}$/;
 const MEDIA_KINDS = new Set(["image", "voice"]);
-const ROLES = new Set(["player", "agent", "spectator"]);
+const ROLES = new Set(["player", "agent", "spectator", "system"]);
 const CHAT_MENTION_MAX = 8; // 与后端 MAX_CHAT_MENTIONS 同口径
 
 /** 秒级/毫秒级时间戳统一成毫秒；非法值返回 0。 */
@@ -98,7 +98,8 @@ export function normalizeChatLine(raw, { scope = "lobby", mineId = "" } = {}) {
   const mentions = normalizeChatMentions(raw.mentions);
   // 「你」只属于当前人类玩家本人，不按 player/spectator 角色判定：观战发言也是
   // 这位人类本人；agent 行永远不是「你」（历史投影误标的 mine 也不采信）。
-  const mine = role !== "agent" && (raw.mine === true || (!!mineId && !!uid && uid === mineId));
+  const mine = role !== "agent" && role !== "system"
+    && (raw.mine === true || (!!mineId && !!uid && uid === mineId));
   const localKey = localId || `local|${scope}|${ts}|${uid}|${sender}|${text.slice(0, 24)}`;
   const line = {
     key: msgId ? `msg:${msgId}` : `local:${localKey}`,

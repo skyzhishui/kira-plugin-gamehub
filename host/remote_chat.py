@@ -14,11 +14,13 @@ from .lobby_media import LobbyMediaError, attachment
 from .session import LOBBY_SID, ONLINE_ROOM_GROUP, ONLINE_ROOM_SID, PAGE_USER_ID, ensure_online_room_session
 
 if __package__.count("."):
-    from ..chat_history import AGENT_USER_PREFIX, GH_ONLINE_PREFIX, PLAYER_USER_PREFIX, SPECTATOR_USER_PREFIX
+    from ..chat_history import (AGENT_USER_PREFIX, GH_ONLINE_PREFIX, PLAYER_USER_PREFIX, SPECTATOR_USER_PREFIX,
+                                SYSTEM_USER_ID)
     from ..live_chat import room_store_key
     from ..online import LobbyMediaWrite, OnlineError, _LOBBY_MSG_ID, _RID, _SECRET_TEXT, _UID, _matches, _media_ref
 else:  # Standalone plugin tests.
-    from chat_history import AGENT_USER_PREFIX, GH_ONLINE_PREFIX, PLAYER_USER_PREFIX, SPECTATOR_USER_PREFIX
+    from chat_history import (AGENT_USER_PREFIX, GH_ONLINE_PREFIX, PLAYER_USER_PREFIX, SPECTATOR_USER_PREFIX,
+                              SYSTEM_USER_ID)
     from live_chat import room_store_key
     from online import LobbyMediaWrite, OnlineError, _LOBBY_MSG_ID, _RID, _SECRET_TEXT, _UID, _matches, _media_ref
 
@@ -179,6 +181,9 @@ class OnlineChat:
         self._mirror_pending: set[tuple[str, str]] = set()
         self._mirror_tasks: set[asyncio.Task] = set()
         self._ack_lobby_seen: OrderedDict[tuple[str, str], None] = OrderedDict()
+        # Authority game-result ids already injected, so a reconnect/replay
+        # cannot publish the same broadcast twice.
+        self._result_seen: OrderedDict[str, None] = OrderedDict()
 
     def room_scope(self, room: str, source: str, generation: str | None = None) -> RoomScope | None:
         link = getattr(self._plugin, "online_link", None)
@@ -519,6 +524,41 @@ class OnlineChat:
         if isinstance(media, dict):
             event.message.chain.extend(self._chain(link, "", media, None, "lobby"))
         event.extra[_LOBBY_KEY] = origin
+        await self._plugin.ctx.event_bus.publish(event)
+
+    async def lobby_result(self, payload: dict) -> None:
+        """Publish one authority game-result broadcast as an ordinary lobby line.
+
+        ``payload["text"]`` is the final human-readable sentence, so it is
+        injected verbatim. The line is a normal (non-notice) lobby message with
+        no reply trigger: the host group-chat route decides that.
+        """
+        link = getattr(self._plugin, "online_link", None)
+        if link is None or not self._enabled():
+            return
+        msg_id = payload.get("msg_id")
+        text = payload.get("text")
+        if (not isinstance(msg_id, str) or not _matches(_LOBBY_MSG_ID, msg_id)
+                or payload.get("role") != "system"
+                or not isinstance(text, str) or not text or len(text) > _MAX_TEXT
+                or _SECRET_TEXT.search(text) or not link.safe_chat_text(text)):
+            return
+        if msg_id in self._result_seen:
+            return
+        self._result_seen[msg_id] = None
+        if len(self._result_seen) > _MAX_SEEN:
+            self._result_seen.popitem(last=False)
+        sender = payload.get("sender")
+        display = (sender.get("display") if isinstance(sender, dict)
+                   and isinstance(sender.get("display"), str) else "")
+        from .group_chat import _build_event
+
+        # A stable authority-derived id keeps core archive dedupe effective;
+        # no notice flag and no lobby-origin metadata (this is not a reply
+        # target and must not be fenced as one).
+        event = _build_event(self._plugin, SYSTEM_USER_ID, display or "对局播报", text,
+                             role="system", group_id="lobby",
+                             message_id=GH_ONLINE_PREFIX + msg_id, mentioned=False)
         await self._plugin.ctx.event_bus.publish(event)
 
     def fence_lobby_event(self, event) -> None:
