@@ -74,6 +74,9 @@ DEFAULTS: dict[str, Any] = {
     "page_chat_talk_default": "judge",
     "page_bubble_hold_s": 3.0,
     "online_allow_http": False,
+    # Perceive online game-result broadcasts: off drops lobby.result before it
+    # reaches the live lobby, the host pipeline, or the archive mirror.
+    "online_result_aware_enabled": True,
     # 在线聊天媒体本地缓存（计划 §7.5 初值；可按部署调整）
     "online_media_cache_mb": 256,
     "online_media_cache_days": 7,

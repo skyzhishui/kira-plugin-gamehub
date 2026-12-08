@@ -62,8 +62,8 @@ def _archived_row(sender_id: str, *, sender_name: str = "对局播报", n: int =
     )
 
 
-def _bridge(tmp_path):
-    link = OnlineLink(tmp_path)
+def _bridge(tmp_path, *, lobby_result_enabled=None):
+    link = OnlineLink(tmp_path, lobby_result_enabled=lobby_result_enabled)
     human = _Role("human", HUMAN, socket=SimpleNamespace(closed=False), lobby_generation="human-gen")
     agent = _Role("agent", AGENT, socket=SimpleNamespace(closed=False), lobby_generation="agent-gen")
     for role in (human, agent):
@@ -179,6 +179,56 @@ async def test_human_only_socket_mirrors_without_injecting(tmp_path):
     assert link._on_chat_mirror.call_args.args[0] == "lobby"
     assert link._on_chat_mirror.call_args.args[1]["msg_id"] == _mid(1)
     assert [row["msg_id"] for row in link.live_store().tail("lobby")] == [_mid(1)]
+
+
+@pytest.mark.asyncio
+async def test_result_aware_off_drops_agent_frame_entirely(tmp_path):
+    link, _human, agent = _bridge(tmp_path, lobby_result_enabled=lambda: False)
+    inject = AsyncMock()
+    link._on_lobby_result = inject
+    link._on_chat_mirror = Mock()
+
+    await link._on_frame(agent, _frame(_result(1)), ws=agent.socket)
+
+    inject.assert_not_awaited()
+    link._on_chat_mirror.assert_not_called()
+    assert link.live_store().tail("lobby") == []
+    # The dropped frame must not consume the lobby sequence either.
+    assert agent.lobby_seq == -1
+
+
+@pytest.mark.asyncio
+async def test_result_aware_off_drops_human_frame_without_agent(tmp_path):
+    link, human, _ = _bridge(tmp_path, lobby_result_enabled=lambda: False)
+    link._roles.pop("agent")
+    inject = AsyncMock()
+    link._on_lobby_result = inject
+    link._on_chat_mirror = Mock()
+
+    await link._on_frame(human, _frame(_result(1)), ws=human.socket)
+
+    inject.assert_not_awaited()
+    link._on_chat_mirror.assert_not_called()
+    assert link.live_store().tail("lobby") == []
+    assert human.lobby_seq == -1
+
+
+@pytest.mark.asyncio
+async def test_result_aware_off_does_not_block_lobby_chat(tmp_path):
+    link, _human, agent = _bridge(tmp_path, lobby_result_enabled=lambda: False)
+
+    await link._on_frame(agent, {"type": "lobby.chat", "seq": 1,
+                                 "payload": _chat_payload(1)}, ws=agent.socket)
+
+    assert [row["msg_id"] for row in link.live_store().tail("lobby")] == [_mid(1)]
+
+
+def test_result_aware_defaults_on(tmp_path):
+    from host.settings import DEFAULTS
+
+    assert DEFAULTS["online_result_aware_enabled"] is True
+    link = OnlineLink(tmp_path)
+    assert link._lobby_result_enabled() is True
 
 
 @pytest.mark.asyncio

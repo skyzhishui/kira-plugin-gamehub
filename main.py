@@ -262,6 +262,8 @@ class GamehubPlugin(BasePlugin):
             policy = EgressPolicy.from_env(allow_http=self.settings.online_allow_http)
             link = OnlineLink(Path(self.data_dir), policy, on_lobby_chat=self._online_chat.lobby,
                               on_lobby_result=self._online_chat.lobby_result,
+                              lobby_result_enabled=lambda: getattr(
+                                  self.settings, "online_result_aware_enabled", True),
                               on_chat_mirror=self._online_chat.chat_mirror,
                               on_chat_media=self.queue_online_media,
                               cache_chat_media=self.cache_outbound_online_media)

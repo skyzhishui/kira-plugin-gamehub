@@ -92,7 +92,9 @@ DEFAULT_HISTORY_ROUNDS = 10
 # per consumer (this module treats 0 as unset → 280, tools_turn treats 0 as
 # no truncation — unifying them belongs to the tools lane).
 DEFAULT_MAX_SAY_LEN = 280
-DEFAULT_AI_TIMEOUT_S = 60.0
+# Mirrors the declared default of ``ai_timeout`` in schema.json/settings.py;
+# used only when a hand-edited config leaves the key null or non-numeric.
+DEFAULT_AI_TIMEOUT_S = 20.0
 
 # ``host.llm.NoDefaultModel`` when the host adapter is importable; the message
 # match keeps the same behaviour for a fake/adapter-less host in tests.
@@ -451,9 +453,10 @@ class GameAgent:
         self._prune_inactive_history(room)
         cfg = self._plugin.settings
         started = time.monotonic()
-        # ai_timeout is the only critical config read without a fallback: a
-        # hand-set null/broken value falls back to the default budget instead
-        # of crashing the whole play() entry with a TypeError (P2).
+        # ai_timeout has a fallback: a hand-set null/broken value falls back to
+        # the declared default budget (20s) instead of crashing the whole
+        # play() entry with a TypeError, and it must not silently widen the
+        # decision window either (P2).
         try:
             timeout_s = float(cfg.ai_timeout)
         except (TypeError, ValueError, AttributeError):
