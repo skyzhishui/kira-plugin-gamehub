@@ -152,6 +152,26 @@ async def test_both_sockets_mirror_once_and_only_agent_injects(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("returned", "mirrors"), [(False, 1), (True, 0), (None, 0)])
+async def test_result_mirrors_only_when_the_handoff_reports_not_delivered(tmp_path, returned, mirrors):
+    """Only an explicit False means "in the store but not delivered".
+
+    True (published) and None (a plain callback, or a frame that must stay
+    dropped) must not archive a second time, so neither the old unconditional
+    ``delivered = True`` nor a ``bool(result)`` conversion can pass this.
+    """
+    link, _human, agent = _bridge(tmp_path)
+    link._on_lobby_result = AsyncMock(return_value=returned)
+    link._on_chat_mirror = Mock()
+
+    await link._on_frame(agent, _frame(_result(1)), ws=agent.socket)
+
+    link._on_lobby_result.assert_awaited_once()
+    assert link._on_chat_mirror.call_count == mirrors
+    assert [row["msg_id"] for row in link.live_store().tail("lobby")] == [_mid(1)]
+
+
+@pytest.mark.asyncio
 async def test_replayed_frame_is_not_injected_twice(tmp_path):
     link, _human, agent = _bridge(tmp_path)
     inject = AsyncMock()
