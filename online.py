@@ -922,7 +922,7 @@ class OnlineLink:
         *,
         on_lobby_chat: Callable | None = None,
         on_lobby_result: Callable[[object, str, str, dict], object] | None = None,
-        lobby_result_enabled: Callable[[], bool] | None = None,
+        lobby_result_enabled: bool | None = None,
         on_chat_mirror: Callable[[str, dict], None] | None = None,
         on_chat_media: Callable[[dict], object] | None = None,
         cache_chat_media: Callable[[str, str, str, bytes], None] | None = None,
@@ -948,13 +948,10 @@ class OnlineLink:
         self._lobby: dict | None = None
         self._on_lobby_chat = on_lobby_chat
         self._on_lobby_result = on_lobby_result
-        # Hot accessor: the host passes a lambda over the live plugin settings,
-        # so toggling the switch takes effect for the next frame without a
-        # reconnect. Absent accessor (standalone/tests) defaults to aware.
+        # The host rebuilds the link on a config save, so a single build-time
+        # read suffices; a non-bool value must fail open (aware), never crash.
         self._lobby_result_enabled = (
-            lobby_result_enabled if lobby_result_enabled is not None
-            else lambda: True
-        )
+            lobby_result_enabled if type(lobby_result_enabled) is bool else True)
         self._on_chat_mirror = on_chat_mirror
         self._on_chat_media = on_chat_media
         self._cache_chat_media = cache_chat_media
@@ -2963,7 +2960,7 @@ class OnlineLink:
         # Full silence when the operator turned result perception off: drop the
         # frame before it reaches the store, the host pipeline, the silent
         # mirror, or the lobby sequence/dedupe state.
-        if not self._lobby_result_enabled():
+        if not self._lobby_result_enabled:
             _LOG.debug("GameHub online lobby result dropped: perception disabled")
             return
         generation, seq = role.lobby_generation, payload.get("seq")

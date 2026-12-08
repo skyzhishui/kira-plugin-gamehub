@@ -107,6 +107,17 @@ DEFAULTS: dict[str, Any] = {
 }
 
 
+def coerce_bool(value: Any, default: bool = True) -> bool:
+    """Strict boolean read: only an explicit off value disables the feature."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value == 0:
+        return False
+    if str(value).strip().lower() in ("false", "0", "no", "off"):
+        return False
+    return default
+
+
 class Settings:
     """Attribute-style view over the flattened plugin config."""
 
