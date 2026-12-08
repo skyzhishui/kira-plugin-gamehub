@@ -77,12 +77,15 @@ import {
   waitingReadiness,
 } from "./shared/online-core.js?v=k47";
 import { createArmConfirm, createOnlineLinkControl } from "./online-link-control.js?v=k10";
+// 页面私有的大厅扩展：名册观战入口 + 排行榜（服务端形状只在各自模块里归一）。
+import { rosterActivityButton, withRosterActivity } from "./online-roster-activity.js?v=k1";
+import { createLeaderboard } from "./online-leaderboard.js?v=k1";
 import {
   ackMsgId,
   chatSocketUrl,
   createChatLink,
   createChatStore,
-} from "./chat-live.js?v=k5";
+} from "./chat-live.js?v=k6";
 
 const $ = (id) => document.getElementById(id);
 
@@ -185,6 +188,7 @@ const ONLINE = {
   profilesKey: "",
   agentRoomKey: "",
   hallView: "",      // 当前渲染的视图种类："lobby" / "room:<id>" / "watch:<id>"（只在切换时清缓存）
+  hubScroll: 0,      // 放大群聊锁页面时 .hub 的 scrollTop（还原后接回原位）
   moveRoom: "",      // 走子记录属于哪间房
   moveRows: [],      // normalizeMoves 累积（分页按 seq 去重升序）
   moveLog: [],       // movesToLog 结果（本地 renderLog 直接吃）
@@ -240,6 +244,10 @@ let linkControl = null;
  * renderOnline() repaint can rebuild the armed label; the helper only owns the
  * timer and the transition. */
 let forgetConfirm = null;
+
+/* 排行榜对话框：只读服务端表格。控制器在 initOnlineHub 里建一次（模块求值阶段
+ * 不碰 DOM），轮询只把「是否已连接」转给它。 */
+let leaderboard = null;
 
 /* ---------------- 状态与文案 ---------------- */
 
@@ -374,8 +382,14 @@ function authorityRestarted(prev, next) {
   return Number.isInteger(next.seq) && Number.isInteger(prev.seq) && next.seq > prev.seq;
 }
 
+/** KiraAI-side `/online` normalization: the shared contract first (it drops
+ *  unknown profile keys), then re-attach the page-private roster activity. */
+function normalizeOnline(raw) {
+  return withRosterActivity(normalizeOnlineState(raw), raw);
+}
+
 /** 只在接受快照之后更新占席状态；旧后端未返回字段，不代表没有占席。 */
-function adoptOnline(raw, next = normalizeOnlineState(raw)) {
+function adoptOnline(raw, next = normalizeOnline(raw)) {
   const prev = ONLINE.data;
   const oldUid = prev?.profiles?.human?.identity_id;
   const newUid = next.profiles?.human?.identity_id;
@@ -416,7 +430,7 @@ async function loadOnline({ quiet = false, automatic = false } = {}) {
     if (reqSeq < onlineLastCmdSeq) return ONLINE.data;
     resetOnlineRetry();
     if (automatic && (!onlinePageAvailable() || ONLINE.busy || onlineDraftBlocksPoll())) return ONLINE.data;
-    const next = normalizeOnlineState(data);
+    const next = normalizeOnline(data);
     const frame = next && next.room
       ? { roomId: next.room.id, version: next.room.version, seq: next.room.seq }
       : null;
@@ -929,8 +943,19 @@ function quoteBlockNode(quote, quoted, { selector = "", collisions = null } = {}
   return block;
 }
 
+/** 系统播报行：居中纯文本，无头像/昵称/角色章/菜单，也不参与连写。 */
+function systemLobbyLine(line, isNew) {
+  const row = el("div", `online-line lobby-line is-system${isNew ? " is-new" : ""}`);
+  row.dataset.msgId = line.msgId || "";
+  row.dataset.kind = "system";
+  // 服务端已产出最终文案，原样展示，不在客户端重建结果。
+  row.appendChild(el("div", "line-system-text", line.text || ""));
+  return row;
+}
+
 /** 一条大厅消息行。`interactive` 才挂右键/长按/键盘菜单（引用）。 */
 function lobbyLine(line, { people, interactive, isNew, store }) {
+  if (line.role === "system") return systemLobbyLine(line, isNew);
   const collisions = sharedDisplayNames(people);
   const isAgent = line.role === "agent";
   const row = el("div", `online-line lobby-line${isAgent ? " is-agent" : ""}${isNew ? " is-new" : ""}`);
@@ -1042,6 +1067,11 @@ function ensureLobbyChatView() {
     mentionBar: null,
     input: null,
     send: null,
+    count: null,
+    link: null,
+    linkText: null,
+    linkState: "",
+    hint: null,
   };
   view.col = buildLobbyChatColumn(view);
   ONLINE.lobbyChat = view;
@@ -1049,17 +1079,65 @@ function ensureLobbyChatView() {
   return view;
 }
 
-function buildLobbyChatColumn(view) {
-  const col = el("section", "hall-block chat lobby-chat");
-  col.setAttribute("aria-label", "大厅聊天");
-  const head = blockHead("大厅聊天", null, "长按或右键可引用");
+/** Header hint: expanded adds how to collapse; narrow screens drop it via CSS.
+ *  Touch devices have no Esc, so the keyboard half stays off there. */
+const LOBBY_CHAT_HINT = {
+  compact: "长按或右键可引用",
+  expanded: "长按或右键可引用 · Esc 还原",
+  expandedTouch: "长按或右键可引用",
+};
+
+/** Chat link state -> header pill (copy and colour follow the link state). */
+const LOBBY_CHAT_LINK_COPY = {
+  "": ["connecting", "准备中"],
+  loading: ["connecting", "同步中"],
+  connecting: ["connecting", "连接中"],
+  live: ["live", "已连接"],
+  gap: ["warn", "补齐中"],
+  retrying: ["warn", "重连中"],
+  error: ["warn", "连接出错"],
+};
+
+function buildLobbyChatHead(view) {
+  const head = el("header", "block-head lobby-chat-head");
+  const title = el("h3", null, "大厅聊天");
+  title.id = "lobby-chat-title";
+  head.appendChild(title);
+
+  // Count and link state only show when expanded; the small card head has no room.
+  const count = el("span", "chip block-count lobby-chat-count");
+  count.id = "lobby-chat-count";
+  head.appendChild(count);
+  view.count = count;
+
+  const link = el("span", "lobby-chat-link");
+  link.id = "lobby-chat-link";
+  link.dataset.state = "connecting";
+  link.appendChild(el("i", "lobby-chat-link-dot"));
+  const linkText = el("span", "lobby-chat-link-text", "连接中");
+  link.appendChild(linkText);
+  head.appendChild(link);
+  view.link = link;
+  view.linkText = linkText;
+
+  const hint = el("span", "block-hint", LOBBY_CHAT_HINT.compact);
+  head.appendChild(hint);
+  view.hint = hint;
+
   const expand = el("button", "chat-expand");
   expand.type = "button";
   expand.id = "lobby-chat-expand";
   expand.setAttribute("aria-controls", "lobby-chat");
+  expand.setAttribute("aria-keyshortcuts", "Escape");
   expand.addEventListener("click", toggleLobbyChatSheet);
   head.appendChild(expand);
-  col.appendChild(head);
+  return head;
+}
+
+function buildLobbyChatColumn(view) {
+  const col = el("section", "hall-block chat lobby-chat");
+  col.setAttribute("aria-label", "大厅聊天");
+  col.appendChild(buildLobbyChatHead(view));
 
   const status = el("p", "chat-status hidden");
   status.id = "lobby-chat-status";
@@ -1161,6 +1239,12 @@ function syncLobbyChatComposer(view = ONLINE.lobbyChat) {
   const disabled = !ONLINE.data || !ONLINE.data.writable;
   view.input.disabled = disabled;
   view.send.disabled = disabled;
+  // At 320–360px the full hint would clip; keep the useful half (@ mentions).
+  const tight = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 360px)").matches;
+  const placeholder = disabled
+    ? (tight ? "只读大厅：不能发言" : "只读大厅：现在只能看，不能发言")
+    : (tight ? "说一句，@ 可提到在线的人" : "在大厅说一句，输入 @ 可提到在线玩家");
+  if (view.input.placeholder !== placeholder) view.input.placeholder = placeholder;
   if (document.activeElement !== view.input) view.input.value = ONLINE.lobbyDraft || "";
 
   view.replyBar.textContent = "";
@@ -1204,7 +1288,13 @@ function syncLobbyChatComposer(view = ONLINE.lobbyChat) {
 }
 
 function setLobbyChatStatus(view, state) {
-  if (!view || !view.status) return;
+  if (!view) return;
+  // The pill always renders; the long status line below only appears on problems
+  // (and is what screen readers announce).
+  view.linkState = String(state || "");
+  syncLobbyChatLink(view);
+  syncLobbyChatEmpty(view);
+  if (!view.status) return;
   const text = state === "loading" ? "正在同步大厅聊天…"
     : state === "connecting" ? "正在连接聊天…"
       : state === "retrying" ? "聊天连接断开，正在重连…"
@@ -1212,6 +1302,70 @@ function setLobbyChatStatus(view, state) {
           : "";
   view.status.textContent = text;
   view.status.classList.toggle("hidden", !text);
+}
+
+/** Header pill copy: connected / reconnecting / syncing; colour comes from data-state. */
+function syncLobbyChatLink(view = ONLINE.lobbyChat) {
+  if (!view || !view.link) return;
+  const [tone, text] = LOBBY_CHAT_LINK_COPY[view.linkState || ""] || LOBBY_CHAT_LINK_COPY[""];
+  if (view.link.dataset.state !== tone) view.link.dataset.state = tone;
+  if (view.linkText && view.linkText.textContent !== text) view.linkText.textContent = text;
+  // The long status line is visually hidden when expanded; the pill title carries it.
+  const detail = view.status && !view.status.classList.contains("hidden") ? view.status.textContent : "";
+  const title = detail || `聊天${text}`;
+  if (view.link.title !== title) view.link.title = title;
+}
+
+/** Header count: lobby roster length only (same source as the hall header). */
+function syncLobbyChatHead(view = ONLINE.lobbyChat) {
+  if (!view) return;
+  const roster = (ONLINE.data && ONLINE.data.lobby && ONLINE.data.lobby.roster) || [];
+  if (view.count) {
+    const text = roster.length ? `${roster.length} 人在线` : "暂无人在线";
+    if (view.count.textContent !== text) view.count.textContent = text;
+  }
+  syncLobbyChatLink(view);
+}
+
+/* Expanded is modal: the page must not scroll behind the backdrop. We lock .hub
+ * (the page's own scroller) and compensate the lost scrollbar width with
+ * --chat-lock-gap so locking/unlocking never shifts the page sideways. Changing
+ * overflow clamps the current scrollTop to 0, so remember it in ONLINE.hubScroll
+ * and put it back on unlock — closing the panel must not bounce to the top. */
+function setLobbyChatScrollLock(on) {
+  const body = typeof document !== "undefined" ? document.body : null;
+  if (!body || !body.classList) return;
+  const scroller = document.querySelector(".hub");
+  // Some test doubles model style as a plain object: only use a real CSSStyleDeclaration.
+  const style = body.style && typeof body.style.setProperty === "function" ? body.style : null;
+  if (on) {
+    // Polling re-applies this every few seconds: once locked, nothing else to do
+    // (and no extra layout reads in the middle of a render).
+    if (body.classList.contains("chat-expanded")) return;
+    ONLINE.hubScroll = scroller ? scroller.scrollTop || 0 : 0;
+    // The page scroller is .hub, so its own scrollbar is the width we lose.
+    const raw = scroller ? scroller.offsetWidth - scroller.clientWidth : 0;
+    const gap = Number.isFinite(raw) ? Math.max(0, Math.round(raw)) : 0;
+    const prev = style ? style.getPropertyValue("--chat-lock-gap") : "";
+    const next = gap > 0 ? `${gap}px` : "";
+    // Polling re-applies this every few seconds; only touch style when it changes.
+    if (style && prev !== next) {
+      if (next) style.setProperty("--chat-lock-gap", next);
+      else style.removeProperty("--chat-lock-gap");
+    }
+    body.classList.add("chat-expanded");
+    return;
+  }
+  const restore = ONLINE.hubScroll;
+  ONLINE.hubScroll = 0;
+  body.classList.remove("chat-expanded");
+  if (style) style.removeProperty("--chat-lock-gap");
+  // Still hidden within this frame, so writing scrollTop would clamp to 0;
+  // restore on the next frame instead.
+  if (scroller && restore) {
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => { scroller.scrollTop = restore; });
+    else scroller.scrollTop = restore;
+  }
 }
 
 function setLobbyChatGap(view, info) {
@@ -1272,8 +1426,35 @@ function restartLobbyChat() {
   startLobbyChatLink();
 }
 
-function emptyLobbyChatNode() {
-  return el("p", "online-empty", LOBBY_EMPTY_TEXT);
+/** Empty state copy per link state: an empty list while still syncing is not the
+ *  same thing as "nobody has said anything", and saying so would be a lie. */
+const LOBBY_EMPTY_COPY = {
+  loading: ["正在同步大厅聊天…", "历史消息接上之后就会出现在这里。"],
+  connecting: ["正在连接聊天…", "连上之后就能看到大厅消息。"],
+  gap: ["正在补齐大厅聊天…", "中间漏掉的消息正在补，已经收到的会保留。"],
+  retrying: ["聊天连接断开，正在重连…", "已经收到的消息会保留，恢复后继续补齐。"],
+  error: ["聊天连接出错，正在重试…", "已经收到的消息会保留，稍后会自动恢复。"],
+  empty: [LOBBY_EMPTY_TEXT, "输入 @ 可以叫上在线的人；长按或右键消息可以引用。"],
+};
+
+function emptyLobbyChatNode(copy = LOBBY_EMPTY_COPY.empty) {
+  const box = el("div", "online-empty lobby-empty");
+  const mark = el("span", "lobby-empty-mark");
+  mark.setAttribute("aria-hidden", "true");
+  box.appendChild(mark);
+  box.appendChild(el("p", "lobby-empty-title", copy[0]));
+  box.appendChild(el("p", "lobby-empty-note", copy[1]));
+  return box;
+}
+
+/** Refresh an empty placeholder in place (loading -> empty, error -> empty). */
+function syncLobbyChatEmpty(view) {
+  if (!view || !view.empty || !view.empty.isConnected) return;
+  const copy = LOBBY_EMPTY_COPY[view.linkState] || LOBBY_EMPTY_COPY.empty;
+  const title = view.empty.querySelector(".lobby-empty-title");
+  const note = view.empty.querySelector(".lobby-empty-note");
+  if (title && title.textContent !== copy[0]) title.textContent = copy[0];
+  if (note && note.textContent !== copy[1]) note.textContent = copy[1];
 }
 
 function renderLobbyChatHistory(view) {
@@ -1284,7 +1465,7 @@ function renderLobbyChatHistory(view) {
   view.dayKey = "";
   const lines = view.store.lines();
   for (const line of lines) appendLobbyChatLine(view, line, { fresh: false });
-  view.empty = lines.length ? null : emptyLobbyChatNode();
+  view.empty = lines.length ? null : emptyLobbyChatNode(LOBBY_EMPTY_COPY[view.linkState] || LOBBY_EMPTY_COPY.empty);
   if (view.empty) scroller.appendChild(view.empty);
   // 首载按阅读锚点落位：贴底读最新，向上翻着保持原位。
   scroller.scrollTop = ONLINE.lobbyScroll.atBottom ? scroller.scrollHeight : ONLINE.lobbyScroll.top;
@@ -1319,8 +1500,8 @@ function appendLobbyChatLine(view, line, { fresh = false, before = null } = {}) 
       scroller.appendChild(marker);
     }
   }
-  const grouped = atEnd && !line.pending && view.last && view.last.uid === line.uid && line.uid
-    && line.ts && view.last.ts && Math.abs(line.ts - view.last.ts) <= CHAT_GROUP_WINDOW_MS;
+  const grouped = atEnd && !line.pending && line.role !== "system" && view.last && view.last.uid === line.uid
+    && line.uid && line.ts && view.last.ts && Math.abs(line.ts - view.last.ts) <= CHAT_GROUP_WINDOW_MS;
   const row = lobbyLine(line, { people: lobbyPeople(), interactive: true, isNew: fresh, store: view.store });
   if (grouped) row.classList.add("is-grouped");
   if (before) scroller.insertBefore(row, before);
@@ -1395,23 +1576,30 @@ function updateChatJump() {
   if (text && text.textContent !== label) text.textContent = label;
 }
 
-/* ---------------- 大厅群聊放大（窄屏整屏 / 桌面居中面板） ----------------
+/* ---------------- Lobby chat expanded (desktop stage / tablet + phone sheet) ----------------
  *
  * 复用对局页聊天窗那套「一个按钮切面板状态类」的做法，不另开弹层：
  * 面板还是同一个 DOM（#lobby-chat 不搬家），所以轮询重建后只要把状态类写回去，
  * 阅读位置和草稿就仍由 captureLobbyScroll / ONLINE.lobbyDraft 接住。
  * 状态只存在内存里（本页禁止写 storage），换服/登出随 resetOnlineChatState 归零。
  *
- * 几何交给 CSS：桌面是居中的 min(760px, 92vw) × min(680px, 86vh) 面板；
- * 窄屏是整屏 sheet，高度得跟视觉视口走（软键盘弹出时输入框仍在屏幕内），
- * 所以只有窄屏才由 JS 写 --chat-sheet-h/-top，桌面绝不写死高度。
+ * Geometry lives in CSS: desktop scales with the viewport (1280≈864 -> 1920≈1172 ->
+ * 2560≈1479, capped at 1680) at 84vh height. <=1024px becomes a sheet whose height
+ * follows the visual viewport, so only sheet mode writes --chat-sheet-h/-top and
+ * desktop never hard-codes a height.
  */
-const LOBBY_CHAT_SHEET_MQ = "(max-width: 720px)";
+const LOBBY_CHAT_SHEET_MQ = "(max-width: 1024px)";
 const LOBBY_CHAT_BACKDROP_CLASS = "lobby-chat-backdrop";
 
-/** 面板此刻是不是窄屏整屏口径（决定要不要 JS 量高度、开面板后焦点落哪）。 */
+/** 面板此刻是不是 sheet 口径（决定要不要 JS 量高度、开面板后焦点落哪）。 */
 function lobbyChatSheetNarrow() {
   return typeof window.matchMedia === "function" && window.matchMedia(LOBBY_CHAT_SHEET_MQ).matches;
+}
+
+/** Touch device: do not autofocus the composer, the soft keyboard would cover it. */
+function lobbyChatTouchFirst() {
+  return typeof window.matchMedia === "function"
+    && window.matchMedia("(pointer: coarse)").matches;
 }
 
 /** 当前是否真的处于「放大」：面板还在、且没被 tab 藏起来。宽窄屏都算，
@@ -1433,8 +1621,12 @@ function syncLobbyChatSheetSize() {
     col.style.removeProperty("--chat-sheet-top");
     return;
   }
-  col.style.setProperty("--chat-sheet-h", `${Math.round(vv.height)}px`);
-  col.style.setProperty("--chat-sheet-top", `${Math.round(vv.offsetTop)}px`);
+  // Only write when the numbers actually changed: polling re-applies this several
+  // times a second while resizing, and identical writes still dirty style.
+  const h = `${Math.round(vv.height)}px`;
+  const top = `${Math.round(vv.offsetTop)}px`;
+  if (col.style.getPropertyValue("--chat-sheet-h") !== h) col.style.setProperty("--chat-sheet-h", h);
+  if (col.style.getPropertyValue("--chat-sheet-top") !== top) col.style.setProperty("--chat-sheet-top", top);
 }
 
 /* 遮罩：放大时才存在的一个节点，点它等于「还原」。点面板正文不能关面板。
@@ -1481,25 +1673,40 @@ function ensureLobbyChatBackdrop() {
  *  每次大厅重绘后都要跑一次（重绘出来的节点是新的）。 */
 function applyLobbyChatSheet() {
   const on = lobbyChatSheetOn();
-  if (ONLINE.chatExpanded && !on) ONLINE.chatExpanded = false; // 离开大厅标签/房间接管时收回
+  if (ONLINE.chatExpanded && !on) ONLINE.chatExpanded = false; // leave tab / room takeover collapses
+  // Lock before the panel becomes fixed: fixed takes it out of flow, .hub gets
+  // shorter and the browser clamps scrollTop to 0, so read it first. Unlock only
+  // after the class is removed.
+  if (on) setLobbyChatScrollLock(true);
   const col = document.querySelector("#online-lobby .lobby-chat");
   if (col) {
     col.classList.toggle("is-expanded", on);
-    // 放大态视觉上就是模态：读屏按对话框播报（名字用原有 aria-label），Tab 由
+    // 放大态视觉上就是模态：读屏按对话框播报（可见标题同时是对话框名字），Tab 由
     // 列上的 keydown 围栏，背景不会被 Tab 进去按 Enter。
     if (on) {
       col.setAttribute("role", "dialog");
       col.setAttribute("aria-modal", "true");
+      // The visible title is the dialog's name too, so screen readers announce the
+      // same words sighted users see (aria-label stays as the compact fallback).
+      col.setAttribute("aria-labelledby", "lobby-chat-title");
     } else {
       col.removeAttribute("role");
       col.removeAttribute("aria-modal");
+      col.removeAttribute("aria-labelledby");
     }
   }
+  const view = ONLINE.lobbyChat;
+  const hintText = on
+    ? (lobbyChatTouchFirst() ? LOBBY_CHAT_HINT.expandedTouch : LOBBY_CHAT_HINT.expanded)
+    : LOBBY_CHAT_HINT.compact;
+  if (view && view.hint && view.hint.textContent !== hintText) view.hint.textContent = hintText;
+  syncLobbyChatHead(view);
+  if (!on) setLobbyChatScrollLock(false);
   const btn = document.querySelector("#lobby-chat-expand");
   if (btn) {
     const label = on ? "还原聊天窗口" : "放大聊天窗口";
     btn.textContent = on ? "还原" : "放大";
-    btn.title = label;
+    btn.title = on ? `${label}（Esc）` : label;
     btn.setAttribute("aria-label", label);
     btn.setAttribute("aria-expanded", String(on));
   }
@@ -1509,7 +1716,7 @@ function applyLobbyChatSheet() {
 }
 
 /** 打开后把焦点送进输入框 —— 放大本来就是为了说话。
- *  窄屏整屏时不抢焦点：一按就弹软键盘会盖掉半屏，那里保持按钮焦点更顺手。 */
+ *  sheet 口径或触屏不抢焦点：一按就弹软键盘会盖掉半屏，那里保持按钮焦点更顺手。 */
 function focusLobbyChatComposer() {
   const input = document.querySelector("#online-lobby .lobby-chat .compose-input");
   if (!input || input.disabled) return false;
@@ -1529,7 +1736,8 @@ function openLobbyChatSheet() {
   const box = document.querySelector("#online-lobby #lobby-chat");
   if (box && ONLINE.lobbyScroll.atBottom) box.scrollTop = box.scrollHeight;
   if (!ONLINE.chatExpanded) return; // 面板已经不在了（切走/被房间接管）
-  if (lobbyChatSheetNarrow() || !focusLobbyChatComposer()) focusLobbyChatButton();
+  const pointerFine = !lobbyChatSheetNarrow() && !lobbyChatTouchFirst();
+  if (!pointerFine || !focusLobbyChatComposer()) focusLobbyChatButton();
 }
 
 /** 还原：Esc、点遮罩、再点按钮都走这里，焦点还回按钮。 */
@@ -2122,6 +2330,8 @@ function lobbyBlocksKey(roster, rooms) {
   return JSON.stringify([
     roster.map((person) => [
       person.identity_id, person.kind, person.display, person.avatar_url, person.client_family,
+      // The roster watch button must appear/disappear/relabel with the room it points at.
+      person.activity ? [person.activity.room_id, person.activity.kind, person.activity.status] : null,
     ]),
     rooms.map((card) => [
       card.id, card.title, card.kind, card.status, card.visibility,
@@ -2181,27 +2391,52 @@ function rosterBlock(roster) {
   return sec;
 }
 
+/** 本机 AI 是否正坐在这间房里（等待/进行中/准备中）。 */
+function ownAgentSeatRoom(roomId) {
+  const agent = ONLINE.data && ONLINE.data.agentRoom;
+  if (!agent || agent.id !== roomId) return null;
+  return ["waiting", "playing", "starting"].includes(agent.status) ? agent : null;
+}
+
 function rosterRow(person) {
   const row = el("div", "roster-row");
   row.dataset.uid = person.identity_id || "";
   row.dataset.kind = person.kind || "human";
-  row.tabIndex = 0;
-  row.setAttribute("role", "button");
-  row.setAttribute("aria-label", `提到 ${person.display}`);
   if (ONLINE.selectedUid === person.identity_id) row.classList.add("is-selected");
-  row.appendChild(avatarNode(person, { you: isLocalHuman(person) }));
+
+  // Mentioning stays the row's main action, on a real button: the watch status
+  // must not be nested inside another interactive control, or keyboard/screen
+  // readers would merge the two actions.
+  const main = el("button", "roster-main");
+  main.type = "button";
+  main.setAttribute("aria-label", `提到 ${person.display}`);
+  main.appendChild(avatarNode(person, { you: isLocalHuman(person) }));
   const who = el("div", "roster-who");
   who.appendChild(personNameRow(person));
   const sub = [];
   if (person.client_family) sub.push(person.client_family);
   if (sub.length) who.appendChild(el("span", null, sub.join(" · ")));
-  row.appendChild(who);
-  row.appendChild(el("span", "online-role", profileLabel(person.kind)));
+  main.appendChild(who);
   const mention = () => mentionFromRoster(person);
-  row.addEventListener("click", () => { ONLINE.selectedUid = person.identity_id; mention(); });
-  row.addEventListener("keydown", (e) => {
-    if (e.key !== "Enter" && e.key !== " ") return;
-    e.preventDefault();
+  main.addEventListener("click", () => { ONLINE.selectedUid = person.identity_id; mention(); });
+
+  row.appendChild(main);
+  const tail = el("div", "roster-tail");
+  // 观战入口只复用既有 spectateRoom(roomId)：没有第二条订阅/错误/退出流程。
+  const activity = rosterActivityButton(person, {
+    online: ONLINE,
+    capability,
+    ownAgentRoom: ownAgentSeatRoom,
+    gameName: (kind) => GAME_NAMES[kind],
+    onWatch: (roomId) => spectateRoom(roomId),
+  });
+  if (activity) tail.appendChild(activity);
+  tail.appendChild(el("span", "online-role", profileLabel(person.kind)));
+  row.appendChild(tail);
+  // Row padding and the role chip still mention like before; the real buttons
+  // each handle their own action.
+  row.addEventListener("click", (event) => {
+    if (event.target.closest && event.target.closest(".roster-main, .roster-activity")) return;
     ONLINE.selectedUid = person.identity_id;
     mention();
   });
@@ -2413,9 +2648,9 @@ function syncOnlineTab() {
 }
 
 function initHubTabs() {
-  const tablist = document.querySelector(".hub-tabs");
+  const tablist = document.querySelector(".hub-tablist");
   if (!tablist) return;
-  const tabs = Array.from(tablist.querySelectorAll(".hub-tab"));
+  const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
   for (const tab of tabs) {
     tab.addEventListener("click", () => showHubTab(tab.id === HUB_TABS.online ? "online" : "local"));
     tab.addEventListener("keydown", (e) => {
@@ -2608,6 +2843,9 @@ function renderHall() {
   // 断线只是暂时看不到权威帧：保留已挂好的棋盘/房间壳，回来时不再重复 mount。
   if (!data || !data.connected) {
     hall.classList.add("hidden");
+    // 整块大厅藏起来时面板也看不见了：放大态与滚动锁要一起收，否则页面会
+    // 停在一个用户既看不到、又退不出的滚动锁里。
+    closeLobbyChatSheet();
     ONLINE.hallView = "";
     // 聊天链接连的是本机插件，不随大厅服务器的 connected 状态停：断线期间
     // 它自己退避重试，回来时不必等下一帧重建才恢复。
@@ -2616,6 +2854,7 @@ function renderHall() {
   }
   if (!lobby && !shown) {
     hall.classList.add("hidden");
+    closeLobbyChatSheet();
     removeRoomShell();
     stopLobbyChatLink();
     teardownRoomChat();
@@ -4614,7 +4853,7 @@ async function inviteOnlineAgent(room) {
   try {
     const data = await hostApi("/online/agent/join", { method: "POST", body: {} });
     if (data && typeof data === "object" && ["configured", "connected", "lobby", "profiles", "room"].some((k) => k in data)) {
-      ONLINE.data = normalizeOnlineState(data);
+      ONLINE.data = normalizeOnline(data);
       ONLINE.state = resolveState(ONLINE.data, "ok");
     }
     ONLINE.agentInvited = room.id;
@@ -4910,6 +5149,7 @@ function renderOnline() {
   }
 
   syncHallActions();
+  if (leaderboard) leaderboard.syncConnection(!!(data && data.connected));
   // 切到「本地棋桌」时整页在线面板是隐藏的：这时的轮询不重画大厅/档案，
   // 否则阅读位置会被量成 0、未读也被误标已读。回到在线 tab 会补一次渲染。
   const panel = $("panel-online");
@@ -5204,6 +5444,13 @@ export function initOnlineHub() {
 
   initHubTabs();
   initRoomDialogs();
+  leaderboard = createLeaderboard({
+    online: ONLINE,
+    api,
+    errorText: onlineErrorText,
+    showHubTab,
+  });
+  leaderboard.init();
   $("online-form").addEventListener("submit", submitOnlineLogin);
   $("online-forget").addEventListener("click", onForgetClick);
   $("online-refresh").addEventListener("click", () => loadOnline({ quiet: true }));

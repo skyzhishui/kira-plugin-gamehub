@@ -67,6 +67,11 @@
         "type": "boolean", "name": "Allow Public HTTP", "default": false,
         "hint": "Allow explicit http:// addresses for public or LAN GameHub servers (literal IPs such as 192.168.1.5 or 127.0.0.1; hostnames resolving to private ranges stay blocked). Credentials are sent in cleartext; prefer HTTPS. You can also turn this on from the online-lobby login card, which takes effect immediately; changing it here requires a plugin reload.",
         "locales": {"zh": {"name": "允许公网 HTTP", "hint": "允许使用明确以 http:// 开头的公网或局域网 GameHub 服务地址（可直接填 10.x / 192.168.x / 127.0.0.1 等字面量地址；域名解析到私网仍会被拒绝）。凭据将以明文传输，建议优先使用 HTTPS。也可以直接在在线大厅登录卡勾选「允许明文 HTTP」，立即生效；在这里修改需重载插件。"}}
+      },
+      "online_result_aware_enabled": {
+        "type": "boolean", "name": "Perceive Game Results", "default": true,
+        "hint": "When on (default), a finished online match immediately posts its result line to the lobby, and the AI can see and react to it. Turn off to ignore online game results completely: nothing is shown in the lobby chat, archived to history, or passed to the AI. Local (offline) matches are unaffected. Takes effect after the plugin reloads; saving this form reloads the plugin automatically.",
+        "locales": {"zh": {"name": "感知对局结果", "hint": "开启（默认）时，在线对局结束后会立即在大厅播报结果，AI 也能看到并回应。关闭后完全忽略在线对局结果：大厅聊天不显示、不写入历史、也不传给 AI。本地（离线）对局不受影响。保存本表单后宿主会自动重载插件，重载后生效。"}}
       }
     }
   },

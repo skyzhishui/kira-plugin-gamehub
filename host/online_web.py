@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 from fastapi import Request
@@ -10,7 +11,16 @@ from fastapi.responses import JSONResponse
 from starlette.requests import ClientDisconnect
 
 from ..online import _LOG as logger
-from ..online import OnlineError, _decode, _resign_payload, secure_store
+from ..online import (
+    LEADERBOARD_KINDS,
+    LEADERBOARD_LIMIT_DEFAULT,
+    LEADERBOARD_LIMIT_MAX,
+    LEADERBOARD_OFFSET_MAX,
+    OnlineError,
+    _decode,
+    _resign_payload,
+    secure_store,
+)
 
 _BODY_LIMIT = 20 * 1024
 _ERROR_TEXT = {
@@ -79,6 +89,39 @@ async def _body(request: Request) -> dict:
         raise OnlineError("invalid_request") from None
 
 
+def _leaderboard_query(request: Request) -> tuple[str, int, int]:
+    """Bound the browser query before it reaches the authority."""
+    query = request.query_params
+    if query.keys() - {"kind", "limit", "offset"}:
+        raise OnlineError("invalid_request")
+    for name in ("kind", "limit", "offset"):
+        if len(query.getlist(name)) > 1:
+            raise OnlineError("invalid_request")
+
+    kind = query.get("kind", "all")
+    if kind not in LEADERBOARD_KINDS:
+        raise OnlineError("invalid_request")
+
+    def number(name: str, default: int, minimum: int, maximum: int) -> int:
+        raw = query.get(name)
+        if raw is None:
+            return default
+        # Bound digits before int(): a huge numeric string would raise ValueError
+        # under CPython's int-string conversion limit and become a 500.
+        if not re.fullmatch(r"[0-9]{1,20}", raw):
+            raise OnlineError("invalid_request")
+        value = int(raw)
+        if not minimum <= value <= maximum:
+            raise OnlineError("invalid_request")
+        return value
+
+    return (
+        kind,
+        number("limit", LEADERBOARD_LIMIT_DEFAULT, 1, LEADERBOARD_LIMIT_MAX),
+        number("offset", 0, 0, LEADERBOARD_OFFSET_MAX),
+    )
+
+
 class OnlineWeb:
     def __init__(self, plugin: Any) -> None:
         self._plugin = plugin
@@ -96,6 +139,24 @@ class OnlineWeb:
             return _response(error=exc)
         except Exception:  # noqa: BLE001 - HTTP boundary
             logger.exception("GameHub online status failed")
+            return _response(error=OnlineError("internal", 500))
+
+    async def leaderboard(self, request: Request) -> JSONResponse:
+        """Read-only proxy for the authority's ranking; no local scoring."""
+        try:
+            kind, limit, offset = _leaderboard_query(request)
+            # Same isolation as ``status``: a no-auth sentinel must not read a
+            # previously configured account's ranking.
+            if getattr(request.app.state, "disable_auth", True) is not False:
+                raise OnlineError("online_unavailable", 503)
+            link = getattr(self._plugin, "online_link", None)
+            if link is None:
+                raise OnlineError("online_unavailable", 503)
+            return _response(await link.leaderboard(kind, limit, offset))
+        except OnlineError as exc:
+            return _response(error=exc)
+        except Exception:  # noqa: BLE001 - HTTP boundary
+            logger.exception("GameHub online leaderboard failed")
             return _response(error=OnlineError("internal", 500))
 
     async def write(self, request: Request, operation: str) -> JSONResponse:

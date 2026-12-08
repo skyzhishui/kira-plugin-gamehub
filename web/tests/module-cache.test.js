@@ -22,8 +22,8 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
     "shared/online-core.js": ["./online.js", "./online.js", "./online.js"],
   };
   const minimumRevisions = new Map([
-    ["index.html → ./hub.js", 78],
-    ["hub.js → ./online-hub.js", 78],
+    ["index.html → ./hub.js", 79],
+    ["hub.js → ./online-hub.js", 79],
     ["online-hub.js → ./shared/online-core.js", 47],
     // The allow-http preference write and the two-step forget helper live in the
     // link-control module: bump it whenever it changes so the page never pairs
@@ -31,7 +31,7 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
     ["online-hub.js → ./online-link-control.js", 10],
     ["online-hub.js → ./chat-panel.js", 27],
     ["online-hub.js → ./online-room.js", 20],
-    ["online-hub.js → ./chat-live.js", 4],
+    ["online-hub.js → ./chat-live.js", 6],
     ["online-hub.js → ./shared/match-render.js", 24],
     ["online-room.js → ./shared/match-render.js", 24],
     ["online-room.js → ./shared/online-core.js", 47],
@@ -42,7 +42,7 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
     ["shared/match-render.js → ../games/registry.js", 17],
     ["shared/match-render.js → ./mode.js", 18],
     ["shared/online-core.js → ./online.js", 47],
-    ["match.html → ./match.js", 78],
+    ["match.html → ./match.js", 79],
     // Both importers must bypass the pre-k21 media-only WS replay behavior.
     ["match.js → ./chat-panel.js", 27],
     // The rendered core moved to shared/match-render.js: match.js must bypass any

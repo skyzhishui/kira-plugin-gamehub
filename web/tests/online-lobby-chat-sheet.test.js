@@ -25,7 +25,7 @@ const css = readFileSync(new URL("../app.css", import.meta.url), "utf8");
 /* 只剥 import / export 关键字：这个模块没有自启动调用，只在 initOnlineHub 里绑节点。 */
 const hub = source.replace(/^import [\s\S]*?;\n/gm, "").replace(/^export /gm, "");
 
-const NARROW = "(max-width: 720px)";
+const NARROW = "(max-width: 1024px)";
 
 /* ---------------- 最小 DOM ---------------- */
 
@@ -202,7 +202,7 @@ function collectChildren(root, parts, out) {
   }
 }
 
-function harness({ narrow = true, vvHeight = 640, createChatLink = null } = {}) {
+function harness({ narrow = true, vvHeight = 640, coarse = false, createChatLink = null } = {}) {
   const byIdMap = new Map();
   let column = null;
   let narrowMode = narrow;
@@ -241,7 +241,11 @@ function harness({ narrow = true, vvHeight = 640, createChatLink = null } = {}) 
     fire(type) { mqHandlers.get(type)?.(); },
   };
   const window = {
-    matchMedia: (query) => (query === NARROW ? mediaQuery : { ...mediaQuery, matches: false }),
+    matchMedia: (query) => {
+      if (query === NARROW) return mediaQuery;
+      if (query === "(pointer: coarse)") return { ...mediaQuery, media: query, matches: coarse };
+      return { ...mediaQuery, matches: false };
+    },
     visualViewport,
     parent: null,
     addEventListener() {},
@@ -299,7 +303,8 @@ function harness({ narrow = true, vvHeight = 640, createChatLink = null } = {}) 
        chatDayInfo, applyLobbyChatSheet, toggleLobbyChatSheet,
        applyLobbyChatDelta, startLobbyChatLink, setLobbyChatGap,
        openLobbyChatSheet, closeLobbyChatSheet, lobbyChatSheetOn, lobbyChatSheetNarrow,
-       syncLobbyChatSheetSize, bindLobbyChatSheet, resetOnlineChatState, showHubTab });`, {
+       lobbyChatTouchFirst, syncLobbyChatSheetSize, bindLobbyChatSheet, resetOnlineChatState,
+       showHubTab, setLobbyChatStatus, syncLobbyChatHead });`, {
     ...online, ...chatLive, ...(createChatLink ? { createChatLink } : {}), window, document, navigator: { onLine: true },
     location: { origin: "https://test.invalid" },
     addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
@@ -861,6 +866,8 @@ test("放大态是对话框：role / aria-modal 随开合加上与摘掉", () =>
   assert.equal(column.attrs.role, "dialog", "展开态要被读屏当成对话框");
   assert.equal(column.attrs["aria-modal"], "true");
   assert.equal(column.attrs["aria-label"], "大厅聊天", "对话框的名字仍是原来的 aria-label");
+  assert.equal(column.attrs["aria-labelledby"], "lobby-chat-title",
+    "可见标题也是对话框的名字，读屏念的和看到的是同一句");
   assert.equal(column.classList.contains("is-expanded"), true);
 
   // 轮询重建后状态写回，角色也要跟着新节点一起回来。
@@ -869,10 +876,11 @@ test("放大态是对话框：role / aria-modal 随开合加上与摘掉", () =>
   assert.equal(second.attrs.role, "dialog");
   assert.equal(second.attrs["aria-modal"], "true");
 
-  // 点按钮还原：两个属性都要摘掉（不能留一个 aria-modal 卡住读屏）。
+  // 点按钮还原：三个属性都要摘掉（不能留一个 aria-modal 卡住读屏）。
   h.button(second).fire("click");
   assert.equal(second.attrs.role, undefined);
   assert.equal(second.attrs["aria-modal"], undefined);
+  assert.equal(second.attrs["aria-labelledby"], undefined);
   assert.equal(second.classList.contains("is-expanded"), false);
 
   // Esc 关掉也一样摘干净（Esc 绑在 document 上）。
@@ -1007,6 +1015,102 @@ test("软键盘/旋转：视觉视口变了，展开中的面板高度跟着改"
   assert.equal(column.style.getPropertyValue("--chat-sheet-h"), "");
 });
 
+/* ---------------- 2b. 放大态的抬头 / 滚动锁 / 空态 / 触屏焦点 ---------------- */
+
+const rosterOf = (n) => Array.from({ length: n }, (_, i) => ({
+  identity_id: `id_human_${i}`, display: `人${i}`, kind: i ? "human" : "agent", client_family: "web",
+}));
+
+test("放大态抬头有人数与连接状态；换服/重绘后仍按最新名册写回", () => {
+  const h = harness({ narrow: false });
+  h.ONLINE.data = { connected: true, writable: true, lobby: { roster: rosterOf(3) }, profiles: {} };
+  const column = h.build([line(1, noon(0))]);
+  // 折叠态不占抬头位置，只在放大后出现。
+  h.applyLobbyChatSheet();
+  assert.equal(h.button(column).textContent, "放大");
+  const count = byId(column, "lobby-chat-count");
+  const link = byId(column, "lobby-chat-link");
+  assert.ok(count && link, "放大抬头要有「人数」与「连接状态」两枚胶囊");
+  assert.equal(count.textContent, "3 人在线");
+  assert.equal(link.dataset.state, "connecting", "还没收到链接状态时先写「准备中」");
+
+  h.button(column).fire("click");
+  assert.equal(byId(column, "lobby-chat-count").textContent, "3 人在线");
+
+  // 链接状态：live / retrying / error 各有自己的语气，不靠颜色单独表达。
+  h.setLobbyChatStatus(h.ONLINE.lobbyChat, "live");
+  assert.equal(byId(column, "lobby-chat-link").dataset.state, "live");
+  assert.equal(byId(column, "lobby-chat-link").textContent, "已连接");
+  h.setLobbyChatStatus(h.ONLINE.lobbyChat, "retrying");
+  assert.equal(byId(column, "lobby-chat-link").dataset.state, "warn");
+  assert.equal(byId(column, "lobby-chat-link").textContent, "重连中");
+  h.setLobbyChatStatus(h.ONLINE.lobbyChat, "live");
+
+  // 名册变了：下一次渲染把人数写回同一份常驻抬头。
+  h.ONLINE.data.lobby.roster = rosterOf(5);
+  h.syncLobbyChatHead();
+  assert.equal(byId(column, "lobby-chat-count").textContent, "5 人在线");
+
+  // 没有名册时也不留一个空白胶囊。
+  h.ONLINE.data.lobby.roster = [];
+  h.syncLobbyChatHead();
+  assert.equal(byId(column, "lobby-chat-count").textContent, "暂无人在线");
+});
+
+test("放大时锁住页面滚动，还原/换服时解锁（背景不在遮罩后面跟着滚）", () => {
+  const h = harness({ narrow: false });
+  h.ONLINE.data = { connected: true, writable: true, lobby: { roster: rosterOf(2) }, profiles: {} };
+  const column = h.build([line(1, noon(0))]);
+  h.button(column).fire("click");
+  assert.equal(h.body.classList.contains("chat-expanded"), true);
+  h.button(column).fire("click");
+  assert.equal(h.body.classList.contains("chat-expanded"), false);
+
+  h.button(column).fire("click");
+  h.resetOnlineChatState();
+  assert.equal(h.body.classList.contains("chat-expanded"), false, "换服后不能还锁着页面滚动");
+});
+
+test("空态是一块带图标的说明，不是一行裸文本；第一条消息进来就收掉", () => {
+  const h = harness({ narrow: false });
+  const column = h.build([]);
+  const empty = byClass(column, "lobby-empty");
+  assert.ok(empty, "空态要带 .lobby-empty，方便放大态排版");
+  assert.equal(empty.querySelector(".lobby-empty-title").textContent, "大厅还没人说话，打个招呼吧");
+  assert.match(empty.querySelector(".lobby-empty-note").textContent, /@/);
+  assert.ok(empty.querySelector(".lobby-empty-mark"), "图标是 CSS 画的界面记号");
+
+  // 还在同步时不能说「没人说话」：空态文案跟着链接状态换成「正在同步」。
+  h.setLobbyChatStatus(h.ONLINE.lobbyChat, "loading");
+  assert.match(byClass(column, "lobby-empty-title").textContent, /正在同步/, "加载中不该谎报空大厅");
+  h.setLobbyChatStatus(h.ONLINE.lobbyChat, "retrying");
+  assert.match(byClass(column, "lobby-empty-title").textContent, /重连/, "断线时空态要说明在重连");
+  h.setLobbyChatStatus(h.ONLINE.lobbyChat, "live");
+  assert.equal(byClass(column, "lobby-empty-title").textContent, "大厅还没人说话，打个招呼吧");
+
+  h.ONLINE.lobbyChat.store.appendLive({ msg_id: "new-1", ts: noon(0) * 1000, sender: "阿空", uid: "u1", text: "来了" });
+  h.renderLobbyChatHistory(h.ONLINE.lobbyChat);
+  assert.equal(byClass(column, "lobby-empty"), null, "有消息后空态要消失");
+});
+
+test("触屏打开不抢输入框焦点（软键盘不该盖掉刚放大的面板）", () => {
+  const touch = harness({ narrow: true, coarse: true });
+  touch.ONLINE.data = { connected: true, writable: true, lobby: { roster: [] }, profiles: {} };
+  const column = touch.build([line(1, noon(0))]);
+  assert.equal(touch.lobbyChatTouchFirst(), true);
+  touch.button(column).fire("click");
+  assert.equal(touch.ONLINE.chatExpanded, true);
+  assert.equal(touch.composer(column).focused, undefined, "触屏不自动聚焦输入框");
+  assert.equal(touch.document.activeElement, touch.button(column), "焦点留在还原按钮上");
+
+  // 桌面（指针精确）仍然打开即进输入框。
+  const desktop = harness({ narrow: false, coarse: false });
+  desktop.ONLINE.data = { connected: true, writable: true, lobby: { roster: [] }, profiles: {} };
+  const col2 = desktop.build([line(1, noon(0))]);
+  desktop.button(col2).fire("click");
+  assert.equal(desktop.composer(col2).focused, true);
+});
+
 /* ---------------- 3/4. 样式与结构守卫 ---------------- */
 
 /** 取条件以 prelude 开头的 @media 块的 [start, end) 区间。
@@ -1038,51 +1142,88 @@ function ruleOf(text, selector) {
   return text.match(new RegExp(`${esc}\\s*\\{([^}]*)\\}`))?.[1] || "";
 }
 
-test("app.css：桌面面板居中、圆角、宽高有上限；窄屏断点里改成整屏 sheet", () => {
+test("app.css：桌面是随视口取宽的大面板，内容对齐同一条阅读列", () => {
   const base = ruleOf(css, ".lobby-chat.is-expanded");
   assert.match(base, /position:\s*fixed/);
   assert.match(base, /left:\s*50%/, "桌面面板水平居中");
   assert.match(base, /top:\s*50%/);
   assert.match(base, /transform:\s*translate\(\s*-50%\s*,\s*-50%\s*\)/);
-  assert.match(base, /width:\s*min\(760px,\s*92vw\)/, "宽屏也不许把聊天拉成整屏宽");
-  assert.match(base, /height:\s*min\(680px,\s*86vh\)/);
-  assert.match(base, /border-radius:\s*18px/, "居中的面板要圆角");
+
+  // 宽度：clamp(下限, 视口比例 + 偏移, 上限)，再让出两侧安全边。按实际公式重算目标档位。
+  const width = base.match(/width:\s*min\(clamp\((\d+)px,\s*([\d.]+)vw\s*\+\s*(\d+)px,\s*(\d+)px\)/);
+  assert.ok(width, "宽度要用 clamp(下限, 视口比例 + 偏移, 上限)，别写死一个 760px");
+  const [, minW, vw, off, maxW] = width.map(Number);
+  const widthAt = (w) => Math.min(Math.max(minW, (vw / 100) * w + off), maxW);
+  assert.ok(widthAt(1280) >= 760, `1280 至少 760px（实际 ${widthAt(1280)}）`);
+  assert.ok(widthAt(1920) >= 1000 && widthAt(1920) <= 1200, `1920 目标 1000–1200（实际 ${widthAt(1920)}）`);
+  assert.ok(widthAt(2560) >= 1300 && widthAt(2560) <= 1500, `2560 目标 1300–1500（实际 ${widthAt(2560)}）`);
+  assert.ok(widthAt(3440) >= 1600 && widthAt(3440) <= 1800, `3440 目标 1600–1800（实际 ${widthAt(3440)}）`);
+  assert.ok(maxW <= 1800, "上限别超过 1800px");
+  assert.match(base, /calc\(100vw - 96px\)/, "两侧始终留安全边");
+  assert.match(base, /height:\s*min\(84vh,\s*\d+px\)/, "高度按视口走");
+  assert.match(base, /max-height:[^;]*calc\(100vh - 48px\)/, "高度上限外再留 24px 上下边");
+  assert.match(base, /border-radius:\s*20px/);
   assert.match(base, /z-index:\s*40/);
   // 桌面不依赖 JS 量出来的高度（否则一个固定 viewport 值会把居中面板拉变形）。
   assert.doesNotMatch(base, /--chat-sheet-[ht]/);
   assert.doesNotMatch(base, /(^|;)\s*(left|right):\s*0\s*;/, "桌面不能左右贴边");
-  // 面板里的消息区要吃掉剩下的高度（收起时只有 148px）。
+  assert.doesNotMatch(base, /font-size:[^;]*vw/, "字号不许跟视口缩放");
+
+  // 抬头 / 消息 / 发送读同一个 --chat-gutter，面板再宽也不会把一句话拉成 1600px。
+  assert.match(css, /\.lobby-chat\.is-expanded > \.block-head\s*\{[^}]*var\(--chat-gutter\)/);
+  assert.match(css, /\.lobby-chat\.is-expanded \.online-chat\s*\{[^}]*var\(--chat-gutter\)/);
+  assert.match(css, /\.lobby-chat\.is-expanded \.lobby-compose\s*\{[^}]*var\(--chat-gutter\)/);
+  // 只有消息区滚：面板与发送区不滚，消息区吃掉剩余高度。
   assert.match(css, /\.lobby-chat\.is-expanded \.online-chat\s*\{[^}]*max-height:\s*none/);
   assert.match(css, /#online-lobby > \.chat\.is-expanded\s*\{[^}]*min-height:\s*0/,
     "面板高度自己定，别被列宽那套 ID 规则兜住");
+});
 
-  // 窄屏：同一状态类改成整屏 sheet，几何全部盖回贴边 + JS 量高度。
+test("app.css：平板用带边距的 sheet，手机贴满视觉视口（软键盘时不盖住输入区）", () => {
+  const inSheet = mediaSpans(css, "@media (max-width: 1024px)")
+    .map(([from, to]) => css.slice(from, to)).join("\n");
+  // 断点里先用一条只改内边距的规则，几何规则在它后面，取最后一条声明体。
+  const sheetRules = [...inSheet.matchAll(/\.lobby-chat\.is-expanded\s*\{([^}]*)\}/g)].map((m) => m[1]);
+  // 断点里还有短横屏的贴边覆盖，取带 translateX 的那条 sheet 几何规则。
+  const sheetRule = sheetRules.find((rule) => /translateX\(-50%\)/.test(rule)) || "";
+  assert.match(inSheet, /\.lobby-chat\.is-expanded\s*\{[^}]*--chat-gutter:\s*16px/,
+    "sheet 用固定 16px 内边距，不再套桌面那套 80% 阅读列");
+  assert.match(sheetRule, /left:\s*50%/);
+  assert.match(sheetRule, /transform:\s*translateX\(-50%\)/, "平板 sheet 水平居中");
+  assert.match(sheetRule, /top:\s*calc\(var\(--chat-sheet-top/, "顶部走 JS 的视觉视口");
+  assert.match(sheetRule, /height:\s*calc\(var\(--chat-sheet-h/, "高度要能被 JS 的视觉视口值覆盖");
+  assert.match(sheetRule, /width:\s*min\(100% - 32px/);
+  assert.match(sheetRule, /border-radius:\s*20px/);
+
   const inNarrow = mediaSpans(css, "@media (max-width: 720px)")
     .map(([from, to]) => css.slice(from, to)).join("\n");
   const narrowRule = ruleOf(inNarrow, ".lobby-chat.is-expanded");
   assert.match(narrowRule, /left:\s*0/);
   assert.match(narrowRule, /right:\s*0/);
-  assert.match(narrowRule, /top:\s*var\(--chat-sheet-top/, "窄屏顶部走 JS 的视觉视口");
-  assert.match(narrowRule, /height:\s*var\(--chat-sheet-h/, "高度要能被 JS 的视觉视口值覆盖");
+  assert.match(narrowRule, /top:\s*var\(--chat-sheet-top/, "手机顶部走 JS 的视觉视口");
+  assert.match(narrowRule, /height:\s*var\(--chat-sheet-h/, "高度跟视觉视口走");
   assert.match(narrowRule, /transform:\s*none/, "整屏时不能还带着居中位移");
   assert.match(narrowRule, /width:\s*auto/);
   assert.match(narrowRule, /max-height:\s*none/);
   assert.match(narrowRule, /border-radius:\s*0/);
   assert.match(inNarrow, /\.lobby-chat\.is-expanded \.lobby-compose\s*\{[^}]*env\(safe-area-inset-bottom\)/,
     "发送区要给手机 Home 指示条留出安全区");
+  assert.match(inNarrow, /\.lobby-chat\.is-expanded > \.block-head\s*\{[^}]*env\(safe-area-inset-top\)/,
+    "刘海屏上抬头要让开状态栏");
 
   // 按钮：宽窄屏都可见，窄屏靠右（桌面后面还有「长按或右键可引用」提示）。
   assert.match(css, /\.lobby-chat \.chat-expand\s*\{[^}]*display:\s*inline-flex/,
     "放大按钮桌面也要出现");
-  assert.match(inNarrow, /\.lobby-chat \.chat-expand\s*\{\s*margin-left:\s*auto/);
+  assert.match(inNarrow, /\.lobby-chat \.chat-expand,[^{]*\{[^}]*margin-left:\s*auto/,
+    "窄屏提示收起后按钮靠右（折叠态与放大态同一套）");
   assert.doesNotMatch(css, /\.chat-expand\s*\{\s*display:\s*none/, "别再默认收起按钮");
 
-  // 折叠态的触屏命中区：视觉仍是 32px 胶囊，靠透明外扩到 44px，
-  // 否则手机上第一次点「放大」只有 32px 高。
+  // 折叠态的触屏命中区：视觉仍是 32px 胶囊，靠透明外扩到 44px。
   const coarse = mediaSpans(css, "@media (pointer: coarse)")
     .map(([from, to]) => css.slice(from, to)).join("\n");
   assert.match(coarse, /\.lobby-chat \.chat-expand::after\s*\{[^}]*inset:\s*-6px/,
     "折叠态的放大按钮也要 44px 命中区");
+  assert.match(inNarrow, /\.lobby-chat\.is-expanded \.chat-expand\s*\{\s*min-height:\s*36px/);
 });
 
 test("app.css：放大后的面板两套主题都是实色，不透出后面的页面", () => {
@@ -1095,10 +1236,10 @@ test("app.css：放大后的面板两套主题都是实色，不透出后面的�
   const pinned = ruleOf(css, "#online-lobby > .chat.is-expanded");
   assert.match(pinned, /background:\s*var\(--sheet-bg\)/);
   assert.match(pinned, /background-color:\s*var\(--white\)/);
-  // 窄屏断点里也不把底色改回半透明（PC 与移动统一）。
-  const inNarrow = mediaSpans(css, "@media (max-width: 720px)")
+  // sheet 断点里也不把底色改回半透明（PC 与移动统一）。
+  const inSheet = mediaSpans(css, "@media (max-width: 1024px)")
     .map(([from, to]) => css.slice(from, to)).join("\n");
-  assert.doesNotMatch(ruleOf(inNarrow, ".lobby-chat.is-expanded"), /background/);
+  assert.doesNotMatch(ruleOf(inSheet, ".lobby-chat.is-expanded"), /background/);
 
   // 令牌本身：浅色 / 深色都得是实色，否则两套主题里总有一套透。
   // 暗色主题的选择器两仓不同（Nori 是 html[data-theme="dark"]，本仓是 html.dark）。
@@ -1124,6 +1265,28 @@ test("app.css：放大后的面板两套主题都是实色，不透出后面的�
   assert.match(backdrop, /z-index:\s*39/);
   assert.ok(Number(backdrop.match(/z-index:\s*(\d+)/)[1]) < Number(base.match(/z-index:\s*(\d+)/)[1]),
     "遮罩必须在面板下面，否则会挡住输入框");
+});
+
+test("放大态抬头结构：标题 / 人数 / 状态都在抬头里，标题带 id 供读屏使用", () => {
+  const h = harness({ narrow: false });
+  h.ONLINE.data = { connected: true, writable: true, lobby: { roster: rosterOf(2) }, profiles: {} };
+  const column = h.build([line(1, noon(0))]);
+  const head = column.children[0];
+  assert.equal(head.className, "block-head lobby-chat-head", "抬头是可定位的 .lobby-chat-head");
+  const title = byId(head, "lobby-chat-title");
+  assert.ok(title, "标题要有 id，左上角也是同一处文字");
+  assert.equal(title.textContent, "大厅聊天");
+  assert.ok(byId(head, "lobby-chat-count"), "抬头要有人数胶囊");
+  assert.ok(byId(head, "lobby-chat-link"), "抬头要有连接状态胶囊");
+  const button = h.button(column);
+  assert.equal(button.attrs["aria-keyshortcuts"], "Escape", "按钮要说明 Esc 可以还原");
+  // 三个信息件都在抬头里，不在滚动区/发送区（放大后标题与状态不能被滚走）。
+  assert.ok(head.contains(byId(head, "lobby-chat-count")));
+  assert.equal(h.scroller(column).querySelector("#lobby-chat-count"), null);
+  assert.equal(head.querySelector(".block-hint").textContent, "长按或右键可引用");
+  h.applyLobbyChatSheet();
+  h.button(column).fire("click");
+  assert.match(head.querySelector(".block-hint").textContent, /Esc/, "放大后提示要说明怎么还原");
 });
 
 test("app.css：房间卡片保持收紧后的行距，别被悄悄放大回去", () => {

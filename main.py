@@ -30,7 +30,7 @@ from .host.online_web import OnlineWeb
 from .host.online_web import _response as _online_response
 from .host.remote_chat import OnlineChat, bypass_game_hooks
 from .host.session import GAME_SID, LOBBY_SID, ONLINE_ROOM_PREFIX, ONLINE_ROOM_SID
-from .host.settings import Settings
+from .host.settings import Settings, coerce_bool
 from .host.tool_access import tool_access_allowed
 from .online import EgressPolicy, OnlineError, OnlineLink
 from .online_media import OnlineMediaStore
@@ -261,6 +261,9 @@ class GamehubPlugin(BasePlugin):
         try:
             policy = EgressPolicy.from_env(allow_http=self.settings.online_allow_http)
             link = OnlineLink(Path(self.data_dir), policy, on_lobby_chat=self._online_chat.lobby,
+                              on_lobby_result=self._online_chat.lobby_result,
+                              lobby_result_enabled=coerce_bool(
+                                  self.settings.online_result_aware_enabled),
                               on_chat_mirror=self._online_chat.chat_mirror,
                               on_chat_media=self.queue_online_media,
                               cache_chat_media=self.cache_outbound_online_media)
@@ -777,6 +780,8 @@ class GamehubPlugin(BasePlugin):
         try:
             if operation is None:
                 return self._online_web.status(request)
+            if operation == "leaderboard":
+                return await self._online_web.leaderboard(request)
             return await self._online_web.write(request, operation)
         except OnlineError as exc:
             return _online_response(error=exc)
@@ -787,6 +792,10 @@ class GamehubPlugin(BasePlugin):
     @register.api(method="GET", path="/online", auth=True)
     async def api_online_status(self, request: Request):
         return await self._call_online(request)
+
+    @register.api(method="GET", path="/online/leaderboard", auth=True)
+    async def api_online_leaderboard(self, request: Request):
+        return await self._call_online(request, "leaderboard")
 
     @register.api(method="POST", path="/online/login", auth=True)
     async def api_online_login(self, request: Request):

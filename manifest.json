@@ -1,7 +1,7 @@
 {
   "plugin_id": "kira-plugin-gamehub",
   "display_name": "游戏中心",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "core_version": ">=3.2.0b1",
   "author": "skyzhishui",
   "description": "游戏中心：五子棋、黑白棋、国际象棋、飞行棋、斗地主、UNO，既能在聊天里跟 AI 对弈（开局、走子、查询棋局、认输），也提供 WebUI 大厅与实时对局页面。",
