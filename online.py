@@ -3048,6 +3048,7 @@ class OnlineLink:
             type(seq) is not int
             or not 0 < seq < (1 << 63)
             or not valid_chat_event(payload)
+            or payload.get("role") == "system"
             or payload.get("scope") != {"type": "room", "id": room}
         ):
             return False
@@ -3165,12 +3166,18 @@ class OnlineLink:
         role.lobby_seq = seq
         self._store.append("lobby", payload)
         if role.kind == "agent":
-            if self._on_lobby_result is None:
-                return
-            try:
-                await self._on_lobby_result(self, role.kind, generation, payload)
-            except Exception:
-                _LOG.warning("GameHub online lobby result callback failed")
+            delivered = False
+            if self._on_lobby_result is not None:
+                try:
+                    await self._on_lobby_result(self, role.kind, generation, payload)
+                    delivered = True
+                except Exception:
+                    _LOG.warning("GameHub online lobby result callback failed")
+            if not delivered:
+                # The authority never replays this frame, so a failed handoff
+                # would lose it from history and the AI for good; archive it
+                # silently instead (the live store already shows the row).
+                self._emit_chat_mirror("lobby", payload)
             return
         # Human socket only: the authority never replays this event, so archive
         # it silently while the agent is absent. With an agent present the

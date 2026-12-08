@@ -145,6 +145,10 @@ async def test_both_sockets_mirror_once_and_only_agent_injects(tmp_path):
     assert inject.await_args.args[1:3] == ("agent", "agent-gen")
     assert inject.await_args.args[3]["msg_id"] == _mid(1)
     assert [row["msg_id"] for row in link.live_store().tail("lobby")] == [_mid(1)]
+    # A failed handoff must not lose the result: it falls back to the silent archive.
+    link._on_lobby_result, link._on_chat_mirror = AsyncMock(side_effect=RuntimeError), Mock()
+    await link._on_frame(agent, _frame(_result(2)), ws=agent.socket)
+    link._on_chat_mirror.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -322,6 +326,8 @@ async def test_lobby_chat_frame_can_never_become_a_system_row(tmp_path):
 
     assert link.live_store().tail("lobby") == []
     link._on_chat_mirror.assert_not_called()
+    # Room scope shares the validator, where a system row would render as a player.
+    assert link._accept_room_chat(agent, "r" * 16, {**_result(2), "scope": {"type": "room", "id": "r" * 16}}) is False
 
 
 @pytest.mark.asyncio

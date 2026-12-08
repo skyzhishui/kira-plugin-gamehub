@@ -70,8 +70,8 @@
       },
       "online_result_aware_enabled": {
         "type": "boolean", "name": "Perceive Game Results", "default": true,
-        "hint": "When on (default), a finished online match immediately posts its result line to the lobby, and the AI can see and react to it. Turn off to ignore online game results completely: nothing is shown in the lobby chat, archived to history, or passed to the AI. Local (offline) matches are unaffected.",
-        "locales": {"zh": {"name": "感知对局结果", "hint": "开启（默认）时，在线对局结束后会立即在大厅播报结果，AI 也能看到并回应。关闭后完全忽略在线对局结果：大厅聊天不显示、不写入历史、也不传给 AI。本地（离线）对局不受影响。"}}
+        "hint": "When on (default), a finished online match immediately posts its result line to the lobby, and the AI can see and react to it. Turn off to ignore online game results completely: nothing is shown in the lobby chat, archived to history, or passed to the AI. Local (offline) matches are unaffected. Takes effect after the plugin reloads; saving this form reloads the plugin automatically.",
+        "locales": {"zh": {"name": "感知对局结果", "hint": "开启（默认）时，在线对局结束后会立即在大厅播报结果，AI 也能看到并回应。关闭后完全忽略在线对局结果：大厅聊天不显示、不写入历史、也不传给 AI。本地（离线）对局不受影响。保存本表单后宿主会自动重载插件，重载后生效。"}}
       }
     }
   },
