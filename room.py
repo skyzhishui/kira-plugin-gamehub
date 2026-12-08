@@ -1329,7 +1329,7 @@ class RoomManager:
             loader = getattr(self.repository, "load_active", None)
             if not callable(loader):
                 return
-            limit = max(1, int(getattr(self.config, "max_active_matches", 50) or 50))
+            limit = max(1, int(getattr(self.config, "max_active_matches", 200) or 200))
             rows: Any
             try:
                 params = inspect.signature(loader).parameters
