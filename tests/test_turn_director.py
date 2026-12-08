@@ -1581,21 +1581,26 @@ async def test_grant_turn_reminds_before_a_server_bound_deadline():
     Online notices are dropped once the turn deadline passed, so the one
     reminder must fire while the turn is still current.
     """
-    rooms, _plugin, _recorder, director = _harness_bound(turn_text_retry_s=5.0)
+    rooms, _plugin, _recorder, director = _harness_bound(
+        turn_play_timeout_s=90.0, turn_text_retry_s=5.0,
+    )
     rooms.event_hook = None
     room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
     await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
     real_snapshot = room.turn_snapshot
+    server_deadline = time.monotonic() + 30.0
 
     async def snapshot_with_deadline(seat):
         snap = await real_snapshot(seat)
-        snap["deadline"] = time.monotonic() + 30.0
+        snap["deadline"] = server_deadline
         return snap
 
     room.turn_snapshot = snapshot_with_deadline
     grant = await director.grant_turn(room, 1, "nori_turn")
     try:
         assert grant is not None
+        # The server clock is shorter than the 90s local window, so it wins.
+        assert abs(grant.deadline - server_deadline) < 0.05
         assert grant.remind_at > 0
         assert grant.remind_at < grant.deadline
     finally:
@@ -1786,21 +1791,25 @@ async def test_grant_turn_never_arms_the_reminder_at_now_for_a_short_server_cloc
     answered, and the reminder that matters (close to the deadline) would be
     gone. The lead is capped at half of the remaining window instead.
     """
-    rooms, _plugin, _recorder, director = _harness_bound(turn_text_retry_s=25.0)
+    rooms, _plugin, _recorder, director = _harness_bound(
+        turn_play_timeout_s=90.0, turn_text_retry_s=25.0,
+    )
     rooms.event_hook = None
     room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
     await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
     real_snapshot = room.turn_snapshot
+    server_deadline = time.monotonic() + 6.0
 
     async def snapshot_with_short_deadline(seat):
         snap = await real_snapshot(seat)
-        snap["deadline"] = time.monotonic() + 6.0
+        snap["deadline"] = server_deadline
         return snap
 
     room.turn_snapshot = snapshot_with_short_deadline
     grant = await director.grant_turn(room, 1, "nori_turn")
     try:
         assert grant is not None
+        assert abs(grant.deadline - server_deadline) < 0.05
         assert grant.remind_at > time.monotonic(), "must not fire immediately"
         assert grant.remind_at < grant.deadline
         # At most half of the remaining window (6s server clock -> <= 3s lead).
@@ -2159,7 +2168,7 @@ async def test_watchdog_never_fills_before_a_deadline_moved_during_the_check(
     the deadline. Filling now would take the retry away from the model.
     """
     rooms, _plugin, _recorder, director = _harness_bound(
-        turn_play_timeout_s=30.0, turn_text_retry_s=25.0,
+        turn_play_timeout_s=30.0, turn_text_retry_s=0.5,
         turn_fallback_delay_s=0.02,
     )
     rooms.event_hook = None
@@ -2171,12 +2180,16 @@ async def test_watchdog_never_fills_before_a_deadline_moved_during_the_check(
     director._grants[room.match.id] = grant
     nudges: list[Any] = []
     fills: list[Any] = []
+    re_pointed = False
 
     async def rejecting_in_flight(g):
-        # ...and while the check yields, a rejection re-points the reminder into
-        # the future and the corrective consumes the one reminder.
-        director._shorten_window(g)
-        g.nudged = True
+        # ...and while the check yields, one rejection re-points the reminder
+        # into the future and the corrective consumes the one reminder.
+        nonlocal re_pointed
+        if not re_pointed:
+            re_pointed = True
+            director._shorten_window(g)
+            g.nudged = True
         return False
 
     async def fake_nudge(g, _match):
@@ -2196,11 +2209,119 @@ async def test_watchdog_never_fills_before_a_deadline_moved_during_the_check(
     monkeypatch.setattr(director_module, "search_bot_move", fake_search)
     task = asyncio.create_task(director._watchdog(grant, room))
     try:
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.2)
         assert not fills, "must not fill before the shortened deadline"
         assert grant.deadline > time.monotonic(), "the retry window is still open"
         assert grant.state == "active"
+        # The watchdog must still be alive to fill once the shortened window
+        # (plus the fallback grace) elapses — exactly once.
+        await _wait(lambda: bool(fills), timeout=3.0)
+        await asyncio.sleep(0.3)
+        assert len(fills) == 1
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await director.stop()
+
+
+async def test_watchdog_wakes_when_the_window_is_shortened_mid_sleep(monkeypatch):
+    """A shortened window must wake a watchdog already asleep on the old target.
+
+    The sleep slice is capped at 5s, so without the wake-up a rejection that
+    cuts the wait down to ``turn_text_retry_s`` would be overslept.
+    """
+    rooms, _plugin, _recorder, director = _harness_bound(
+        turn_play_timeout_s=30.0, turn_text_retry_s=0.5,
+        turn_fallback_delay_s=0.02,
+    )
+    rooms.event_hook = None
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+    now = time.monotonic()
+    grant = _remind_grant(room, deadline=now + 30.0, remind_at=0.0, key="k13")
+    grant.nudged = True
+    director._grants[room.match.id] = grant
+    fills: list[Any] = []
+
+    async def fake_fill(*_args, **_kwargs):
+        fills.append(grant)
+        return True
+
+    async def fake_search(_match, _seat):
+        return "H9"
+
+    director._fill = fake_fill
+    monkeypatch.setattr(director_module, "search_bot_move", fake_search)
+    task = asyncio.create_task(director._watchdog(grant, room))
+    try:
+        await asyncio.sleep(0.1)  # the watchdog is asleep toward +30s
+        director._shorten_window(grant)  # a rejection cuts it to +0.5s
+        await _wait(lambda: bool(fills), timeout=2.0)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await director.stop()
+
+
+async def test_reminder_never_probes_past_the_live_online_deadline(monkeypatch):
+    """The reminder probe is bounded by the live online turn deadline.
+
+    ``grant.deadline`` is a silence timeout that progress keeps extending;
+    an online notice is dropped once the server turn is no longer current, so
+    the one reminder must be spent before that clock, not before the local one.
+    """
+    rooms, _plugin, _recorder, director = _harness_bound(
+        turn_play_timeout_s=30.0, turn_fallback_delay_s=0.02,
+    )
+    rooms.event_hook = None
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+    now = time.monotonic()
+    room.deadline = now + 0.3  # live online turn clock, far shorter than 30s
+    grant = _remind_grant(room, deadline=now + 30.0, remind_at=now - 0.01, key="k14")
+    director._grants[room.match.id] = grant
+    director.note_llm_request("s")  # an open run that never answers
+    nudges: list[Any] = []
+
+    async def fake_nudge(g, _match):
+        nudges.append(g)
+        return True
+
+    async def fake_fill(*_args, **_kwargs):
+        return True
+
+    director._nudge = fake_nudge
+    director._fill = fake_fill
+    task = asyncio.create_task(director._watchdog(grant, room))
+    try:
+        await _wait(lambda: bool(nudges), timeout=2.0)
+        assert grant.remind_at == 0.0
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await director.stop()
+
+
+async def test_corrective_nudge_never_doubles_a_spent_reminder():
+    """One reminder per grant: a reply to the watchdog reminder earns no F1."""
+    rooms, _plugin, recorder, director = _harness_bound(
+        turn_play_timeout_s=30.0,
+        turn_fallback_delay_s=0.05,
+        turn_text_grace_s=0.02,
+        turn_text_retry_s=0.3,
+    )
+    room, _seat, _token = await _create(rooms, mode_options=dict(NORI))
+    await room.apply(0, {"type": "move", "move": "H8"}, client_version=1)
+    await _wait(lambda: director.grant_of(room.match.id) is not None)
+    grant = director.grant_of(room.match.id)
+    await _wait(lambda: bool(recorder.sent))
+    grant.nudged = True  # the watchdog already spent this grant's reminder
+
+    director.tools_for(grant.session_id)
+    director.note_llm_request(grant.session_id)
+    director.note_response(grant.session_id)
+    await asyncio.sleep(0.3)  # past the grace window
+
+    assert not any("刚才只发了文字" in t for _s, t in recorder.sent)
+    assert grant.text_nudges == 0
+    await director.stop()
