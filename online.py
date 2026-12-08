@@ -3169,8 +3169,11 @@ class OnlineLink:
             delivered = False
             if self._on_lobby_result is not None:
                 try:
-                    await self._on_lobby_result(self, role.kind, generation, payload)
-                    delivered = True
+                    # An explicit False means "in the store but not deliverable
+                    # right now"; any other return (including None from a plain
+                    # callback) counts as handled.
+                    delivered = await self._on_lobby_result(
+                        self, role.kind, generation, payload) is not False
                 except Exception:
                     _LOG.warning("GameHub online lobby result callback failed")
             if not delivered:

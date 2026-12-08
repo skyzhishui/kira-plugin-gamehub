@@ -410,13 +410,18 @@ class OnlineChat:
                 return
             if system:
                 archive_uid, archive_role = SYSTEM_USER_ID, "system"
+                # Same bounded, credential-free name as the injection path, with
+                # the same 「对局播报」 fallback: an empty or unusable display must
+                # not archive the broadcast under another identity's name.
+                archive_display = _hint(link, sender.get("display"), 128) or "对局播报"
             else:
                 prefix = (SPECTATOR_USER_PREFIX if spectator
                           else PLAYER_USER_PREFIX if kind == "human" else AGENT_USER_PREFIX)
                 archive_uid, archive_role = prefix + uid, ("spectator" if spectator else kind)
+                archive_display = sender.get("display") if isinstance(sender.get("display"), str) else ""
             await self._archive_now(link, sid=sid, group=group, message_id=GH_ONLINE_PREFIX + msg_id,
                                     chain=chain, uid=archive_uid,
-                                    display=sender.get("display") if isinstance(sender.get("display"), str) else "",
+                                    display=archive_display,
                                     timestamp=event.get("ts"), role=archive_role,
                                     match_id=scope if scope != "lobby" else "")
             self._mirror_seen[key] = None
@@ -540,7 +545,7 @@ class OnlineChat:
         event.extra[_LOBBY_KEY] = origin
         await self._plugin.ctx.event_bus.publish(event)
 
-    async def lobby_result(self, link, kind: str, generation: str, payload: dict) -> None:
+    async def lobby_result(self, link, kind: str, generation: str, payload: dict) -> bool | None:
         """Publish one authority game-result broadcast as an ordinary lobby line.
 
         ``payload["text"]`` is the final human-readable sentence, so it is
@@ -549,15 +554,25 @@ class OnlineChat:
         the live agent ingress as a genuine ``LobbyOrigin`` so a reply batch
         containing this row still resolves to the lobby (and a stale ingress is
         fenced like any other lobby line).
+
+        Returns True once published, False when the row is already in the live
+        store but cannot reach the host right now (stale ingress, no agent
+        scope), so the caller archives it silently instead of losing it; None
+        for a frame that must stay dropped (malformed, or already delivered).
         """
         if (link is not self._plugin.online_link or not self._enabled()
                 or not link.lobby_ingress_live(kind, generation)):
-            return
+            return False
         scope = link.lobby_agent_scope()
         msg_id = payload.get("msg_id")
         text = _text(payload.get("text"))
         seq = payload.get("seq")
-        if (scope is None or not isinstance(msg_id, str) or not _matches(_LOBBY_MSG_ID, msg_id)
+        if scope is None:
+            # No agent scope yet (startup / teardown window): the row is already
+            # in the live store, so report "not delivered" and let the caller's
+            # silent archive keep it in history instead of losing it.
+            return False
+        if (not isinstance(msg_id, str) or not _matches(_LOBBY_MSG_ID, msg_id)
                 or payload.get("role") != "system" or not text or not link.safe_chat_text(text)
                 or type(seq) is not int or not 0 < seq < (1 << 63)):
             return
@@ -580,11 +595,12 @@ class OnlineChat:
         if (link is not self._plugin.online_link or not self._enabled()
                 or not link.lobby_ingress_live(kind, generation)
                 or link.lobby_agent_scope() != scope):
-            return
+            return False
         await self._plugin.ctx.event_bus.publish(event)
         self._result_seen[msg_id] = None
         if len(self._result_seen) > _MAX_SEEN:
             self._result_seen.popitem(last=False)
+        return True
 
     def fence_lobby_event(self, event) -> None:
         origin = _lobby_origin(event)
