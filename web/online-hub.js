@@ -85,7 +85,7 @@ import {
   chatSocketUrl,
   createChatLink,
   createChatStore,
-} from "./chat-live.js?v=k5";
+} from "./chat-live.js?v=k6";
 
 const $ = (id) => document.getElementById(id);
 
@@ -943,8 +943,19 @@ function quoteBlockNode(quote, quoted, { selector = "", collisions = null } = {}
   return block;
 }
 
+/** 系统播报行：居中纯文本，无头像/昵称/角色章/菜单，也不参与连写。 */
+function systemLobbyLine(line, isNew) {
+  const row = el("div", `online-line lobby-line is-system${isNew ? " is-new" : ""}`);
+  row.dataset.msgId = line.msgId || "";
+  row.dataset.kind = "system";
+  // 服务端已产出最终文案，原样展示，不在客户端重建结果。
+  row.appendChild(el("div", "line-system-text", line.text || ""));
+  return row;
+}
+
 /** 一条大厅消息行。`interactive` 才挂右键/长按/键盘菜单（引用）。 */
 function lobbyLine(line, { people, interactive, isNew, store }) {
+  if (line.role === "system") return systemLobbyLine(line, isNew);
   const collisions = sharedDisplayNames(people);
   const isAgent = line.role === "agent";
   const row = el("div", `online-line lobby-line${isAgent ? " is-agent" : ""}${isNew ? " is-new" : ""}`);
@@ -1489,8 +1500,8 @@ function appendLobbyChatLine(view, line, { fresh = false, before = null } = {}) 
       scroller.appendChild(marker);
     }
   }
-  const grouped = atEnd && !line.pending && view.last && view.last.uid === line.uid && line.uid
-    && line.ts && view.last.ts && Math.abs(line.ts - view.last.ts) <= CHAT_GROUP_WINDOW_MS;
+  const grouped = atEnd && !line.pending && line.role !== "system" && view.last && view.last.uid === line.uid
+    && line.uid && line.ts && view.last.ts && Math.abs(line.ts - view.last.ts) <= CHAT_GROUP_WINDOW_MS;
   const row = lobbyLine(line, { people: lobbyPeople(), interactive: true, isNew: fresh, store: view.store });
   if (grouped) row.classList.add("is-grouped");
   if (before) scroller.insertBefore(row, before);

@@ -47,6 +47,9 @@ GH_ONLINE_PREFIX = "gh-online-"
 PLAYER_USER_PREFIX = "gh-player:"
 AGENT_USER_PREFIX = "gh-agent:"
 SPECTATOR_USER_PREFIX = "gh-spectator:"
+# Archived game-result broadcasts are sent under this bare user id; it must
+# match the sender used by OnlineChat.lobby_result.
+SYSTEM_USER_ID = "system"
 # 与 Kira WebChat 的 GET /webchat/messages 一致：默认一页 50 条；
 # 宿主 message_history.list_messages 单页硬上限 200（不是聊天窗口配置）。
 HISTORY_PAGE_DEFAULT = 50
@@ -235,6 +238,8 @@ def _project_row(row, index: dict[str, dict], *, local_human: str | None,
         mine = local_human is not None and uid == local_human
     elif sender_id == PAGE_USER_ID:
         role, uid, mine = "player", local_human or PAGE_USER_ID, True
+    elif sender_id == SYSTEM_USER_ID:
+        role, uid, mine = "system", "", False
     else:
         role, uid = "player", sender_id
         mine = local_human is not None and sender_id == local_human
@@ -470,7 +475,7 @@ def line_from_event(event: dict, *, self_uid: str | None = None) -> dict:
     msg_id = event.get("msg_id") if isinstance(event.get("msg_id"), str) else ""
     ts = event.get("ts")
     role = event.get("role")
-    if role not in ("player", "agent", "spectator"):
+    if role not in ("player", "agent", "spectator", "system"):
         role = "agent" if kind == "agent" else "player"
     line: dict = {
         "id": msg_id,
@@ -480,7 +485,7 @@ def line_from_event(event: dict, *, self_uid: str | None = None) -> dict:
         "uid": uid,
         "text": event.get("text") if isinstance(event.get("text"), str) else "",
         "ts": int(ts * 1000) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else 0,
-        "mine": bool(self_uid and role != "agent" and kind == "human" and uid == self_uid),
+        "mine": bool(self_uid and role not in ("agent", "system") and kind == "human" and uid == self_uid),
     }
     quote = event.get("quote")
     if isinstance(quote, dict) and isinstance(quote.get("msg_id"), str):

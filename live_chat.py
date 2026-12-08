@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 MSG_ID = re.compile(r"m-[0-9]{13}-[0-9]{8}-[0-9a-z]{4}")
 
 _MAX_SEQUENCE = (1 << 63) - 1
-_ROLES = frozenset({"player", "agent", "spectator"})
+_ROLES = frozenset({"player", "agent", "spectator", "system"})
 _KINDS = frozenset({"human", "agent"})
 # Sentinels are never chat events; the WS writer treats them as terminal.
 OVERFLOW = object()

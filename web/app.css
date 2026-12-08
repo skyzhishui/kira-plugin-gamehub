@@ -5392,6 +5392,22 @@ html.dark .lobby-chat .online-chat::-webkit-scrollbar-thumb:hover { background: 
 .chat-day::before,
 .chat-day::after { content: ""; flex: 1 1 auto; height: 1px; background: var(--line); }
 
+/* 系统播报：沿用天分隔的居中/弱化/两侧细线语言；不带头像、昵称或菜单。 */
+.lobby-line.is-system {
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 2px 0;
+  padding: 2px 12px;
+  color: var(--faint);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-align: center;
+}
+.lobby-line.is-system::before,
+.lobby-line.is-system::after { content: ""; flex: 1 1 auto; height: 1px; background: var(--line); }
+
 /* 正文的阅读宽度：整列再宽也不让一句话横到屏幕最右，长词/长链接照旧断行
  * （.lobby-line 已有 overflow-wrap: anywhere）。 */
 .lobby-chat .line-body { max-width: 74ch; }

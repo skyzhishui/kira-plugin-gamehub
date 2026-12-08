@@ -119,7 +119,8 @@ async function setup(t, { roomChat = false, roomChatStoreOnly = false } = {}) {
   const code = `${source}\nstartLobbyChatLink = () => {}; ${roomLink}\nexport { ONLINE, loadOnline, agentControl, onlineCommand, forgetOnline, pickMention, closeChatMenu,
     joinPairedRoom, roomChatEnabled, agentSeated, ensureLobbyChatView,
     mentionFromRoster, openChatMenu, publishAgentAvatar, resignButton, renderRoom, roomSeatAvatar, stopRoomChatLink,
-    loadMoveHistory, ensureMoveLog, resetMoveLog, resultGlass, resetOnlineSession, lobbyBlocksKey, avatarNode, roomLogKey };\n// ${t.name}`;
+    loadMoveHistory, ensureMoveLog, resetMoveLog, resultGlass, resetOnlineSession, lobbyBlocksKey, avatarNode, roomLogKey,
+    lobbyLine };\n// ${t.name}`;
   const hub = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
   const toasts = () => document.body.children.find((node) => node.className === "toast-root")?.children ?? [];
   return { ...hub, fetch, nodes, timers, toasts };
@@ -1386,6 +1387,25 @@ test("avatarNode：load 后保留 img、移除首字兜底；error 后移除 img
   const restored = broken.children.find((node) => node.className === "online-avatar-fallback");
   assert.ok(restored, "error 后恢复首字兜底");
   assert.equal(restored.textContent, "阿");
+});
+
+test("系统播报行：无头像/昵称/角色章/菜单，正文原样", async (t) => {
+  const { lobbyLine } = await setup(t);
+  const text = "对局结束 · 五子棋：小林 胜（黑连五）";
+  const row = lobbyLine(
+    { role: "system", msgId: "m-0000000000001-00000001-abcd", text, ts: 1, uid: "", sender: "对局播报" },
+    { people: [], interactive: true, isNew: false, store: null },
+  );
+  assert.equal(row.dataset.kind, "system");
+  assert.match(row.className, /(^|\s)is-system(\s|$)/);
+  const classes = [row.className, ...row.children.map((node) => node.className || "")].join(" ");
+  for (const banned of ["online-avatar", "line-name", "online-role", "line-you", "line-more", "line-head", "line-quote"]) {
+    assert.equal(classes.includes(banned), false, `系统行不应出现 ${banned}`);
+  }
+  const body = row.children.find((node) => node.className === "line-system-text");
+  assert.ok(body);
+  assert.equal(body.textContent, text);
+  assert.equal(row.children.length, 1, "系统行只有一个正文节点");
 });
 
 test("roomLogKey：相同走子但座位改名也会产生新 key", async (t) => {

@@ -14,11 +14,13 @@ from .lobby_media import LobbyMediaError, attachment
 from .session import LOBBY_SID, ONLINE_ROOM_GROUP, ONLINE_ROOM_SID, PAGE_USER_ID, ensure_online_room_session
 
 if __package__.count("."):
-    from ..chat_history import AGENT_USER_PREFIX, GH_ONLINE_PREFIX, PLAYER_USER_PREFIX, SPECTATOR_USER_PREFIX
+    from ..chat_history import (AGENT_USER_PREFIX, GH_ONLINE_PREFIX, PLAYER_USER_PREFIX, SPECTATOR_USER_PREFIX,
+                                SYSTEM_USER_ID)
     from ..live_chat import room_store_key
     from ..online import LobbyMediaWrite, OnlineError, _LOBBY_MSG_ID, _RID, _SECRET_TEXT, _UID, _matches, _media_ref
 else:  # Standalone plugin tests.
-    from chat_history import AGENT_USER_PREFIX, GH_ONLINE_PREFIX, PLAYER_USER_PREFIX, SPECTATOR_USER_PREFIX
+    from chat_history import (AGENT_USER_PREFIX, GH_ONLINE_PREFIX, PLAYER_USER_PREFIX, SPECTATOR_USER_PREFIX,
+                              SYSTEM_USER_ID)
     from live_chat import room_store_key
     from online import LobbyMediaWrite, OnlineError, _LOBBY_MSG_ID, _RID, _SECRET_TEXT, _UID, _matches, _media_ref
 
@@ -83,6 +85,12 @@ def _text(value) -> str:
     if not value or len(value) > _MAX_TEXT or _SECRET_TEXT.search(value):
         return ""
     return value
+
+
+def _hint(link, value, limit: int) -> str | None:
+    """A bounded, credential-free display name, or None when unusable."""
+    return value if (isinstance(value, str) and len(value) <= limit
+                     and link.safe_chat_text(value)) else None
 
 
 def _local_display(link) -> str:
@@ -179,6 +187,9 @@ class OnlineChat:
         self._mirror_pending: set[tuple[str, str]] = set()
         self._mirror_tasks: set[asyncio.Task] = set()
         self._ack_lobby_seen: OrderedDict[tuple[str, str], None] = OrderedDict()
+        # Authority game-result ids already injected, so a reconnect/replay
+        # cannot publish the same broadcast twice.
+        self._result_seen: OrderedDict[str, None] = OrderedDict()
 
     def room_scope(self, room: str, source: str, generation: str | None = None) -> RoomScope | None:
         link = getattr(self._plugin, "online_link", None)
@@ -359,12 +370,18 @@ class OnlineChat:
         if not _matches(_LOBBY_MSG_ID, msg_id) or not isinstance(sender, dict):
             return
         uid, kind = sender.get("identity_id"), sender.get("kind")
-        if not _matches(_UID, uid) or kind not in ("human", "agent"):
+        system = event.get("role") == "system"
+        if system:
+            # A result broadcast is only ever a lobby line and always projects
+            # under the bare system id, never as a player.
+            if scope != "lobby":
+                return
+        elif not _matches(_UID, uid) or kind not in ("human", "agent"):
             return
         spectator = scope != "lobby" and event.get("role") == "spectator"
-        if kind == "human" and uid == link.local_chat_identity() and not spectator:
+        if not system and kind == "human" and uid == link.local_chat_identity() and not spectator:
             return  # local player is persisted by its ACK
-        if kind == "agent" and uid == link.lobby_agent_uid():
+        if not system and kind == "agent" and uid == link.lobby_agent_uid():
             return  # local AI outbound is persisted by the host send chain
         if scope == "lobby":
             sid, group = LOBBY_SID, "lobby"
@@ -391,11 +408,16 @@ class OnlineChat:
             chain = self._chain(link, text, media, event.get("quote"), scope)
             if not chain:
                 return
-            prefix = SPECTATOR_USER_PREFIX if spectator else PLAYER_USER_PREFIX if kind == "human" else AGENT_USER_PREFIX
+            if system:
+                archive_uid, archive_role = SYSTEM_USER_ID, "system"
+            else:
+                prefix = (SPECTATOR_USER_PREFIX if spectator
+                          else PLAYER_USER_PREFIX if kind == "human" else AGENT_USER_PREFIX)
+                archive_uid, archive_role = prefix + uid, ("spectator" if spectator else kind)
             await self._archive_now(link, sid=sid, group=group, message_id=GH_ONLINE_PREFIX + msg_id,
-                                    chain=chain, uid=prefix + uid,
+                                    chain=chain, uid=archive_uid,
                                     display=sender.get("display") if isinstance(sender.get("display"), str) else "",
-                                    timestamp=event.get("ts"), role="spectator" if spectator else kind,
+                                    timestamp=event.get("ts"), role=archive_role,
                                     match_id=scope if scope != "lobby" else "")
             self._mirror_seen[key] = None
             if len(self._mirror_seen) > _MAX_SEEN:
@@ -497,17 +519,14 @@ class OnlineChat:
         from core.chat.message_elements import At, Reply
         from .group_chat import _build_event
 
-        def hint(value, limit):
-            return value if isinstance(value, str) and len(value) <= limit and link.safe_chat_text(value) else None
-
-        refs = [At(m["identity_id"], hint(m.get("display"), 128)) for m in mentions]
+        refs = [At(m["identity_id"], _hint(link, m.get("display"), 128)) for m in mentions]
         if quote_id is not None:
-            refs.append(Reply(quote_id, message_content=hint(_quote_excerpt(link, "lobby", quote_id), 160)))
+            refs.append(Reply(quote_id, message_content=_hint(link, _quote_excerpt(link, "lobby", quote_id), 160)))
 
         origin = LobbyOrigin((kind, generation), scope, payload["seq"], payload["msg_id"])
         remote_uid = (AGENT_USER_PREFIX if sender["kind"] == "agent" else PLAYER_USER_PREFIX) + sender["identity_id"]
         event = _build_event(self._plugin, remote_uid,
-                             hint(sender["display"], 128) or "Player",
+                             _hint(link, sender["display"], 128) or "Player",
                              text, role="agent" if sender["kind"] == "agent" else "player",
                              group_id="lobby", message_id=GH_ONLINE_PREFIX + origin.msg_id,
                              self_id=agent_uid, mentioned=mentioned, references=refs)
@@ -520,6 +539,52 @@ class OnlineChat:
             event.message.chain.extend(self._chain(link, "", media, None, "lobby"))
         event.extra[_LOBBY_KEY] = origin
         await self._plugin.ctx.event_bus.publish(event)
+
+    async def lobby_result(self, link, kind: str, generation: str, payload: dict) -> None:
+        """Publish one authority game-result broadcast as an ordinary lobby line.
+
+        ``payload["text"]`` is the final human-readable sentence, so it is
+        injected verbatim. The line is a normal (non-notice) lobby message with
+        no reply trigger: the host group-chat route decides that. It carries
+        the live agent ingress as a genuine ``LobbyOrigin`` so a reply batch
+        containing this row still resolves to the lobby (and a stale ingress is
+        fenced like any other lobby line).
+        """
+        if (link is not self._plugin.online_link or not self._enabled()
+                or not link.lobby_ingress_live(kind, generation)):
+            return
+        scope = link.lobby_agent_scope()
+        msg_id = payload.get("msg_id")
+        text = _text(payload.get("text"))
+        seq = payload.get("seq")
+        if (scope is None or not isinstance(msg_id, str) or not _matches(_LOBBY_MSG_ID, msg_id)
+                or payload.get("role") != "system" or not text or not link.safe_chat_text(text)
+                or type(seq) is not int or not 0 < seq < (1 << 63)):
+            return
+        if msg_id in self._result_seen:
+            return
+        sender = payload.get("sender")
+        display = (sender.get("display") if isinstance(sender, dict)
+                   and isinstance(sender.get("display"), str) else "")
+        from .group_chat import _build_event
+
+        # A stable authority-derived id keeps core archive dedupe effective.
+        # The origin makes this row a first-class lobby line for reply routing.
+        origin = LobbyOrigin((kind, generation), scope, seq, msg_id)
+        event = _build_event(self._plugin, SYSTEM_USER_ID, _hint(link, display, 128) or "对局播报",
+                             text, role="system", group_id="lobby",
+                             message_id=GH_ONLINE_PREFIX + msg_id, mentioned=False)
+        event.extra[_LOBBY_KEY] = origin
+        # A link swap or reconnect while building the event must not publish a
+        # now-stale origin; the id is only burned after a successful publish.
+        if (link is not self._plugin.online_link or not self._enabled()
+                or not link.lobby_ingress_live(kind, generation)
+                or link.lobby_agent_scope() != scope):
+            return
+        await self._plugin.ctx.event_bus.publish(event)
+        self._result_seen[msg_id] = None
+        if len(self._result_seen) > _MAX_SEEN:
+            self._result_seen.popitem(last=False)
 
     def fence_lobby_event(self, event) -> None:
         origin = _lobby_origin(event)
