@@ -603,8 +603,8 @@ def test_requirements_section_carries_the_full_contract() -> None:
     assert "不要写成标签属性" in block
     # Format + a legal example (labelled as format-only).
     assert "动作格式" in block or "格式：" in block
-    assert "示例：<play_mreq>" in block
-    assert "示例只展示格式" in block
+    assert "示例：<msg>我先看看局面。</msg><play_mreq>" in block
+    assert "示例只展示形状与格式" in block
     # Feedback semantics + the last rejection trail.
     assert "不会生效" in block and "重新提交" in block
     assert "上次提交未生效：ZZ99（这里已经有子）" in block
@@ -687,9 +687,9 @@ def test_requirements_example_follows_the_phase(monkeypatch) -> None:
     block = game_context.build_game_state_context(
         _GrantMatchPlugin([_room(bid)], _live_grant(bid, 1)), "s1"
     )
-    assert "示例：<play_mddzbid>bid 1</play_mddzbid>" in block \
-        or "示例：<play_mddzbid>pass</play_mddzbid>" in block
-    assert "示例：<play_mddzbid>3 3" not in block
+    assert "示例：<msg>我先看看局面。</msg><play_mddzbid>bid 1</play_mddzbid>" in block \
+        or "示例：<msg>我先看看局面。</msg><play_mddzbid>pass</play_mddzbid>" in block
+    assert "<play_mddzbid>3 3" not in block
 
     module = games.get("doudizhu")
     monkeypatch.setattr(type(module), "bot", lambda self, state, seat: "3 3")
@@ -697,7 +697,32 @@ def test_requirements_example_follows_the_phase(monkeypatch) -> None:
     block = game_context.build_game_state_context(
         _GrantMatchPlugin([_room(play)], _live_grant(play, 1)), "s1"
     )
-    assert "示例：<play_mddzplay>3 3</play_mddzplay>" in block
+    assert "示例：<msg>我先看看局面。</msg><play_mddzplay>3 3</play_mddzplay>" in block
+
+
+def test_requirements_example_shows_the_whole_reply_shape() -> None:
+    """The example teaches the full reply shape, not a bare tag.
+
+    A ``play_<match>`` tag nested inside ``<msg>`` is silently ignored by the
+    core parser (it burns a retry), so the taught example must place the tag
+    right after ``</msg>`` at the root level.
+    """
+    from tools_turn import play_tool_name
+
+    match = _delegated_match("m-shape")
+    grant = _TurnGrant(match.id, 0, "delegated_human")
+    block = game_context.build_game_state_context(
+        _GrantMatchPlugin([_room(match)], grant), "s1"
+    )
+
+    example = game_context.example_move(match, 0)
+    play = play_tool_name(match.id)
+    expected = (
+        f"示例：<msg>我先看看局面。</msg><{play}>{example}</{play}>"
+        "（标签紧跟<msg>之后、位于回复末尾；"
+        "示例只展示形状与格式，具体动作按本块最新局面决定）。"
+    )
+    assert expected in block
 
 
 def test_requirements_survive_block_degradation(monkeypatch) -> None:

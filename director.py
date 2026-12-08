@@ -107,6 +107,9 @@ _GRANT_RETENTION_S = 300.0
 # A request mark older than this without any response counts as a dead run
 # (failed/aborted) and stops marking the session busy (F3 TTL).
 _LLM_RUN_TTL_S = 300.0
+# How far the one early reminder is re-armed while an LLM run is still open:
+# keeps the reminder from being dropped at its point without busy-waiting.
+_REMIND_RETRY_S = 1.0
 _STAGE_SEEN_LIMIT = 2048
 
 DEFAULT_AGENT_NAME = "nori"
@@ -206,6 +209,12 @@ class TurnGrant:
     # LLM run still can, and never past ``short_ceiling``. 0 = normal mode.
     short_deadline: float = 0.0
     short_ceiling: float = 0.0
+    # When the server turn clock is shorter, the one reminder fires before
+    # the deadline (0 = use the deadline itself).
+    remind_at: float = 0.0
+    # Set when ``deadline``/``remind_at`` move earlier so a sleeping watchdog
+    # recomputes its target instead of oversleeping the shortened window.
+    wake: asyncio.Event = field(default_factory=asyncio.Event)
     turn_task: asyncio.Task[Any] | None = None
     watchdog: asyncio.Task[Any] | None = None
 
@@ -1023,6 +1032,55 @@ class TurnDirector:
             for sid in sorted(marks, key=marks.get)[: len(marks) - keep]:
                 marks.pop(sid, None)
 
+    def _shorten_window(self, grant: TurnGrant) -> None:
+        """Cut the post-failure wait down to ``turn_text_retry_s``.
+
+        Same semantics as the F1 text nudge: ``note_progress`` may still
+        re-arm the watchdog but never past ``short_deadline``; only an open
+        LLM run can buy more time, and never past ``short_ceiling``.
+
+        A server-clock bound grant keeps its one reminder, re-pointed at the
+        shortened deadline with the same lead rule as ``grant_turn``: a stale
+        point would either never fire (it sat past the new deadline, so the
+        reminder is lost for the whole turn) or fire right after the
+        corrective notice (it was parked on an in-flight probe step). Local
+        grants carry no reminder point and stay untouched.
+
+        Moving ``deadline``/``remind_at`` earlier wakes a sleeping watchdog so
+        it recomputes its target instead of oversleeping a shortened window.
+        """
+        now = time.monotonic()
+        retry_s = max(0.5, float(_cfg(self._plugin, "turn_text_retry_s", 25.0)))
+        timeout_s = float(_cfg(self._plugin, "turn_play_timeout_s", 90.0))
+        before = (grant.deadline, grant.remind_at)
+        grant.short_deadline = now + retry_s
+        grant.short_ceiling = now + max(retry_s, timeout_s)
+        grant.deadline = min(grant.deadline, grant.short_deadline)
+        if grant.remind_at > 0:
+            probe = self._probe_deadline(grant)
+            remaining = probe - now
+            if remaining > 0:
+                grant.remind_at = probe - min(retry_s, remaining / 2)
+            else:
+                grant.remind_at = 0.0  # past the deadline: nothing is deliverable
+        if (grant.deadline, grant.remind_at) != before:
+            grant.wake.set()
+
+    def _probe_deadline(self, grant: TurnGrant) -> float:
+        """Earliest of the silence deadline and the live online turn deadline.
+
+        ``grant.deadline`` is a *silence* timeout that ``note_progress`` keeps
+        extending, while an online notice is only deliverable while the server
+        turn is still current (``turn_is_current()`` drops it afterwards).
+        Scheduling the one reminder must therefore be bounded by the live
+        online deadline; the local silence window itself stays untouched.
+        """
+        room = getattr(grant, "room", None)
+        online = float(getattr(room, "deadline", 0.0) or 0.0)
+        if online > 0.0:
+            return min(grant.deadline, online)
+        return grant.deadline
+
     async def _text_nudge(self, grant: TurnGrant, *, spawned_at: float) -> None:
         """Corrective nudge after a text-only reply (F1); shortens the window.
 
@@ -1052,6 +1110,10 @@ class TurnDirector:
             return  # real tool work since the reply: a multi-step turn
         if self._llm_req.get(run_key, 0.0) > spawned_at:
             return  # a newer run opened; its own response re-arms if needed
+        if grant.nudged and grant.text_nudges == 0:
+            # The watchdog already spent this grant's one reminder; a reply to
+            # that reminder must not earn a second notice for the same grant.
+            return
         rooms = _rooms_of(self._plugin)
         getter = getattr(rooms, "get_room", None)
         room = getter(grant.match_id) if callable(getter) else None
@@ -1087,12 +1149,7 @@ class TurnDirector:
         # shortened deadline must lead straight to the fill, not to a second
         # generic reminder that re-arms the full window.
         grant.nudged = True
-        now = time.monotonic()
-        retry_s = max(0.5, float(_cfg(self._plugin, "turn_text_retry_s", 25.0)))
-        timeout_s = float(_cfg(self._plugin, "turn_play_timeout_s", 90.0))
-        grant.short_deadline = now + retry_s
-        grant.short_ceiling = now + max(retry_s, timeout_s)
-        grant.deadline = min(grant.deadline, grant.short_deadline)
+        self._shorten_window(grant)
         logger.info(
             "turn director: text-only reply, corrective nudge sent (%s seat %s, %s/%s)",
             grant.match_id,
@@ -1124,12 +1181,22 @@ class TurnDirector:
 
         ``reason="format"`` marks a syntactic rejection (tag nested in
         ``<msg>``, attribute-form / empty body) versus an illegal action.
+
+        Every rejection also shortens the wait to ``turn_text_retry_s`` (the
+        F1 window), so a model that exhausts the budget or loses the notice
+        send cannot sit out the full silence timeout.
         """
         if self._stopping or not self._is_current(grant):
             return
         # Record first: even a budgeted-out rejection keeps its context trail.
         if (grant.match_kind or self._match_kind(grant.match_id)) != "uno":
             grant.last_rejection = (str(move or "").strip(), str(error or "").strip())
+        # Every failed submission shortens the wait (same F1 window), including
+        # an exhausted budget and a failed notice send: the model must not sit
+        # out the full silence timeout before the rule bot takes over.
+        # ``nudged`` stays untouched on purpose — the watchdog's one reminder
+        # is still available.
+        self._shorten_window(grant)
         cap = int(_cfg(self._plugin, "turn_text_retry_max", 2))
         if grant.tag_retries >= max(0, cap):
             return
@@ -1376,6 +1443,19 @@ class TurnDirector:
             )
             if snap.get("deadline") is not None:
                 grant.deadline = min(grant.deadline, float(snap["deadline"]))
+                # The server turn clock is shorter: fire the one reminder just
+                # before that deadline, while ``turn_is_current()`` still holds
+                # (online notices are dropped once the deadline has passed).
+                # The lead is capped at half of what is left, so a server clock
+                # shorter than ``turn_text_retry_s`` cannot arm the reminder at
+                # "now" and burn it before the model ever answered.
+                now = time.monotonic()
+                remaining = grant.deadline - now
+                if remaining > 0:
+                    retry_s = max(
+                        0.5, float(_cfg(self._plugin, "turn_text_retry_s", 25.0))
+                    )
+                    grant.remind_at = grant.deadline - min(retry_s, remaining / 2)
             grant.session_id = await self._resolve_session(room, match_id)
             grant.shared_session = grant.session_id == GAME_SID
             self._grants[match_id] = grant
@@ -1691,6 +1771,58 @@ class TurnDirector:
                 if self._stopping or getattr(self._plugin, "stopping", False):
                     return
                 in_flight = await self._turn_in_flight(grant)
+                if (
+                    grant.remind_at > 0
+                    and not grant.nudged
+                    and time.monotonic() >= grant.remind_at
+                ):
+                    if not in_flight:
+                        grant.remind_at = 0.0  # one attempt only: never busy-wait
+                        match = getattr(room, "match", None)
+                        if match is not None and await self._nudge(grant, match):
+                            grant.nudged = True
+                            logger.info(
+                                "turn director: server-clock bound, reminded "
+                                "before the deadline (%s seat %s)",
+                                grant.match_id, grant.seat,
+                            )
+                        continue
+                    # A run is still answering: keep the one reminder armed
+                    # instead of dropping it, but step the point forward so the
+                    # loop never busy-waits. The probe bound is the earlier of
+                    # the silence deadline and the live online turn deadline:
+                    # past the online one nothing can be delivered at all
+                    # (``turn_is_current()`` is already False), so the point is
+                    # dropped and the normal in-flight handling below takes over.
+                    now = time.monotonic()
+                    probe = self._probe_deadline(grant)
+                    if probe - now > 0.5:
+                        # Step forward, but never onto the probe bound itself: a
+                        # point equal to the deadline wakes with the fallback
+                        # grace attached and lands past it, where an online
+                        # notice can no longer be delivered.
+                        grant.remind_at = now + min(
+                            _REMIND_RETRY_S, (probe - now) / 2
+                        )
+                        continue
+                    # Brink: an open run that never answers (request mark
+                    # without a response, valid for ``_LLM_RUN_TTL_S``) would
+                    # otherwise push the point past the deadline and lose the
+                    # reminder for the whole turn. Spend it here — the last
+                    # moment an online notice is still deliverable — instead of
+                    # dropping it. One attempt only; the fill path below is
+                    # untouched.
+                    grant.remind_at = 0.0
+                    if now < probe and not grant.nudged:
+                        match = getattr(room, "match", None)
+                        if match is not None and await self._nudge(grant, match):
+                            grant.nudged = True
+                            logger.info(
+                                "turn director: server-clock bound, reminded at "
+                                "the brink of the deadline (%s seat %s)",
+                                grant.match_id, grant.seat,
+                            )
+                    continue
                 if in_flight:
                     # Progress observed: extend the silence window and keep
                     # waiting. In F1 short-window mode the extension is capped
@@ -1729,6 +1861,13 @@ class TurnDirector:
                         "(%s seat %s)",
                         grant.match_id, grant.seat,
                     )
+                elif time.monotonic() < grant.deadline:
+                    # The window moved while we were checking: a rejection (or
+                    # the F1 corrective) re-pointed the reminder into the future
+                    # and shortened the deadline, so this wake was for the old
+                    # reminder point. Never fill before the deadline — the model
+                    # keeps the retry window it was just given.
+                    continue
                 snap = await room.turn_snapshot(grant.seat)
                 if not self._is_current(grant):
                     return
@@ -1859,17 +1998,38 @@ class TurnDirector:
 
         ``grant.deadline`` is a *silence* deadline: ``note_progress`` pushes it
         forward whenever the host does real work on the turn, and the watchdog
-        loop re-arms itself instead of filling a live turn.
+        loop re-arms itself instead of filling a live turn. A pending
+        ``grant.remind_at`` (server-clock bound grant) wakes the loop earlier
+        so the one reminder can still be delivered while the turn is current.
+        ``grant.wake`` short-circuits the sleep when ``_shorten_window`` moves
+        the deadline/reminder point earlier than the current target.
+
+        The fallback grace only belongs to the *deadline*: waking early for the
+        reminder must not add it, or a short server clock (lead < grace) would
+        push the reminder past the deadline, where online notices are dropped.
         """
+        woke_for_reminder = False
         while True:
             if self._stopping or getattr(self._plugin, "stopping", False):
                 return
             if grant.state != ST_ACTIVE:
                 return
-            remaining = grant.deadline - time.monotonic()
+            grant.wake.clear()
+            target = grant.deadline
+            if grant.remind_at > 0 and not grant.nudged:
+                target = min(target, grant.remind_at)
+            remaining = target - time.monotonic()
             if remaining <= 0:
+                woke_for_reminder = target < grant.deadline
                 break
-            await asyncio.sleep(min(remaining, 5.0))
+            try:
+                await asyncio.wait_for(grant.wake.wait(), timeout=min(remaining, 5.0))
+            except asyncio.TimeoutError:
+                pass  # target reached (or the 5s re-check slice elapsed)
+        if woke_for_reminder:
+            # The deadline has not passed yet: handle the reminder now. A later
+            # wake on the deadline itself still gets the grace before any fill.
+            return
         grace = float(_cfg(self._plugin, "turn_fallback_delay_s", 1.0))
         if grace <= 0:
             return
