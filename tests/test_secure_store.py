@@ -138,8 +138,7 @@ def test_windows_file_disposition_passes_a_single_byte_boolean():
 
 
 @posix
-@pytest.mark.parametrize("operation", ["read", "write", "remove"])
-def test_posix_tightens_only_the_store_directory(tmp_path, monkeypatch, operation):
+def test_posix_ignores_directory_mode_and_owner(tmp_path, monkeypatch):
     intermediate = tmp_path / "parent"
     parent = intermediate / "data"
     parent.mkdir(parents=True)
@@ -150,80 +149,40 @@ def test_posix_tightens_only_the_store_directory(tmp_path, monkeypatch, operatio
     chmod = Mock(wraps=os.fchmod)
     monkeypatch.setattr(os, "fchmod", chmod)
 
-    if operation == "read":
-        assert store.read_secret_json(path) == {"original": True}
-    elif operation == "write":
-        store.write_secret_json(path, {"original": False})
-    else:
-        store.remove_local_file(path)
-
-    # Only the directory holding the store is tightened. An ancestor keeps the
-    # mode its owner gave it, and is never opened for a permission change.
-    assert stat.S_IMODE(parent.stat().st_mode) == 0o755
+    assert store.read_secret_json(path) == {"original": True}
+    store.write_secret_json(path, {"original": False})
+    store.remove_local_file(path)
+    # Directory mode bits are the host's business; only newly created files are tightened.
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o775
     assert stat.S_IMODE(intermediate.stat().st_mode) == 0o775
-    assert [call.args[1] for call in chmod.call_args_list] == [0o755]
-    if operation == "write":
-        assert store.read_secret_json(path) == {"original": False}
-    elif operation == "remove":
-        assert not path.exists()
+    assert [call.args[1] for call in chmod.call_args_list] == [0o600]
 
 
 @posix
-@pytest.mark.parametrize("failure", ["raises", "noop"])
-def test_posix_refuses_a_store_directory_that_cannot_be_tightened(
-    tmp_path, monkeypatch, failure
-):
-    parent = tmp_path / "data"
-    parent.mkdir()
-    path = parent / "install.json"
-    store.write_secret_json(path, {"original": True})
-    parent.chmod(0o775)
-    chmod = Mock(side_effect=PermissionError if failure == "raises" else None)
-    monkeypatch.setattr(os, "fchmod", chmod)
+def test_posix_ignores_owner_mismatch_from_bind_mounts(tmp_path, monkeypatch):
+    """Docker: the process is root while the mounted data directory belongs to
+    another uid, and an earlier account may have left 0644 credentials behind."""
+    path = tmp_path / "install.json"
+    path.write_text('{"instance_token":"x"}')
+    path.chmod(0o644)
+    real_fstat, real_stat = os.fstat, os.stat
 
-    for operation in (
-        store.read_secret_json,
-        lambda p: store.write_secret_json(p, {}),
-        store.remove_local_file,
-    ):
-        with pytest.raises(store.StorageError, match="^permissions$"):
-            operation(path)
-    assert chmod.call_count == 3
-    assert stat.S_IMODE(parent.stat().st_mode) == 0o775
-    assert json.loads(path.read_bytes()) == {"original": True}
+    def foreign(info):
+        return SimpleNamespace(
+            st_mode=info.st_mode, st_nlink=info.st_nlink, st_uid=os.geteuid() + 1
+        )
 
-
-@posix
-@pytest.mark.parametrize("owner", ["foreign", "root"])
-def test_posix_does_not_chmod_writable_ancestor_owned_by_another_user(
-    tmp_path, monkeypatch, owner
-):
-    uid = os.geteuid()
-    if owner == "root" and uid == 0:
-        pytest.skip("root is not a foreign owner when running as root")
-    parent = tmp_path / "ancestor"
-    path = parent / "data" / "install.json"
-    store.write_secret_json(path, {"original": True})
-    parent.chmod(0o775)
-    parent_info = parent.stat()
-    real_fstat = os.fstat
-
-    def fstat(fd):
-        info = real_fstat(fd)
-        if (info.st_dev, info.st_ino) == (parent_info.st_dev, parent_info.st_ino):
-            return SimpleNamespace(
-                st_mode=info.st_mode, st_uid=0 if owner == "root" else uid + 1
-            )
-        return info
-
-    chmod = Mock()
-    monkeypatch.setattr(os, "fstat", fstat)
-    monkeypatch.setattr(os, "fchmod", chmod)
-    reason = "permissions" if owner == "root" else "owner_mismatch"
-    with pytest.raises(store.StorageError, match=f"^{reason}$"):
-        store.read_secret_json(path)
-    chmod.assert_not_called()
-    assert stat.S_IMODE(parent.stat().st_mode) == 0o775
+    # Keep feature detection stable while substituting just the leaf metadata.
+    probe = store.platform_capability()
+    monkeypatch.setattr(store, "platform_capability", lambda: probe)
+    monkeypatch.setattr(os, "fstat", lambda fd: foreign(real_fstat(fd)))
+    monkeypatch.setattr(os, "stat", lambda *a, **k: foreign(real_stat(*a, **k)))
+    assert store.read_secret_json(path) == {"instance_token": "x"}
+    store.write_secret_json(path, {"instance_token": "y"})
+    store.check_writable(path)
+    assert store.read_secret_json(path) == {"instance_token": "y"}
+    store.remove_local_file(path)
+    assert not path.exists()
 
 
 @posix
@@ -486,75 +445,21 @@ def test_posix_honours_a_restrictive_umask_for_new_files(tmp_path):
 
 
 @posix
-def test_posix_refuses_an_existing_secret_that_is_not_private(tmp_path, monkeypatch):
-    path = tmp_path / "install.json"
-    path.write_text('{"ok":true}')
-    chmod = Mock()
-    monkeypatch.setattr(os, "fchmod", chmod)
-    # A credential that was exposed once is reported, never repaired on a read.
+def test_posix_reads_existing_files_regardless_of_mode(tmp_path):
+    secret, advisory = tmp_path / "install.json", tmp_path / "resume.json"
+    secret.write_text('{"ok":true}')
+    advisory.write_text('{"rooms":{}}')
     for mode in (0o644, 0o640, 0o660, 0o700, 0o400):
-        path.chmod(mode)
-        with pytest.raises(store.StorageError, match="^permissions$"):
-            store.read_secret_json(path)
-        assert stat.S_IMODE(path.stat().st_mode) == mode
-    chmod.assert_not_called()
-    path.chmod(0o600)
-    assert store.read_secret_json(path) == {"ok": True}
-
-
-@posix
-def test_posix_advisory_file_keeps_its_mode_but_must_stay_unwritable_by_others(
-    tmp_path,
-):
-    path = tmp_path / "resume.json"
-    path.write_text('{"rooms":{}}')
-    path.chmod(0o644)
-    # Advisory data from an older version is read as is, never rewritten.
-    assert store.read_advisory_json(path) == {"rooms": {}}
-    assert stat.S_IMODE(path.stat().st_mode) == 0o644
-    for mode in (0o664, 0o666):
-        path.chmod(mode)
-        with pytest.raises(store.StorageError, match="^permissions$"):
-            store.read_advisory_json(path)
-        assert stat.S_IMODE(path.stat().st_mode) == mode
-    store.write_advisory_json(path, {"rooms": {}})
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-
-
-@posix
-def test_posix_foreign_file_is_neither_healed_replaced_nor_removed(
-    tmp_path, monkeypatch
-):
-    path = tmp_path / "install.json"
-    path.write_text('{"secret":"original"}')
-    path.chmod(0o644)
-    inspect = os.stat
-
-    def foreign_stat(filename, *args, **kwargs):
-        info = inspect(filename, *args, **kwargs)
-        if filename != path.name:
-            return info
-        return SimpleNamespace(
-            st_mode=info.st_mode, st_nlink=1, st_uid=os.geteuid() + 1
-        )
-
-    # Keep feature detection stable while substituting just the leaf metadata.
-    probe = store.platform_capability()
-    with monkeypatch.context() as patch:
-        patch.setattr(store, "platform_capability", lambda: probe)
-        patch.setattr(os, "stat", foreign_stat)
-        chmod = Mock()
-        patch.setattr(os, "fchmod", chmod)
-        for operation in (
-            store.read_secret_json,
-            store.remove_local_file,
-            lambda file: store.write_secret_json(file, {}),
-        ):
-            with pytest.raises(store.StorageError, match="^owner_mismatch$"):
-                operation(path)
-        chmod.assert_not_called()
-    assert path.read_text() == '{"secret":"original"}'
-    assert stat.S_IMODE(path.stat().st_mode) == 0o644
+        secret.chmod(mode)
+        assert store.read_secret_json(secret) == {"ok": True}
+        assert stat.S_IMODE(secret.stat().st_mode) == mode
+    for mode in (0o644, 0o664, 0o666):
+        advisory.chmod(mode)
+        assert store.read_advisory_json(advisory) == {"rooms": {}}
+        assert stat.S_IMODE(advisory.stat().st_mode) == mode
+    store.write_secret_json(secret, {"ok": False})
+    assert store.read_secret_json(secret) == {"ok": False}
+    assert stat.S_IMODE(secret.stat().st_mode) == 0o600
 
 
 @posix

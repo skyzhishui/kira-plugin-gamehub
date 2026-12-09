@@ -101,7 +101,7 @@ test("state normalization retains the server allow_http flag for login", () => {
 });
 test("credential_storage maps the local reason code and never echoes response text", () => {
   const prefix = "本机无法安全读取或保存在线大厅凭据。";
-  const permissions = "请检查插件数据目录的访问权限；类 Unix 凭据需为当前账户独占的 0600 文件。";
+  const permissions = "运行账户没有权限读写插件数据目录，请修正目录属主或权限。";
   for (const errorCopy of [errorCopyNori, errorCopyKira]) {
     assert.equal(errorCopy("credential_storage", "ignored text", "", "permissions"), prefix + permissions,
       "known reason code keeps the actionable local sentence");
