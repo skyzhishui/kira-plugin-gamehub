@@ -62,17 +62,6 @@ def _path(path: Path) -> Path:
     path = path.absolute()
     if ".." in path.parts or len(path.parts) < 2:
         raise StorageError("unsafe_path")
-    if sys.platform == "win32" and os.name == "nt":
-        # Only local-drive paths. Do not allow NTFS alternate streams or Win32
-        # normalization aliases, including in the leaf used by relative opens.
-        if (
-            len(path.drive) != 2
-            or path.drive[1] != ":"
-            or not path.drive[0].isascii()
-            or not path.drive[0].isalpha()
-            or any(":" in part or part.endswith((".", " ")) for part in path.parts[1:])
-        ):
-            raise StorageError("unsafe_path")
     if sys.platform == "darwin" and path.parts[1] in {"tmp", "var"}:
         alias = Path(path.anchor) / path.parts[1]
         with suppress(OSError, ValueError):
@@ -321,13 +310,6 @@ class _WindowsFiles:
     def directory(self, path: Path, *, create=False):
         with ExitStack() as stack:
             ptr, dword = C.c_void_p, C.c_uint32
-            drive_type = _bind(self.kernel, "GetDriveTypeW", dword, C.c_wchar_p)
-            if drive_type(path.anchor) not in (
-                2,
-                3,
-                6,
-            ):  # Removable, fixed, or RAM disk.
-                raise StorageError("unsafe_path")
             open_root = _bind(
                 self.kernel,
                 "CreateFileW",
