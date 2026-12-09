@@ -197,6 +197,37 @@ def test_posix_leaves_writable_sticky_ancestor_unchanged(tmp_path):
     assert stat.S_IMODE(shared.stat().st_mode) == 0o1777
 
 
+@posix
+def test_posix_opens_a_directory_under_search_only_ancestors(tmp_path):
+    """Android/Termux: /data and /data/data grant search but not read access,
+    so the store directory cannot be opened one component at a time."""
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "data").mkdir()
+    locked.chmod(0o111)
+    path = locked / "data" / "install.json"
+    try:
+        store.write_secret_json(path, {"ok": True})
+        assert store.check_writable(path) is None
+        assert store.read_secret_json(path) == {"ok": True}
+        store.remove_local_file(path)
+        assert not path.exists()
+    finally:
+        locked.chmod(0o755)
+
+
+@posix
+def test_posix_never_follows_a_symlinked_ancestor(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "data").mkdir()
+    (tmp_path / "link").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(OSError), store._posix_directory(tmp_path / "link" / "data"):
+        pass
+
+
 def test_absence_does_not_require_platform_apis(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "sys", SimpleNamespace(platform="win32"))
     unavailable = Mock(side_effect=store.StorageError("unsupported"))

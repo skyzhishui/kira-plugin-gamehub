@@ -119,22 +119,41 @@ def _posix_file(info: os.stat_result) -> None:
 @contextmanager
 def _posix_directory(path: Path, *, create: bool = False):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    # A directory that can only be searched, not listed (Android /data), cannot
+    # be opened component by component: each ancestor needs read access. Open
+    # the target by name once no component of the path is a link, so the
+    # kernel never follows one; O_NOFOLLOW then guards the leaf itself.
+    for part in path.parents:
+        if stat.S_ISLNK(part.lstat().st_mode):
+            raise StorageError("unsafe_path")
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        if not create:
+            raise
+        fd = _posix_create(path, flags)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _posix_create(path: Path, flags: int) -> int:
     fd = os.open(path.anchor, flags)
     try:
         for part in path.parts[1:]:
             try:
                 child = os.open(part, flags, dir_fd=fd)
             except FileNotFoundError:
-                if not create:
-                    raise
                 with suppress(FileExistsError):
                     os.mkdir(part, 0o700, dir_fd=fd)
                 child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
-        yield fd
-    finally:
+    except BaseException:
         os.close(fd)
+        raise
+    return fd
 
 
 def _posix_read(path: Path, limit: int) -> bytes:
