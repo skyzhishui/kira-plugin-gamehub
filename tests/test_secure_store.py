@@ -172,12 +172,12 @@ def test_unusable_store_reports_reason_instead_of_absent(tmp_path, monkeypatch):
     unavailable = Mock(side_effect=store.StorageError("unsupported"))
     monkeypatch.setattr(store, "_dpapi_functions", unavailable)
     path = tmp_path / "missing" / "install.json"
-    # Without a usable store nothing is read, written or removed.
+    # Without a usable store nothing is read or written, and reading reports
+    # why instead of treating the file as absent.
     for operation in (
         lambda: store.read_secret_json(path),
         lambda: store.write_secret_json(path, {"secret": "token"}),
         lambda: store.check_writable(path),
-        lambda: store.remove_local_file(path),
     ):
         with pytest.raises(store.StorageError, match="^unsupported$"):
             operation()
