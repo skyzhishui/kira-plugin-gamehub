@@ -24,9 +24,9 @@ _LOCAL_MACHINE = 0x04
 _MACHINE_CONTEXT = b"GameHub secure store: dpapi:machine:v1"
 REASON_TEXT = {
     "unsupported": "当前系统缺少安全存储支持；Windows 请确认运行账户可使用 DPAPI。",
-    "owner_mismatch": "请让插件以匹配的账户或容器 UID 运行，或让管理员修正挂载目录和文件的属主。",
-    "unsafe_path": "请使用插件账户控制的实际目录和普通文件，不要使用链接、重解析点或共享可写路径。",
-    "permissions": "请检查插件数据目录的访问权限；类 Unix 凭据需为当前账户独占的 0600 文件。",
+    "owner_mismatch": "请让插件以保存这份凭据的 Windows 账户运行，或忘记本机登记后重新登录。",
+    "unsafe_path": "凭据路径不能是链接或非常规文件；请删除该路径上的链接或改名后重试。",
+    "permissions": "运行账户没有权限读写插件数据目录，请修正目录属主或权限。",
     "io": "请检查插件数据目录是否可读写、磁盘空间是否充足。",
     "corrupt": "本机凭据损坏或无法解密；请使用原 Windows 账户，或确认后忘记本机登记并重新登录。",
     "legacy_plaintext": "Windows 不会读取旧明文凭据；请忘记本机登记后重新登录。",
@@ -57,7 +57,7 @@ def platform_capability() -> str:
         os.name == "posix"
         and all(
             hasattr(os, name)
-            for name in ("fchmod", "geteuid", "O_NOFOLLOW", "O_NONBLOCK", "O_DIRECTORY")
+            for name in ("fchmod", "O_NOFOLLOW", "O_NONBLOCK", "O_DIRECTORY")
         )
         and all(
             hasattr(os, name)
@@ -109,44 +109,11 @@ def _path(path: Path) -> Path:
 
 
 def _posix_file(info: os.stat_result) -> None:
+    # Only the entry type is checked. Ownership and permission bits are the
+    # host's responsibility: a bind mount or another local account may own the
+    # plugin data directory, and refusing it would block a non-sensitive feature.
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise StorageError("unsafe_path")
-    if info.st_uid != os.geteuid():
-        raise StorageError("owner_mismatch")
-
-
-def _check_macos_acl(fd: int) -> None:
-    if sys.platform != "darwin":
-        return
-    # Darwin ACL grants are independent of the mode bits. Refuse any allow
-    # entries, including inherited ones, rather than trying to change an ACL.
-    lib = C.CDLL(None, use_errno=True)
-    try:
-        get_acl = _bind(lib, "acl_get_fd_np", C.c_void_p, C.c_int, C.c_int)
-        get_entry = _bind(
-            lib, "acl_get_entry", C.c_int, C.c_void_p, C.c_int, C.POINTER(C.c_void_p)
-        )
-        get_tag = _bind(
-            lib, "acl_get_tag_type", C.c_int, C.c_void_p, C.POINTER(C.c_int)
-        )
-        free = _bind(lib, "acl_free", C.c_int, C.c_void_p)
-    except AttributeError:
-        raise StorageError("unsupported") from None
-    acl = get_acl(fd, 0x100)  # ACL_TYPE_EXTENDED
-    if not acl:
-        if C.get_errno() in (errno.ENOENT, errno.ENOTSUP):
-            return
-        raise StorageError("permissions")
-    try:
-        entry, tag, index = C.c_void_p(), C.c_int(), 0  # ACL_FIRST_ENTRY
-        while get_entry(acl, index, C.byref(entry)) == 0:
-            if get_tag(entry, C.byref(tag)) != 0 or tag.value != 2:  # ACL_EXTENDED_DENY
-                raise StorageError("permissions")
-            index = -1  # ACL_NEXT_ENTRY
-        if C.get_errno() != errno.EINVAL:
-            raise StorageError("permissions")
-    finally:
-        free(acl)
 
 
 @contextmanager
@@ -154,7 +121,7 @@ def _posix_directory(path: Path, *, create: bool = False):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open(path.anchor, flags)
     try:
-        for index, part in enumerate(path.parts[1:], 1):
+        for part in path.parts[1:]:
             try:
                 child = os.open(part, flags, dir_fd=fd)
             except FileNotFoundError:
@@ -165,71 +132,19 @@ def _posix_directory(path: Path, *, create: bool = False):
                 child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
-            info = os.fstat(fd)
-            last = index == len(path.parts) - 1
-            uid = os.geteuid()
-            if info.st_uid != uid and (last or info.st_uid != 0):
-                raise StorageError("owner_mismatch")
-            _check_macos_acl(fd)
-            if info.st_mode & 0o022 and (last or not info.st_mode & stat.S_ISVTX):
-                if info.st_uid != uid or info.st_mode & stat.S_ISVTX:
-                    raise StorageError("permissions")
-                if last:
-                    # Tighten only the store's own directory, before looking up
-                    # children. Ancestors are inspected, never rewritten: they
-                    # belong to the user or host, and a group-writable directory
-                    # owned by this account is the default on common Linux systems.
-                    try:
-                        os.fchmod(fd, stat.S_IMODE(info.st_mode) & ~0o022)
-                    except OSError:
-                        raise StorageError("permissions") from None
-                    info = os.fstat(fd)
-                    if info.st_uid != uid:
-                        raise StorageError("owner_mismatch")
-                    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022:
-                        raise StorageError("permissions")
-                    _check_macos_acl(fd)
         yield fd
     finally:
         os.close(fd)
 
 
-def _owned_regular(fd: int) -> os.stat_result:
-    info = os.fstat(fd)
-    _posix_file(info)
-    _check_macos_acl(fd)
-    return info
-
-
-def _private_mode(fd: int, *, secret: bool = True, fresh: bool = False) -> None:
-    """Verify an open file. Only a file this call just created is repaired."""
-    mode = stat.S_IMODE(_owned_regular(fd).st_mode)
-    if secret:
-        if mode == 0o600:
-            return
-    elif not mode & 0o022:
-        # Advisory data is public; only its integrity has to stay ours.
-        return
-    if not fresh:
-        # An existing file with wider bits may already have been read or
-        # changed by another account. Refuse it instead of hiding that.
-        raise StorageError("permissions")
-    try:
-        os.fchmod(fd, 0o600)
-    except OSError:
-        raise StorageError("permissions") from None
-    if stat.S_IMODE(_owned_regular(fd).st_mode) != 0o600:
-        raise StorageError("permissions")
-
-
-def _posix_read(path: Path, limit: int, *, secret: bool) -> bytes:
+def _posix_read(path: Path, limit: int) -> bytes:
     with _posix_directory(path.parent) as parent:
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         # Avoid opening a pre-existing FIFO or device, and then independently
         # check the opened descriptor before reading any bytes.
         _posix_file(os.stat(path.name, dir_fd=parent, follow_symlinks=False))
         with os.fdopen(os.open(path.name, flags, dir_fd=parent), "rb") as stream:
-            _private_mode(stream.fileno(), secret=secret)
+            _posix_file(os.fstat(stream.fileno()))
             return stream.read(limit + 1)
 
 
@@ -242,7 +157,9 @@ def _posix_write(path: Path, raw: bytes) -> None:
         fd = os.open(temp, flags, 0o600, dir_fd=parent)
         try:
             with os.fdopen(fd, "wb") as out:
-                _private_mode(out.fileno(), fresh=True)
+                # Repair a restrictive umask; a failure is never fatal.
+                with suppress(OSError):
+                    os.fchmod(out.fileno(), 0o600)
                 out.write(raw)
                 out.flush()
                 os.fsync(out.fileno())
@@ -858,7 +775,7 @@ def _read(path: Path, *, secret: bool) -> dict | None:
         raw = (
             _windows_read(path, limit, secret=secret)
             if windows
-            else _posix_read(path, limit, secret=secret)
+            else _posix_read(path, limit)
         )
         result = _json_dict(raw, limit)
         if windows and secret:

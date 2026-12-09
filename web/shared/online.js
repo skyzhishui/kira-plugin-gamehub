@@ -84,7 +84,7 @@ const ERROR_TEXT_NORI = {
   room_not_found: "房间已经不在了",
   invalid_kind: "服务端没有这个游戏",
   invalid_request: "请求没被服务端接受，刷新后重试",
-  credential_storage: "本机无法安全保存在线大厅凭据：Windows 按当前用户账户加密保存，类 Unix 需要 0600 私有文件；请检查插件数据目录权限或联系管理员",
+  credential_storage: "本机无法安全保存在线大厅凭据；请检查插件数据目录是否可读写，或联系管理员",
   internal: "在线大厅内部错误，已记录日志；请稍后重试或查看服务端日志",
   online_internal: "在线大厅出了点问题，稍后再试",
   // 观战 / 接管 / 执子 / 聊天回补（服务端与插件公开命令）
@@ -171,7 +171,7 @@ const ERROR_TEXT_KIRA = {
   internal_error: "在线服务内部出错了，稍后再试",
   invalid_kind: "服务端没有这个游戏",
   invalid_request: "请求没被服务端接受，刷新后重试",
-  credential_storage: "本机无法安全保存在线大厅凭据：Windows 按当前用户账户加密保存，类 Unix 需要 0600 私有文件；请检查插件数据目录权限或联系管理员",
+  credential_storage: "本机无法安全保存在线大厅凭据；请检查插件数据目录是否可读写，或联系管理员",
   internal: "在线大厅内部错误，已记录日志；请稍后重试或查看服务端日志",
   online_internal: "在线大厅出了点问题，稍后再试",
 };
@@ -291,9 +291,9 @@ export function stateLabel(state) {
 const CREDENTIAL_STORAGE_PREFIX = "本机无法安全读取或保存在线大厅凭据。";
 const CREDENTIAL_STORAGE_REASONS = {
   unsupported: "当前系统缺少安全存储支持；Windows 请确认运行账户可使用 DPAPI。",
-  owner_mismatch: "请让插件以匹配的账户或容器 UID 运行，或让管理员修正挂载目录和文件的属主。",
-  unsafe_path: "请使用插件账户控制的实际目录和普通文件，不要使用链接、重解析点或共享可写路径。",
-  permissions: "请检查插件数据目录的访问权限；类 Unix 凭据需为当前账户独占的 0600 文件。",
+  owner_mismatch: "请让插件以保存这份凭据的 Windows 账户运行，或忘记本机登记后重新登录。",
+  unsafe_path: "凭据路径不能是链接或非常规文件；请删除该路径上的链接或改名后重试。",
+  permissions: "运行账户没有权限读写插件数据目录，请修正目录属主或权限。",
   io: "请检查插件数据目录是否可读写、磁盘空间是否充足。",
   corrupt: "本机凭据损坏或无法解密；请使用原 Windows 账户，或确认后忘记本机登记并重新登录。",
   legacy_plaintext: "Windows 不会读取旧明文凭据；请忘记本机登记后重新登录。",
