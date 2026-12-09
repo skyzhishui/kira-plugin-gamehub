@@ -138,77 +138,49 @@ def test_windows_file_disposition_passes_a_single_byte_boolean():
 
 
 @posix
-def test_posix_ignores_directory_mode_and_owner(tmp_path, monkeypatch):
-    intermediate = tmp_path / "parent"
-    parent = intermediate / "data"
+def test_posix_uses_plain_file_access(tmp_path):
+    """No owner, mode or ancestor checks: the host owns the data directory, the
+    same way the host and every other plugin store their own state."""
+    locked = tmp_path / "locked"
+    parent = locked / "data"
     parent.mkdir(parents=True)
-    path = parent / "install.json"
-    store.write_secret_json(path, {"original": True})
-    intermediate.chmod(0o775)
     parent.chmod(0o775)
-    chmod = Mock(wraps=os.fchmod)
-    monkeypatch.setattr(os, "fchmod", chmod)
-
-    assert store.read_secret_json(path) == {"original": True}
-    store.write_secret_json(path, {"original": False})
-    store.remove_local_file(path)
-    # Directory mode bits are the host's business; only newly created files are tightened.
-    assert stat.S_IMODE(parent.stat().st_mode) == 0o775
-    assert stat.S_IMODE(intermediate.stat().st_mode) == 0o775
-    assert [call.args[1] for call in chmod.call_args_list] == [0o600]
-
-
-@posix
-def test_posix_ignores_owner_mismatch_from_bind_mounts(tmp_path, monkeypatch):
-    """Docker: the process is root while the mounted data directory belongs to
-    another uid, and an earlier account may have left 0644 credentials behind."""
-    path = tmp_path / "install.json"
+    path = parent / "install.json"
     path.write_text('{"instance_token":"x"}')
     path.chmod(0o644)
-    real_fstat, real_stat = os.fstat, os.stat
-
-    def foreign(info):
-        return SimpleNamespace(
-            st_mode=info.st_mode, st_nlink=info.st_nlink, st_uid=os.geteuid() + 1
-        )
-
-    # Keep feature detection stable while substituting just the leaf metadata.
-    probe = store.platform_capability()
-    monkeypatch.setattr(store, "platform_capability", lambda: probe)
-    monkeypatch.setattr(os, "fstat", lambda fd: foreign(real_fstat(fd)))
-    monkeypatch.setattr(os, "stat", lambda *a, **k: foreign(real_stat(*a, **k)))
-    assert store.read_secret_json(path) == {"instance_token": "x"}
-    store.write_secret_json(path, {"instance_token": "y"})
-    store.check_writable(path)
-    assert store.read_secret_json(path) == {"instance_token": "y"}
-    store.remove_local_file(path)
-    assert not path.exists()
-
-
-@posix
-def test_posix_leaves_writable_sticky_ancestor_unchanged(tmp_path):
-    shared = tmp_path / "sticky"
-    shared.mkdir()
-    shared.chmod(0o1777)
-    path = shared / "data" / "install.json"
-    store.write_secret_json(path, {"ok": True})
-    assert store.read_secret_json(path) == {"ok": True}
-    store.remove_local_file(path)
-    assert stat.S_IMODE(shared.stat().st_mode) == 0o1777
+    locked.chmod(0o111)
+    try:
+        store.write_secret_json(path, {"instance_token": "y"})
+        assert store.check_writable(path) is None
+        assert store.read_secret_json(path) == {"instance_token": "y"}
+        store.remove_local_file(path)
+        assert not path.exists()
+    finally:
+        locked.chmod(0o755)
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o775
+    # Creating the directory is left to the first write; it stays private and
+    # nothing but the credential is left behind.
+    fresh = tmp_path / "missing" / "data" / "install.json"
+    store.write_secret_json(fresh, {"ok": True})
+    assert store.read_secret_json(fresh) == {"ok": True}
+    assert stat.S_IMODE(fresh.parent.stat().st_mode) == 0o700
+    assert [entry.name for entry in fresh.parent.iterdir()] == [fresh.name]
 
 
-def test_absence_does_not_require_platform_apis(tmp_path, monkeypatch):
+def test_unusable_store_reports_reason_instead_of_absent(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "sys", SimpleNamespace(platform="win32"))
     unavailable = Mock(side_effect=store.StorageError("unsupported"))
     monkeypatch.setattr(store, "_dpapi_functions", unavailable)
     path = tmp_path / "missing" / "install.json"
-    assert store.read_secret_json(path) is None
-    store.remove_local_file(path)
-    unavailable.assert_not_called()
-    with pytest.raises(store.StorageError, match="^unsupported$"):
-        store.write_secret_json(path, {"secret": "token"})
-    with pytest.raises(store.StorageError, match="^unsupported$"):
-        store.check_writable(path)
+    # Without a usable store nothing is read, written or removed.
+    for operation in (
+        lambda: store.read_secret_json(path),
+        lambda: store.write_secret_json(path, {"secret": "token"}),
+        lambda: store.check_writable(path),
+        lambda: store.remove_local_file(path),
+    ):
+        with pytest.raises(store.StorageError, match="^unsupported$"):
+            operation()
     assert not path.parent.exists()
 
 
@@ -463,30 +435,36 @@ def test_posix_reads_existing_files_regardless_of_mode(tmp_path):
 
 
 @posix
-def test_posix_links_and_nonregular_entries_are_refused(tmp_path):
-    real = tmp_path / "real"
-    real.mkdir()
-    outside = real / "secret.json"
+def test_posix_write_replaces_a_symlink_instead_of_its_target(tmp_path):
+    outside = tmp_path / "outside.json"
     outside.write_text('{"unchanged":true}')
-    outside.chmod(0o644)
-    alias = tmp_path / "alias"
-    alias.symlink_to(real, target_is_directory=True)
-    symlink = tmp_path / "symlink"
-    symlink.symlink_to(outside)
-    hardlink = tmp_path / "hardlink"
-    hardlink.hardlink_to(outside)
-    fifo = tmp_path / "fifo"
-    os.mkfifo(fifo)
-    for path in (alias / outside.name, symlink, hardlink, fifo, real):
-        for operation in (
-            store.read_secret_json,
-            store.remove_local_file,
-            lambda file: store.write_secret_json(file, {}),
-        ):
-            with pytest.raises(store.StorageError, match="^unsafe_path$"):
-                operation(path)
+    path = tmp_path / "install.json"
+    path.symlink_to(outside)
+    store.write_secret_json(path, {"ok": True})
+    # The atomic replace swaps the directory entry; the link target is untouched.
+    assert not path.is_symlink()
+    assert store.read_secret_json(path) == {"ok": True}
     assert outside.read_text() == '{"unchanged":true}'
-    assert stat.S_IMODE(outside.stat().st_mode) == 0o644
+
+
+@posix
+def test_posix_reads_through_a_symlink_and_removes_only_the_link(tmp_path):
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"kept":true}')
+    path = tmp_path / "install.json"
+    path.symlink_to(outside)
+    assert store.read_secret_json(path) == {"kept": True}
+    store.remove_local_file(path)
+    assert not path.is_symlink() and not path.exists()
+    assert outside.read_text() == '{"kept":true}'
+
+
+@posix
+def test_posix_removing_an_absent_file_is_a_no_op(tmp_path):
+    path = tmp_path / "missing" / "install.json"
+    store.remove_local_file(path)
+    store.remove_local_file(tmp_path / "absent.json")
+    assert not path.parent.exists()
 
 
 @posix

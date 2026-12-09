@@ -7,8 +7,8 @@ import ctypes as C
 import errno
 import json
 import os
-import stat
 import sys
+import tempfile
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
@@ -53,41 +53,14 @@ def platform_capability() -> str:
     if sys.platform == "win32":
         _dpapi_functions()
         return "windows"
-    if (
-        os.name == "posix"
-        and all(
-            hasattr(os, name)
-            for name in ("fchmod", "O_NOFOLLOW", "O_NONBLOCK", "O_DIRECTORY")
-        )
-        and all(
-            hasattr(os, name)
-            for name in ("supports_dir_fd", "supports_follow_symlinks")
-        )
-        and {os.open, os.mkdir, os.unlink, os.stat, os.rename} <= os.supports_dir_fd
-        and os.stat in os.supports_follow_symlinks
-    ):
+    if os.name == "posix":
         return "posix"
     raise StorageError("unsupported")
 
 
-def _missing(path: Path) -> bool:
-    """Use lstat only as an absence probe; never trust it for a subsequent open."""
-    # Probe from the root so a link with a missing leaf isn't absence.
-    try:
-        for part in (*reversed(path.parents), path):
-            info = part.lstat()
-            if stat.S_ISLNK(info.st_mode) or _is_reparse(
-                getattr(info, "st_file_attributes", 0)
-            ):
-                raise StorageError("unsafe_path")
-    except FileNotFoundError:
-        return True
-    return False
-
-
 def _path(path: Path) -> Path:
     path = path.absolute()
-    if ".." in path.parts or not path.name:
+    if ".." in path.parts or len(path.parts) < 2:
         raise StorageError("unsafe_path")
     if sys.platform == "win32" and os.name == "nt":
         # Only local-drive paths. Do not allow NTFS alternate streams or Win32
@@ -101,72 +74,46 @@ def _path(path: Path) -> Path:
         ):
             raise StorageError("unsafe_path")
     if sys.platform == "darwin" and path.parts[1] in {"tmp", "var"}:
-        # macOS provides these two root-owned aliases, including $TMPDIR.
         alias = Path(path.anchor) / path.parts[1]
-        if alias.lstat().st_uid == 0 and os.readlink(alias) == f"private/{alias.name}":
-            path = Path("/private") / path.relative_to("/")
+        with suppress(OSError, ValueError):
+            if (
+                alias.lstat().st_uid == 0
+                and os.readlink(alias) == f"private/{alias.name}"
+            ):
+                path = Path("/private") / path.relative_to("/")
     return path
 
 
-def _posix_file(info: os.stat_result) -> None:
-    # Only the entry type is checked. Ownership and permission bits are the
-    # host's responsibility: a bind mount or another local account may own the
-    # plugin data directory, and refusing it would block a non-sensitive feature.
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise StorageError("unsafe_path")
-
-
-@contextmanager
-def _posix_directory(path: Path, *, create: bool = False):
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(path.anchor, flags)
-    try:
-        for part in path.parts[1:]:
-            try:
-                child = os.open(part, flags, dir_fd=fd)
-            except FileNotFoundError:
-                if not create:
-                    raise
-                with suppress(FileExistsError):
-                    os.mkdir(part, 0o700, dir_fd=fd)
-                child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        yield fd
-    finally:
-        os.close(fd)
-
-
 def _posix_read(path: Path, limit: int) -> bytes:
-    with _posix_directory(path.parent) as parent:
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-        # Avoid opening a pre-existing FIFO or device, and then independently
-        # check the opened descriptor before reading any bytes.
-        _posix_file(os.stat(path.name, dir_fd=parent, follow_symlinks=False))
-        with os.fdopen(os.open(path.name, flags, dir_fd=parent), "rb") as stream:
-            _posix_file(os.fstat(stream.fileno()))
-            return stream.read(limit + 1)
+    # Plain file access, exactly like the host's own config and the other
+    # plugins: the host owns the data directory, so no ownership, permission
+    # or link checks are layered on top of the operating system here.
+    with open(path, "rb") as stream:
+        return stream.read(limit + 1)
 
 
 def _posix_write(path: Path, raw: bytes) -> None:
-    with _posix_directory(path.parent, create=True) as parent:
-        with suppress(FileNotFoundError):
-            _posix_file(os.stat(path.name, dir_fd=parent, follow_symlinks=False))
-        temp = f".{path.stem}-{uuid4().hex}"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-        fd = os.open(temp, flags, 0o600, dir_fd=parent)
-        try:
-            with os.fdopen(fd, "wb") as out:
-                # Repair a restrictive umask; a failure is never fatal.
-                with suppress(OSError):
-                    os.fchmod(out.fileno(), 0o600)
-                out.write(raw)
-                out.flush()
-                os.fsync(out.fileno())
-            os.replace(temp, path.name, src_dir_fd=parent, dst_dir_fd=parent)
-        finally:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.stem}-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            # mkstemp honours the umask; the store always writes 0600.
             with suppress(OSError):
-                os.unlink(temp, dir_fd=parent)
+                os.fchmod(out.fileno(), 0o600)
+            out.write(raw)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            with suppress(OSError):
+                os.unlink(temporary)
+
+
+def _posix_remove(path: Path) -> None:
+    with suppress(FileNotFoundError):
+        os.unlink(path)
 
 
 def _bind(lib, name, result, *args):
@@ -766,8 +713,6 @@ def _json_dict(raw: bytes, limit: int) -> dict:
 def _read(path: Path, *, secret: bool) -> dict | None:
     try:
         path = _path(path)
-        if _missing(path):
-            return None
         windows = platform_capability() == "windows"
         limit = (
             (_MAX_ENVELOPE if windows else _MAX_PAYLOAD) if secret else _MAX_ADVISORY
@@ -857,14 +802,10 @@ def write_advisory_json(path: Path, payload: dict) -> None:
 def remove_local_file(path: Path) -> None:
     try:
         path = _path(path)
-        if _missing(path):
-            return
         if sys.platform == "win32":
             _WindowsFiles().remove(path)
-        elif platform_capability() == "posix":
-            with _posix_directory(path.parent) as parent:
-                _posix_file(os.stat(path.name, dir_fd=parent, follow_symlinks=False))
-                os.unlink(path.name, dir_fd=parent)
+        else:
+            _posix_remove(path)
     except FileNotFoundError:
         return
     except OSError as exc:
