@@ -123,9 +123,15 @@ def _posix_directory(path: Path, *, create: bool = False):
     # be opened component by component: each ancestor needs read access. Open
     # the target by name once no component of the path is a link, so the
     # kernel never follows one; O_NOFOLLOW then guards the leaf itself.
-    for part in path.parents:
-        if stat.S_ISLNK(part.lstat().st_mode):
-            raise StorageError("unsafe_path")
+    try:
+        for part in path.parents:
+            if stat.S_ISLNK(part.lstat().st_mode):
+                raise StorageError("unsafe_path")
+    except FileNotFoundError:
+        # Missing ancestors are created below; a link whose target is absent
+        # still raises unsafe_path and never reaches the fallback.
+        if not create:
+            raise
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:

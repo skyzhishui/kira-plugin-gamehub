@@ -228,6 +228,24 @@ def test_posix_never_follows_a_symlinked_ancestor(tmp_path):
         pass
 
 
+@posix
+def test_posix_creates_missing_ancestors_on_first_write(tmp_path):
+    path = tmp_path / "missing" / "data" / "install.json"
+    store.write_secret_json(path, {"ok": True})
+    assert store.read_secret_json(path) == {"ok": True}
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+
+
+@posix
+def test_posix_does_not_create_through_a_dangling_symlink(tmp_path):
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "nowhere", target_is_directory=True)
+    path = link / "data" / "install.json"
+    with pytest.raises(store.StorageError, match="^unsafe_path$"):
+        store.write_secret_json(path, {"ok": True})
+    assert not (tmp_path / "nowhere").exists()
+
+
 def test_absence_does_not_require_platform_apis(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "sys", SimpleNamespace(platform="win32"))
     unavailable = Mock(side_effect=store.StorageError("unsupported"))
