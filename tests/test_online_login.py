@@ -633,9 +633,11 @@ async def test_login_and_preference_report_unsupported_storage_without_enrolling
     link = OnlineLink(tmp_path, authority)
     try:
         await link.start()
-        assert link.state()["configured"] is False
-        with pytest.raises(OnlineError, match="^not_configured$"):
+        # Nothing is stored; reading it reports why instead of "absent".
+        assert link.state()["configured"] is True
+        with pytest.raises(OnlineError, match="^credential_storage$") as error:
             await link.connect()
+        assert error.value.reason == "unsupported"
         for operation in (link.set_auto_login(True), link.login(ORIGIN, FIXED)):
             with pytest.raises(OnlineError, match="^credential_storage$") as error:
                 await operation
