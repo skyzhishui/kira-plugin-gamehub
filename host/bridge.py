@@ -81,6 +81,14 @@ class MatchWSHub:
                 else:
                     await asyncio.wait_for(sending, send_timeout)
                 delivered += 1
+            except asyncio.TimeoutError:
+                self.unsubscribe(match_id, websocket)
+                # A live but unsubscribed socket still answers heartbeat pings.
+                # Close with a retryable code so the page reconnects and backfills.
+                try:
+                    await asyncio.wait_for(websocket.close(code=1013), 1)
+                except Exception:  # noqa: BLE001 - close failure must not stop fan-out
+                    pass
             except Exception:  # noqa: BLE001 - a broken socket must not break fan-out
                 self.unsubscribe(match_id, websocket)
         return delivered

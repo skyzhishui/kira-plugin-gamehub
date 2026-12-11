@@ -150,8 +150,9 @@ async def test_local_receipt_requires_persistence_or_actual_delivery(
         runtime_module.ws_hub.unsubscribe("receipt", socket)
 
 
+@pytest.mark.parametrize("close_hangs", [False, True])
 async def test_screenshot_times_out_stalled_subscriber_and_continues_fanout(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, close_hangs
 ):
     helper, adapter, _ = _modules()
     runtime_module = _load_runtime()
@@ -174,6 +175,11 @@ async def test_screenshot_times_out_stalled_subscriber_and_continues_fanout(
     class Slow:
         send_json = staticmethod(stall)
 
+        async def close(self, *, code):
+            self.close_code = code
+            if close_hangs:
+                await asyncio.Future()
+
     slow, healthy = Slow(), _Socket()
     hub = runtime_module.ws_hub
     hub.subscribe("bounded", slow)
@@ -187,9 +193,10 @@ async def test_screenshot_times_out_stalled_subscriber_and_continues_fanout(
             helper.send_screenshot(
                 plugin, event, helper.delivery_target(plugin, event), PNG
             ),
-            1,
+            2,
         )
         assert cancelled.is_set()
+        assert slow.close_code == 1013
         assert len(healthy.frames) == 1
         assert hub.subscriber_count("bounded") == 1
     finally:

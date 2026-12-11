@@ -124,3 +124,9 @@ chess metadata. The 29 shared hashes still match. Whole-repository Ruff checks
 retain the pre-existing 78 lint findings and 58 formatting candidates; no new
 lint findings were introduced in changed files. No production service, external
 IM, or deployment was exercised.
+
+The next bot pass identified a recovery gap: removing a timed-out subscriber
+alone leaves its heartbeat connection healthy but silently without chat updates.
+Timeout handling now attempts a one-second bounded close with retryable code
+1013, so the existing client reconnects and backfills. Both successful and
+stalled close paths are covered; later subscribers still receive the frame.
