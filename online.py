@@ -1799,9 +1799,9 @@ class OnlineLink:
     async def agent_observation(self, *, include_actions: bool = True) -> dict | None:
         """Read the current room without subscribing, seating, or exposing private data."""
         try:  # production: plugin package
-            from .observation import RECENT_ACTIONS, online_observation
+            from .observation import RECENT_ACTIONS, online_observation, with_public_log
         except ImportError:  # standalone plugin tests import top-level modules
-            from observation import RECENT_ACTIONS, online_observation
+            from observation import RECENT_ACTIONS, online_observation, with_public_log
 
         snapshot = self.role_view("agent")
         if snapshot is None or not isinstance(snapshot.get("view"), dict):
@@ -1839,14 +1839,8 @@ class OnlineLink:
             if isinstance(row.get("cards"), list):
                 entry["cards"] = row["cards"]
             rows[row["seq"]] = entry
-        # Reapply the allowlist, including public card validation, after adding logs.
-        try:  # production: plugin package
-            from .public_view import public_match
-        except ImportError:  # standalone plugin tests import top-level modules
-            from public_view import public_match
-
-        result["log"] = [rows[key] for key in sorted(rows)][-RECENT_ACTIONS:]
-        return public_match(result)
+        log = [rows[key] for key in sorted(rows)][-RECENT_ACTIONS:]
+        return with_public_log(result, log)
 
     def _room_view(self, room: dict | None) -> dict | None:
         return (
@@ -3568,6 +3562,11 @@ class OnlineLink:
                     role, f"/v1/rooms/{room}/moves", query={"since": since}
                 )
             )
+            if role.kind == "agent":
+                latest = self._current_room(role)
+                if (self._roles.get("agent") is not role or latest is None
+                        or latest["room_id"] != room):
+                    raise OnlineError("not_in_room", 409)
             return self._moves_page(page)
         if typ == "room.takeover":
             if payload:
@@ -3703,6 +3702,11 @@ class OnlineLink:
             if kind != "human":
                 raise OnlineError("forbidden", 403)
             return self._set_control(self._require_role(kind), room, payload)
+        if typ == "room.move.history" and kind == "agent":
+            # Optional reads must not consume a deadline-bound move's write gate.
+            return await self._human_extension(
+                self._require_role(kind), typ, room, payload, rid
+            )
         revision = self._control_revision
         async with self._gate:
             role = self._require_role(kind)

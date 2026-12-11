@@ -44,6 +44,8 @@ export function spectatorMatch(match) {
   const status = over ? { ...match.status, waitingOn: [] } : match.status;
   return {
     ...match,
+    // Chess metadata reads view.over; only the frozen screenshot adapts it.
+    ...(over && match.kind === "chess" ? { view: { ...match.view, over: true } } : {}),
     me: null,
     mode_options: { ...options, schema: Math.max(2, Number(options.schema) || 0), seat_drivers: drivers },
     status,

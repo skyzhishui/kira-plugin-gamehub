@@ -288,6 +288,29 @@ _MATCH = {
 }
 
 
+def public_log(kind: str, rows: list) -> list:
+    """Project optional history independently of the strict board projection."""
+    schema = {"seat": (int,), "move": str, "t": int}
+    if kind != "uno":
+        schema["cards"] = [_card]
+    result = []
+    for row in rows:
+        try:
+            projected = _choose(row, schema)
+        except ValueError:
+            if not isinstance(row, dict) or "cards" not in row:
+                continue
+            try:
+                projected = _choose(
+                    {k: v for k, v in row.items() if k != "cards"}, schema
+                )
+            except ValueError:
+                continue
+        if isinstance(projected.get("move"), str):
+            result.append(projected)
+    return result
+
+
 def public_match(view: dict[str, Any]) -> dict[str, Any]:
     """Project the supplied view, never reread live state or trust viewer fields."""
     schema = _MATCH

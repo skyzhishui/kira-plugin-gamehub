@@ -52,6 +52,8 @@ async def test_online_text_reads_actions_only_for_a_started_agent_room():
         state=Mock(return_value={"active": True, "agent_room": room}),
         agent_observation=AsyncMock(return_value=observation),
     )
+
+
     plugin.online_link = link
     assert "尚未开局" in await tools.game_state(plugin, _event(LOBBY_SID))
     await tools.game_state(plugin, _event(LOBBY_SID), scope="rooms")
@@ -64,6 +66,21 @@ async def test_online_text_reads_actions_only_for_a_started_agent_room():
     assert "公开盘面或动作记录暂不可用" in await tools.game_state(
         plugin, _event(), scope="online"
     )
+
+
+@pytest.mark.parametrize("kind", ["gomoku", "chess", "doudizhu"])
+async def test_explicit_match_spectator_gets_board_but_seated_caller_keeps_private_view(kind):
+    rooms = _Rooms()
+    plugin = _plugin(rooms)
+    await tools.game_new(plugin, _event(), kind=kind)
+    spectator = await tools.game_state(plugin, _event("im:dm:outside"), match_id="m1")
+    assert "完整公开局面" in spectator
+    assert "观战视角" in spectator
+    seated = await tools.game_state(plugin, _event(), match_id="m1")
+    assert "观战视角" not in seated
+    if kind == "doudizhu":
+        assert _doudizhu_hand(rooms.match, 0) in seated
+        assert all(_doudizhu_hand(rooms.match, i) not in spectator for i in range(3))
 
 
 async def test_local_screenshot_uses_one_public_snapshot_and_inline_host_delivery(

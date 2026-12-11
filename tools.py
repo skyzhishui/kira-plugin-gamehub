@@ -738,6 +738,11 @@ async def game_state(
         if room is None:
             return "找不到这局对局（可能已结束或不存在）。"
         seat = _viewer_seat(room.match, actor)
+        if seat is None:
+            try:
+                return observation_text(local_observation(room.match))
+            except (ValueError, KeyError, TypeError):
+                return _PUBLIC_BOARD_UNAVAILABLE
         return _state_text(plugin, room.match, seat)
 
     room = rooms.find_by_actor(actor)

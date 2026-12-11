@@ -5,7 +5,6 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
-
 from engine import (
     NewMatchOptions,
     NewSeat,
@@ -110,5 +109,40 @@ async def test_reason_only_online_terminal_has_no_turn_or_draw():
                 f"room-terminal · 观战视角 · 版本 {terminal['version']} · 对局结束 · 认输"
             )
             assert "和局" not in await page.locator("#capture").inner_text()
+
+            chess = create_match(
+                NewMatchOptions(
+                    id="chess-resign",
+                    kind="chess",
+                    now=1000,
+                    seed=7,
+                    seats=[
+                        NewSeat(kind="human", name="玩家1", joined=True, token="a"),
+                        NewSeat(kind="human", name="玩家2", joined=True, token="b"),
+                    ],
+                    autoplay_bots=False,
+                )
+            )
+            from observation import local_observation
+
+            chess_live = local_observation(chess)
+            resigned = apply_match_action(
+                chess, 0, {"type": "resign"}, 1001, autoplay_bots=False
+            )
+            assert resigned.ok
+            chess_terminal = local_observation(resigned.match)
+            assert not chess_terminal["view"]["over"]
+            await page.evaluate("match => window.renderObservation(match)", chess_live)
+            assert (
+                await page.locator("#board-meta .ch-turn").text_content() == "白方行棋"
+            )
+            await page.evaluate(
+                "match => window.renderObservation(match)", chess_terminal
+            )
+            assert (
+                await page.locator("#board-meta .ch-turn").text_content() == "对局结束"
+            )
+            assert "认输" in await page.locator("#caption").text_content()
+            assert "和棋" not in await page.locator("#capture").inner_text()
         finally:
             await browser.close()

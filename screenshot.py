@@ -22,13 +22,16 @@ _ORIGIN = "http://gamehub-render.invalid"
 _CAPTURE_TIMEOUT = 30
 _CLEANUP_TIMEOUT = 2
 _FAILURE_MESSAGE = "观战截图生成失败，请检查截图组件及浏览器安装后重试。"
+_PENDING_CLEANUP: set[asyncio.Task] = set()
 
 
 class ScreenshotError(Exception):
     """Safe user-facing rendering failure; never include browser/remote payloads."""
 
 
-async def _cleanup(operation: Callable[[], Awaitable[None]], stage: str) -> bool:
+async def _cleanup(
+    operation: Callable[[], Awaitable[None]], stage: str, *, finish_later: bool = False
+) -> bool:
     async def run() -> bool:
         try:
             await operation()
@@ -40,6 +43,9 @@ async def _cleanup(operation: Callable[[], Awaitable[None]], stage: str) -> bool
             return False
 
     task = asyncio.create_task(run())
+    if finish_later:
+        _PENDING_CLEANUP.add(task)
+        task.add_done_callback(_PENDING_CLEANUP.discard)
     try:
         # Unlike wait_for, wait does not wait for the operation to acknowledge cancellation.
         done, _ = await asyncio.wait({task}, timeout=_CLEANUP_TIMEOUT)
@@ -48,7 +54,7 @@ async def _cleanup(operation: Callable[[], Awaitable[None]], stage: str) -> bool
         _LOG.warning("Screenshot failed: stage=%s error=TimeoutError", stage)
         return False
     finally:
-        if not task.done():
+        if not task.done() and not finish_later:
             task.cancel()
 
 
@@ -64,13 +70,27 @@ async def render_screenshot(observation: dict) -> bytes:
     stage = "queue"
     acquired = False
     driver = browser = None
+    start_task = None
+
+    async def start_driver():
+        nonlocal driver
+        driver = await async_playwright().start()
+
+    async def stop_driver():
+        # Shield startup from capture cancellation: retain ownership until it
+        # returns, including when the bounded cleanup wait has already expired.
+        if start_task is not None:
+            await start_task
+        if driver is not None:
+            await driver.stop()
 
     async def capture():
-        nonlocal stage, acquired, driver, browser
+        nonlocal stage, acquired, browser, start_task
         await _GATE.acquire()
         acquired = True
         stage = "driver_start"
-        driver = await async_playwright().start()
+        start_task = asyncio.create_task(start_driver())
+        await asyncio.shield(start_task)
         stage = "browser_launch"
         executable = os.environ.get("GAMEHUB_SCREENSHOT_BROWSER")
         browser = await driver.chromium.launch(
@@ -123,8 +143,10 @@ async def render_screenshot(observation: dict) -> bytes:
                 if browser is not None:
                     browser_closed = await _cleanup(browser.close, "browser_close")
             finally:
-                if driver is not None:
-                    driver_stopped = await _cleanup(driver.stop, "driver_stop")
+                if start_task is not None:
+                    driver_stopped = await _cleanup(
+                        stop_driver, "driver_stop", finish_later=driver is None
+                    )
         finally:
             if acquired:
                 _GATE.release()

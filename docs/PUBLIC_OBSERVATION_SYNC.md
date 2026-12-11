@@ -94,3 +94,33 @@ of a supported legacy card-ID format was found, so no extra log sanitizer was
 retained. A regression assertion separately locks hidden bottom cards before
 landlord selection. Existing text delivery, storage and transaction paths were
 not changed by these fixes; no new retry, background task or security policy was added.
+
+## GitHub PR #17 bot review follow-up
+
+The subsequent review supplied concrete loader/transport paths for invalid card
+IDs (rather than evidence of an alternative supported card format). Optional
+history now projects rows independently: invalid card fields are dropped, valid
+actions retain their order, and strict board validation is unchanged.
+
+- Online seat allocation is bounded by the game's declared player capacity.
+- Agent history reads no longer hold the write-command gate. Connection and
+  room checks remain; the role and room binding are rechecked after the read.
+- Explicit local match selection returns the full public observation to an
+  unseated caller, while seated callers keep their private view.
+- Screenshot window delivery reports success only after persistence or an actual
+  subscriber send. Screenshot subscribers have a two-second per-send timeout;
+  timed-out sockets are removed and later subscribers are still attempted.
+  Existing non-screenshot sends retain their previous timeout policy.
+- Driver startup is shielded from capture cancellation, retaining ownership
+  until the resulting driver can be stopped. Cleanup waits remain bounded; a
+  late startup retains a tracked cleanup task, not an image-delivery queue.
+- Terminal chess screenshots adapt only the frozen view's `over` flag so the
+  board metadata no longer says a player is to move. No winner/draw is invented,
+  and the shared game files and live-page defaults remain unchanged.
+
+Validation for this follow-up: default backend suite 1334 passed / 18 skipped;
+frontend 412 passed; the opt-in Chrome test passed, including live and resigned
+chess metadata. The 29 shared hashes still match. Whole-repository Ruff checks
+retain the pre-existing 78 lint findings and 58 formatting candidates; no new
+lint findings were introduced in changed files. No production service, external
+IM, or deployment was exercised.

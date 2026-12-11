@@ -5,7 +5,6 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-
 from engine import (
     NewMatchOptions,
     NewSeat,
@@ -28,6 +27,38 @@ from online import OnlineLink
 from online_result import terminal_status
 
 KINDS = ["gomoku", "reversi", "chess", "doudizhu", "uno", "aeroplane"]
+
+
+def test_invalid_optional_cards_do_not_hide_local_board():
+    match = match_of("gomoku")
+    match.log.extend(
+        [
+            LogEntry(seat=0, move="H8", t=1, cards=["invalid"]),
+            LogEntry(seat=1, move="H9", t=2, cards=["S7"]),
+        ]
+    )
+    observation = local_observation(match)
+    assert [row["move"] for row in observation["log"]] == ["H8", "H9"]
+    assert "cards" not in observation["log"][0]
+    assert observation["log"][1]["cards"] == ["S7"]
+    assert "完整公开局面" in observation_text(observation)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_seats_cannot_exceed_game_capacity(kind):
+    match = match_of(kind)
+    snapshot = snapshot_of(match)
+    from engine import games
+
+    maximum = games.get(kind).players.max
+    snapshot["chairs"].extend([{"seat": -1}, {"seat": maximum}, {"seat": 10**9}])
+    snapshot["view"]["counts"] = [0] * (maximum + 1)
+    snapshot.update(
+        status="settled", outcome={"winners": [maximum], "reason": "resign"}
+    )
+    observation = online_observation(snapshot)
+    assert len(observation["seats"]) <= maximum
+    assert observation["status"]["outcome"] is None
 
 
 def match_of(kind):

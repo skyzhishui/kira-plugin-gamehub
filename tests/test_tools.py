@@ -363,7 +363,7 @@ async def test_doudizhu_outsider_gets_spectator_view_without_hands_or_tactics():
     text = await game_state(plugin, _event("qq:gm:elsewhere"), match_id="m1")
 
     assert "Your PRIVATE hand" not in text
-    assert "Seats:" in text  # public board summary
+    assert "完整公开局面" in text
     assert "先出小牌" not in text and "当前游戏指导" not in text
     for seat in range(3):
         assert _doudizhu_hand(rooms.match, seat) not in text

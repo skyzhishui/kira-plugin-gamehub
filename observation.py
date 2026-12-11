@@ -13,7 +13,7 @@ try:  # production: plugin package
     from .engine.games.reversi import board_text as reversi_board_text
     from .online_result import REASON_TEXT, derived_status, winners_valid
     from .online_result import terminal_status as online_terminal_status
-    from .public_view import public_match
+    from .public_view import public_log, public_match
 except ImportError:  # standalone plugin tests import top-level modules
     from engine import games, view_match
     from engine.games.chess import _board_text as chess_board_text
@@ -21,7 +21,7 @@ except ImportError:  # standalone plugin tests import top-level modules
     from engine.games.reversi import board_text as reversi_board_text
     from online_result import REASON_TEXT, derived_status, winners_valid
     from online_result import terminal_status as online_terminal_status
-    from public_view import public_match
+    from public_view import public_log, public_match
 
 RECENT_ACTIONS = 10
 
@@ -31,8 +31,14 @@ def local_observation(match: Any) -> dict:
     # Chat and older actions are not part of this observation. A legacy row in
     # either must not invalidate an otherwise usable public board.
     view.pop("chat", None)
-    view["log"] = view["log"][-RECENT_ACTIONS:]
-    return public_match(view)
+    log = view.pop("log")[-RECENT_ACTIONS:]
+    result = public_match(view)
+    return with_public_log(result, log)
+
+
+def with_public_log(observation: dict, rows: list) -> dict:
+    """Keep optional action history from invalidating a usable public board."""
+    return {**observation, "log": public_log(observation["kind"], rows)}
 
 
 def online_observation(snapshot: dict) -> dict:
@@ -41,9 +47,16 @@ def online_observation(snapshot: dict) -> dict:
     module = games.get(kind)
     source = snapshot["view"]
     chairs = snapshot.get("chairs", [])
+    chairs = [
+        row
+        for row in chairs
+        if isinstance(row, dict)
+        and type(row.get("seat")) is int
+        and 0 <= row["seat"] < module.players.max
+    ]
     total = max(
         module.players.min,
-        len(source.get("counts", [])),
+        min(len(source.get("counts", [])), module.players.max),
         max(
             (row["seat"] + 1 for row in chairs if type(row.get("seat")) is int),
             default=0,

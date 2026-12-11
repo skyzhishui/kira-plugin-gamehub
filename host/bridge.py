@@ -60,21 +60,30 @@ class MatchWSHub:
     def subscriber_count(self, match_id: str) -> int:
         return len(self._subscribers.get(str(match_id), ()))
 
-    async def broadcast(self, match_id: str, payload: dict[str, Any]) -> None:
+    async def broadcast(
+        self, match_id: str, payload: dict[str, Any], *, send_timeout: float | None = None
+    ) -> int:
         """Fan out a match event, projecting chat per viewer and dropping broken sockets."""
         async with self._lock:
             sockets = list(self._subscribers.get(str(match_id), {}).items())
         is_chat = payload.get("type") == "chat_message"
+        delivered = 0
         for websocket, spectator_uid in sockets:
             try:
                 frame = project_chat_line(payload, spectator_uid=spectator_uid) if is_chat else payload
                 sender = getattr(websocket, "send_json", None)
                 if callable(sender):
-                    await sender(frame)
+                    sending = sender(frame)
                 else:
-                    await websocket.send_text(str(frame))
+                    sending = websocket.send_text(str(frame))
+                if send_timeout is None:
+                    await sending
+                else:
+                    await asyncio.wait_for(sending, send_timeout)
+                delivered += 1
             except Exception:  # noqa: BLE001 - a broken socket must not break fan-out
                 self.unsubscribe(match_id, websocket)
+        return delivered
 
 
 ws_hub = MatchWSHub()

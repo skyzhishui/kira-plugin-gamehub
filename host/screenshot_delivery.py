@@ -21,6 +21,7 @@ else:
     from screenshot import ScreenshotError
 
 _SEND_FAILED = "观战截图未能发送到当前会话。"
+_SUBSCRIBER_TIMEOUT = 2
 
 
 @dataclass(frozen=True)
@@ -107,14 +108,15 @@ async def deliver_to_gamehub(runtime, sid: str, chain: ScreenshotChain) -> str |
         media = await archive_chain_media(plugin, chain)
         if not any(entry.get("ref") for entry in media) or _stopped(plugin, event):
             return None
-        await runtime.record_agent_line(
+        delivered = await runtime.record_agent_line(
             GAME_SID,
             "",
             match_id=target.match_id,
             speech_source="coach_reply",
             media=media,
+            send_timeout=_SUBSCRIBER_TIMEOUT,
         )
-        return uuid4().hex
+        return uuid4().hex if delivered else None
     if sid in (LOBBY_SID, ONLINE_ROOM_SID):
         chat = getattr(plugin, "_online_chat", None)
         if chat is not None:

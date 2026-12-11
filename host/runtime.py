@@ -370,8 +370,8 @@ class GamehubRuntime:
 
     async def record_agent_line(
         self, sid: str, text: str, *, match_id: str = "", speech_source: str = "",
-        media: Any = None,
-    ) -> None:
+        media: Any = None, send_timeout: float | None = None,
+    ) -> bool:
         """Write one agent line to a match's window read model + WS.
 
         ``match_id`` is required: a line with no origin match is never written,
@@ -392,10 +392,10 @@ class GamehubRuntime:
         entries = normalize_media_entries(media)
         target = str(match_id or "").strip()
         if (not text and not entries) or sid != GAME_SID:
-            return
+            return False
         if not target:
             logger.debug("gamehub: agent line has no origin match (sid=%s); not mirrored", sid)
-            return
+            return False
         scoped = None
         if self.store is not None:
             try:
@@ -405,14 +405,15 @@ class GamehubRuntime:
                 )
             except Exception:
                 logger.debug("gamehub: chat record failed", exc_info=True)
-        await ws_hub.broadcast(target, {
+        delivered = await ws_hub.broadcast(target, {
             "type": "agent_message",
             "sid": sid,
             "text": text,
             **({"media": entries} if entries else {}),
             **({"speech_source": speech_source} if speech_source else {}),
             **({"id": scoped["id"], "ts": scoped["ts"]} if scoped else {}),
-        })
+        }, **({"send_timeout": send_timeout} if send_timeout is not None else {}))
+        return bool(scoped) or bool(delivered)
 
     async def record_window_reply(self, chain: Any, *, match_id: str) -> None:
         """Mirror the text and media of an attributed delivery from the game session."""

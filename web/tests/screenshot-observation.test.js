@@ -37,6 +37,17 @@ test("terminal snapshot: structured outcome or resultText both count as over", (
   assert.equal(observationOver(null), false);
 });
 
+test("terminal chess metadata receives over without mutating the live view or inventing a result", async () => {
+  const { metaText } = await import("../games/chess/logic.js");
+  const input = { kind: "chess", view: { turn: "w", over: false }, status: { resultText: "认输", outcome: null } };
+  const frozen = spectatorMatch(input);
+  assert.equal(metaText(frozen.view, "").turnText, "对局结束");
+  assert.equal(frozen.status.outcome, null);
+  assert.equal(frozen.view.result, undefined);
+  assert.equal(input.view.over, false);
+  assert.equal(metaText(input.view, "").turnText, "白方行棋");
+});
+
 test("public seat drivers are bridged to schema-2 mode_options without mutation", () => {
   const input = {
     id: "match-1",

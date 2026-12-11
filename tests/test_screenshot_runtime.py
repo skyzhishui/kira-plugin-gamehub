@@ -4,7 +4,6 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-
 import screenshot
 
 pytestmark = pytest.mark.asyncio
@@ -64,6 +63,39 @@ async def test_success_returns_png_after_cleanup(runtime, caplog):
     driver.stop.assert_awaited_once()
     assert not screenshot._GATE.locked()
     _assert_safe_logs(caplog)
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_cancel_during_driver_start_retains_cleanup_ownership(
+    runtime, monkeypatch, late
+):
+    _, browser, driver = runtime
+    entered, release = asyncio.Event(), asyncio.Event()
+    manager = sys.modules["playwright.async_api"].async_playwright.return_value
+
+    async def start():
+        entered.set()
+        await release.wait()
+        return driver
+
+    manager.start.side_effect = start
+    monkeypatch.setattr(screenshot, "_CLEANUP_TIMEOUT", 0.01)
+    task = asyncio.create_task(screenshot.render_screenshot({}))
+    await entered.wait()
+    task.cancel()
+    if late:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert screenshot._PENDING_CLEANUP
+    release.set()
+    if not late:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    if screenshot._PENDING_CLEANUP:
+        await asyncio.gather(*screenshot._PENDING_CLEANUP)
+    driver.stop.assert_awaited_once()
+    browser.new_page.assert_not_awaited()
+    assert not screenshot._GATE.locked()
 
 
 async def test_renderer_routes_only_local_assets_and_passes_snapshot_as_data(runtime):

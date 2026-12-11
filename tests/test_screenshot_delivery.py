@@ -1,5 +1,6 @@
 """Screenshot receipts are tied to a real delivery, not the text-only sink ACK."""
 
+import asyncio
 import importlib
 from base64 import b64encode
 from io import BytesIO
@@ -111,6 +112,89 @@ async def test_local_screenshot_writes_one_window_row_and_frame(tmp_path, monkey
     finally:
         ws_hub.unsubscribe("m1", socket)
         await runtime.store.close()
+
+
+@pytest.mark.parametrize(
+    "persisted,subscriber", [(False, False), (False, True), (True, False)]
+)
+async def test_local_receipt_requires_persistence_or_actual_delivery(
+    tmp_path, monkeypatch, persisted, subscriber
+):
+    helper, adapter, _ = _modules()
+    runtime_module = _load_runtime()
+    plugin = SimpleNamespace(data_dir=tmp_path, host_agent_name="AI", runtime=None)
+    runtime = plugin.runtime = runtime_module.GamehubRuntime(plugin)
+    runtime.store = SimpleNamespace(
+        chat_append=AsyncMock(
+            return_value={"id": "saved", "ts": 1},
+            side_effect=None if persisted else OSError("write failed"),
+        )
+    )
+    _bind_host_send(plugin, runtime, adapter, monkeypatch, tmp_path)
+    event = _batch(
+        MAIN.GAME_SID,
+        SimpleNamespace(extra={"gamehub_role": "player", "match_id": "receipt"}),
+    )
+    socket = _Socket()
+    if subscriber:
+        runtime_module.ws_hub.subscribe("receipt", socket)
+    try:
+        target = helper.delivery_target(plugin, event)
+        if persisted or subscriber:
+            await helper.send_screenshot(plugin, event, target, PNG)
+        else:
+            with pytest.raises(helper.ScreenshotError, match="未能发送"):
+                await helper.send_screenshot(plugin, event, target, PNG)
+        assert len(socket.frames) == int(subscriber)
+    finally:
+        runtime_module.ws_hub.unsubscribe("receipt", socket)
+
+
+async def test_screenshot_times_out_stalled_subscriber_and_continues_fanout(
+    tmp_path, monkeypatch
+):
+    helper, adapter, _ = _modules()
+    runtime_module = _load_runtime()
+    plugin = SimpleNamespace(data_dir=tmp_path, host_agent_name="AI", runtime=None)
+    runtime = plugin.runtime = runtime_module.GamehubRuntime(plugin)
+    runtime.store = SimpleNamespace(
+        chat_append=AsyncMock(side_effect=OSError("write failed"))
+    )
+    _bind_host_send(plugin, runtime, adapter, monkeypatch, tmp_path)
+    monkeypatch.setattr(helper, "_SUBSCRIBER_TIMEOUT", 0.01)
+    cancelled = asyncio.Event()
+
+    async def stall(frame):
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    # Socket objects must be hashable, just like real WebSocket instances.
+    class Slow:
+        send_json = staticmethod(stall)
+
+    slow, healthy = Slow(), _Socket()
+    hub = runtime_module.ws_hub
+    hub.subscribe("bounded", slow)
+    hub.subscribe("bounded", healthy)
+    event = _batch(
+        MAIN.GAME_SID,
+        SimpleNamespace(extra={"gamehub_role": "player", "match_id": "bounded"}),
+    )
+    try:
+        await asyncio.wait_for(
+            helper.send_screenshot(
+                plugin, event, helper.delivery_target(plugin, event), PNG
+            ),
+            1,
+        )
+        assert cancelled.is_set()
+        assert len(healthy.frames) == 1
+        assert hub.subscriber_count("bounded") == 1
+    finally:
+        hub.unsubscribe("bounded", slow)
+        hub.unsubscribe("bounded", healthy)
 
 
 @pytest.mark.parametrize("sid", [MAIN.LOBBY_SID, MAIN.ONLINE_ROOM_SID])

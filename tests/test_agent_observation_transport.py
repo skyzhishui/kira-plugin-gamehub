@@ -8,9 +8,9 @@ current-room gates plus human compatibility.
 """
 
 import asyncio
+import time
 
 import pytest
-
 from engine import (
     NewMatchOptions,
     NewSeat,
@@ -314,6 +314,112 @@ async def test_agent_observation_distinguishes_successful_empty_history(tmp_path
     assert observation["log"] == []
     assert "暂无动作记录" in observation_text(observation)
     assert "动作记录暂不可用" not in observation_text(observation)
+
+
+@pytest.mark.asyncio
+async def test_history_bad_cards_preserves_board_and_valid_actions(tmp_path):
+    link, _, agent = make_link(tmp_path)
+    agent.room_id, agent.room = ROOM, _snapshot()
+    capture(
+        link,
+        page={
+            "moves": [
+                {
+                    "seq": 1,
+                    "seat": 0,
+                    "action": "move",
+                    "move": "H8",
+                    "cards": ["invalid"],
+                },
+                {"seq": 2, "seat": 1, "action": "move", "move": "H9", "cards": ["S7"]},
+            ]
+        },
+    )
+    observation = await link.agent_observation()
+    assert observation["view"]["cells"] == agent.room["view"]["cells"]
+    assert [row["move"] for row in observation["log"]] == ["H8", "H9"]
+    assert "cards" not in observation["log"][0]
+    assert observation["log"][1]["cards"] == ["S7"]
+
+
+@pytest.mark.asyncio
+async def test_pending_history_does_not_hold_write_gate_and_rechecks_room(tmp_path):
+    link, _, agent = make_link(tmp_path)
+    hold_room(agent)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def request(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return PAGE
+
+    link._request = request
+    task = asyncio.create_task(
+        link.command("room.move.history", room=ROOM, kind="agent")
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(link._gate.acquire(), 1)
+        link._gate.release()
+        hold_room(agent, room=OTHER_ROOM)
+        release.set()
+        with pytest.raises(OnlineError, match="not_in_room"):
+            await task
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_move_sends_while_history_is_pending_and_expired_move_still_fails(
+    tmp_path,
+):
+    link, _, agent = make_link(tmp_path)
+    hold_room(agent)
+    agent.room.update(
+        seat=0,
+        chair_epoch=7,
+        version=4,
+        turn={"seat": 0, "turn_id": 4, "phase": "active", "deadline": time.time() + 60},
+    )
+    link.agent_move_mode = lambda _: "own"
+    entered, release = asyncio.Event(), asyncio.Event()
+    writes = []
+
+    async def request(role, path, **kwargs):
+        if path.endswith("/moves"):
+            entered.set()
+            await release.wait()
+            return PAGE
+        kwargs["before_send"]()
+        writes.append(path)
+        return {"applied": True}
+
+    link._request = request
+    history = asyncio.create_task(
+        link.command("room.move.history", room=ROOM, kind="agent")
+    )
+    action = {
+        "seat": 0,
+        "expected_chair_epoch": 7,
+        "expected_version": 4,
+        "turn_id": 4,
+        "action": {"type": "move", "move": "H8"},
+    }
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert await asyncio.wait_for(
+            link.command("room.action", room=ROOM, kind="agent", payload=action), 1
+        ) == {"applied": True}
+        assert not history.done()
+        agent.room["turn"]["deadline"] = time.time() - 1
+        with pytest.raises(OnlineError, match="fence_lost"):
+            await link.command("room.action", room=ROOM, kind="agent", payload=action)
+        assert writes == [f"/v1/rooms/{ROOM}/actions"]
+    finally:
+        release.set()
+        await history
 
 
 @pytest.mark.asyncio
