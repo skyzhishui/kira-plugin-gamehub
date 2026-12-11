@@ -1,0 +1,68 @@
+# Public observation and screenshot sync
+
+## Scope
+
+Port the public observation and screenshot capabilities from Nori GameHub
+`40ca6b7` to the KiraAI plugin, based on Gitea `main` `e95139d`.
+GitHub had no newer commits when the branch was created. Previously approved
+Gitea-only storage fixes are retained; no host files or shared engine files change.
+
+- Online static state includes the full public position and up to ten recent
+  public actions, fenced to the snapshot version. Screenshot queries do not fetch actions.
+- Existing seated local state, private hands, guidance and authorized action turns
+  retain their original paths. Cross-session fallback observes only a unique active match.
+- Result wording consumes the authority's `winners` and optional `reason`, not
+  a nonexistent wire `outcome.text`. Unknown winners never become a derived victor.
+- The screenshot uses one frozen public observation for image and text summary.
+  PNG delivery stays in the tool call; the summary is returned as tool text.
+- Native GameHub sessions use existing media paths through the adapter sink;
+  terminal online chat cannot send attachments and reports failure without rerouting.
+  Ordinary platform sessions use the public host send API and its normal history archive.
+- Playwright is optional and loaded on demand. No new background queue, permissions,
+  filesystem hardening, image size policy or host API is introduced.
+
+## Verification
+
+Same Python environment and host working tree were used for the baseline and branch.
+The host working tree contains pre-existing user changes and was not modified.
+
+| Check | Baseline | Branch |
+| --- | --- | --- |
+| Plugin Python suite | 1185 passed / 22 skipped | 1310 passed / 17 skipped |
+| Frontend suite | 404 passed | 410 passed |
+| Shared manifest comparison | 29 files match | 29 files match |
+| Real Chromium renders | — | Six games, live and final, plus one online snapshot: 13 PNGs |
+
+Browser checks found no page errors, external resource requests, seat avatar image
+requests or opponent relationship pills. Terminal captions retain full result text.
+Main review visually checked online gomoku and terminal aeroplane images.
+
+Host delivery tests exercise the real public context/router/delivery/history/adapter
+chain with database and authority boundaries isolated. They verify original batch
+attribution, actual PNG archival, one native record/broadcast, one online media send,
+failure receipts and no second mirror. Rendering cancellation and shutdown are covered.
+
+### Existing-path cost
+
+For 100 warmed ordinary text replies, both plugin versions produced 100 INSERTs,
+100 DELETEs, 200 transaction starts, 200 commits, zero rollbacks and zero actual
+media archives at the plugin SQLite boundary. Adapter-only sends produced zero
+plugin SQL/transactions. Two alternating runs measured baseline 78.62/75.18 ms
+and branch 76.33/75.82 ms. Host history database counts were not included.
+
+Playing `OnlineRoom.update` medians were 22.2027 and 22.2057 microseconds with
+overlapping measurement ranges: no slowdown beyond measured noise was established.
+Natural terminal result wording adds derivation work outside the per-move path;
+known reasons and missing winners skip that derivation.
+
+The 12 new Python files pass targeted lint and formatting checks with Ruff
+0.16.10 and the host's `ruff.toml`. A reviewer using Ruff 0.8.6 reported different
+import/union rules; that older version is not the verified lint environment.
+Whole-repository lint and formatting are not clean on the baseline; unrelated
+cleanup is intentionally excluded.
+
+## Limits
+
+No production authority, external IM delivery or production latency was tested.
+Browser evidence uses the installed local Chrome. Optional dependency installation
+is documented, not performed for the running bot. This work is not deployed.

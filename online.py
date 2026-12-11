@@ -1796,6 +1796,49 @@ class OnlineLink:
     def role_view(self, kind: str) -> dict | None:
         return self._room_view(self._current_room(self._roles.get(kind)))
 
+    async def agent_observation(self, *, include_actions: bool = True) -> dict | None:
+        """Read the current room without subscribing, seating, or exposing private data."""
+        try:  # production: plugin package
+            from .observation import RECENT_ACTIONS, online_observation
+        except ImportError:  # standalone plugin tests import top-level modules
+            from observation import RECENT_ACTIONS, online_observation
+
+        snapshot = self.role_view("agent")
+        if snapshot is None or not isinstance(snapshot.get("view"), dict):
+            return None
+        result = online_observation(snapshot)
+        if not include_actions:
+            return result
+        page = await self.command("room.move.history", room=snapshot["room_id"], kind="agent",
+                                  payload={"since": max(0, snapshot["version"] - RECENT_ACTIONS - 1)})
+        current = self.role_view("agent")
+        if current is None or current["room_id"] != snapshot["room_id"]:
+            raise OnlineError("not_in_room", 409)
+        rows = {}
+        for row in page["moves"]:
+            if (not isinstance(row, dict) or type(row.get("seq")) is not int
+                    or not 0 < row["seq"] <= snapshot["version"]
+                    or type(row.get("seat")) is not int
+                    or not 0 <= row["seat"] < len(result["seats"])):
+                continue
+            action, move = row.get("action"), row.get("move")
+            if action == "resign":
+                move = "resign"
+            elif action != "move" or not isinstance(move, str) or not move.strip():
+                continue
+            entry = {"seat": row["seat"], "move": move, "t": 0}
+            if isinstance(row.get("cards"), list):
+                entry["cards"] = row["cards"]
+            rows[row["seq"]] = entry
+        # Reapply the allowlist, including public card validation, after adding logs.
+        try:  # production: plugin package
+            from .public_view import public_match
+        except ImportError:  # standalone plugin tests import top-level modules
+            from public_view import public_match
+
+        result["log"] = [rows[key] for key in sorted(rows)][-RECENT_ACTIONS:]
+        return public_match(result)
+
     def _room_view(self, room: dict | None) -> dict | None:
         return (
             deepcopy({**room, "agent_driving": self.agent_driving(room)})
@@ -3655,6 +3698,10 @@ class OnlineLink:
         async with self._gate:
             role = self._require_role(kind)
             if typ in _PUBLIC_COMMANDS:
+                if typ == "room.move.history":
+                    # Read-only replay of the room this role already holds: the
+                    # agent observation may read it, and human access is unchanged.
+                    return await self._human_extension(role, typ, room, payload, rid)
                 if kind != "human":
                     raise OnlineError("forbidden", 403)
                 return await self._human_extension(role, typ, room, payload, rid)

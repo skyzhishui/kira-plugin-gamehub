@@ -16,6 +16,7 @@ from ..room import RoomManager
 from ..talk import TableTalk
 from .bridge import set_outbound_sink, ws_hub
 from .media import archive_chain_media, normalize_media_entries
+from .screenshot_delivery import ScreenshotChain, deliver_to_gamehub
 from .session import GAME_SID, LOBBY_SID, ONLINE_ROOM_SID
 from .store import MatchStore
 
@@ -350,12 +351,14 @@ class GamehubRuntime:
     # ------------------------------------------------------------------
 
     async def _on_outbound(self, sid: str, chain: Any) -> str | None:
-        """Forward lobby stickers even when the host has no reply batch for the send.
+        """Forward scoped screenshots and lobby stickers outside stock replies.
 
         Returns the authority ``msg_id`` of that send so the adapter's result can
         stamp the outgoing history row; a missing id is what duplicated own AI
         stickers in the online panel (archived row + live echo, no shared key).
         """
+        if isinstance(chain, ScreenshotChain):
+            return await deliver_to_gamehub(self, sid, chain)
         logger.debug("gamehub: outbound reply on %s is attributed by its hook", sid)
         if sid != LOBBY_SID or (chat := getattr(self.plugin, "_online_chat", None)) is None:
             return None

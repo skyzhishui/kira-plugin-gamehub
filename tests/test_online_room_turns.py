@@ -428,11 +428,11 @@ async def test_human_occupant_uses_teammate_events_and_closes_on_deciding_move()
         grant = director.grant_of(room.room_id)
         assert grant.kind == "delegated_human"
         link.room = {**link.room, "version": 5, "status": "settled", "turn": None,
-                     "outcome": {"text": "五连", "winners": [0]}}
+                     "outcome": {"winners": [0]}}
         await online._receive(link.room)
         dispatch.assert_awaited_once()
         assert dispatch.await_args.args[1]["type"] == "over"
-        assert dispatch.await_args.args[1]["result_text"] == "五连"
+        assert dispatch.await_args.args[1]["result_text"] == "Player0 胜"
         assert not (await director.submit_play(grant.match_id, grant.key, "H8")).ok
     finally:
         await online.close()

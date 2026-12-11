@@ -83,6 +83,7 @@ try:  # production: plugin package (``<plugin>.tools``)
     from .modes import ROLE_TEAMMATE, bound_seat, role_of
     from .naming import host_agent_name
     from .host.session import LOBBY_SID, ONLINE_ROOM_PREFIX, ONLINE_ROOM_SID
+    from .observation import local_observation, observation_summary, observation_text
     from .online import OnlineError
     from .room import resolve_seat_preset
     from .plan import (
@@ -99,6 +100,7 @@ except ImportError:  # standalone tests import this module as top-level
     from modes import ROLE_TEAMMATE, bound_seat, role_of
     from naming import host_agent_name
     from host.session import LOBBY_SID, ONLINE_ROOM_PREFIX, ONLINE_ROOM_SID
+    from observation import local_observation, observation_summary, observation_text
     from online import OnlineError
     from room import resolve_seat_preset
     from plan import ai_seat_index, normalize_plan_text, plan_move_count, plan_summary
@@ -122,14 +124,22 @@ GAME_STATE_DESCRIPTION = (
     "轮到谁、你的执色与可用走法；若座位上有打法（plan）还会给出摘要与剩余 TTL。"
     "普通聊天回合里用户问「现在什么局面」「轮到谁了」时使用；回答具体落点、"
     "复盘或任何棋子坐标前，先调用本工具读取当前局面，"
-    "不要凭聊天历史或最近几手猜测盘面。没有座位的观战视图只给公开摘要，不含手牌。"
+    "不要凭聊天历史或最近几手猜测盘面。没有座位的观战视图只含公开信息，不含私牌。"
     "行动通知回合本工具不可用（盘面已随本轮注入块给出），"
     "请使用本回合绑定的 state_<对局ID> 视图。"
     "落子不在本工具里：行动回合须在回复末尾输出 play_<对局ID> 根控制标签，"
     "不使用旧的文本 MOVE 行；具体坐标规则与可用走法以结果中的游戏说明为准。"
-    "以上完整局面说明适用于本地对局。scope=online 查询自己（agent）的游戏房间状态，不含盘面；"
+    "本地跨会话默认观战唯一活跃对局；scope=online 查询自己（agent）的游戏房间完整公开局面及最近 10 条公开动作；"
     "scope=rooms 列出在线大厅房间与可加入状态。普通聊天默认查询本地，在线大厅或游戏房间聊天默认查询在线状态。"
 )
+
+GAME_SCREENSHOT_DESCRIPTION = (
+    "仅在用户想看局面图片时使用：在当前聊天发送完整公开棋盘或牌桌截图，不含私牌或聊天。"
+    "scope=local 截取本地对局，online 截取自己（agent）的当前在线房间；解读局面或复盘使用 game_state。"
+)
+
+_PUBLIC_BOARD_UNAVAILABLE = "公开盘面暂不可用，请稍后重试。"
+_OBSERVABLE_ONLINE = ("playing", "settled", "archived", "abandoned")
 
 _ONLINE_LOGIN = "尚未登录。"
 _ONLINE_STATUS = {
@@ -712,7 +722,7 @@ async def game_state(
     if _stale_online_room(plugin, event):
         return "该游戏房间会话已失效。"
     if online:
-        return _online_state(plugin, list_rooms=scope == "rooms")
+        return await _online_state(plugin, list_rooms=scope == "rooms")
     bound = _bound_from_event(event)
     if bound is not None:
         return await _bound_state_text(plugin, bound, event)
@@ -731,10 +741,26 @@ async def game_state(
         return _state_text(plugin, room.match, seat)
 
     room = rooms.find_by_actor(actor)
+    if room is not None:
+        return _state_text(plugin, room.match, _viewer_seat(room.match, actor))
+    room, problem = _unique_local_room(rooms)
     if room is None:
-        return "你现在没有进行中的对局。可以用 game_new 开一局。"
-    seat = _viewer_seat(room.match, actor)
-    return _state_text(plugin, room.match, seat)
+        return problem
+    try:
+        return observation_text(local_observation(room.match))
+    except (ValueError, KeyError, TypeError):
+        return _PUBLIC_BOARD_UNAVAILABLE
+
+
+def _unique_local_room(rooms, *, screenshot=False):
+    active_rooms = getattr(rooms, "active_rooms", None)
+    active = active_rooms() if callable(active_rooms) else []
+    if not active:
+        return None, "你现在没有进行中的对局。可以用 game_new 开一局。"
+    if len(active) != 1:
+        detail = "无法确定截图对象" if screenshot else "请指定对局 ID 查看"
+        return None, f"当前本地对局不唯一，{detail}。"
+    return active[0], ""
 
 
 def _online_inactive(state):
@@ -752,7 +778,7 @@ def _stale_online_room(plugin, event):
     return sid != ONLINE_ROOM_SID or not live_online_batch(plugin, event)
 
 
-def _online_state(plugin, *, list_rooms):
+async def _online_state(plugin, *, list_rooms):
     link = getattr(plugin, "online_link", None)
     if link is None:
         return "在线大厅暂不可用。"
@@ -766,8 +792,19 @@ def _online_state(plugin, *, list_rooms):
                 return "agent 尚未连接在线大厅，请稍后重试。"
             return "当前没有可查询的 agent 游戏房间；可以用 game_state(scope=rooms) 查看游戏房间列表。"
         status = _ONLINE_STATUS.get(room.get("status"), "状态未知")
-        return (f"agent 游戏房间：{room['id']}（{room['kind']}，{status}）"
-                f"\n{'你是房主' if room['owned'] else '你已入席'}。")
+        summary = (f"agent 游戏房间：{room['id']}（{room['kind']}，{status}）"
+                   f"\n{'你是房主' if room['owned'] else '你已入席'}。")
+        if room.get("status") in ("waiting", "starting"):
+            return summary + "\n尚未开局。"
+        if room.get("status") not in _OBSERVABLE_ONLINE:
+            return summary
+        try:
+            observation = await link.agent_observation(include_actions=True)
+            if observation is not None:
+                return summary + "\n\n" + observation_text(observation)
+        except (OnlineError, ValueError, KeyError, TypeError):
+            return summary + "\n公开盘面或动作记录暂不可用，请稍后重试。"
+        return summary + "\n" + _PUBLIC_BOARD_UNAVAILABLE
     lobby = state.get("lobby")
     if lobby is None:
         return "在线大厅房间列表暂不可用，请稍后重试或在 GameHub WebUI 查看。"
@@ -782,6 +819,67 @@ def _online_state(plugin, *, list_rooms):
     if len(rooms) > 30:
         lines.append(f"共 {len(rooms)} 个房间，其余请在 GameHub WebUI 查看。")
     return "\n".join(lines)
+
+
+async def game_screenshot(plugin: Any, event: Any, *, scope: str | None = None, **kwargs: Any) -> str:
+    """Capture one detached observation and deliver its PNG in the current turn."""
+    if scope not in ("local", "online") or kwargs:
+        return "请指定 scope=local 或 online。"
+    if _is_notice_turn(event):
+        return "当前是行动通知回合，请只处理本局行动。"
+    if _stale_online_room(plugin, event):
+        return "该游戏房间会话已失效。"
+
+    if __package__:
+        from .host.screenshot_delivery import delivery_target, send_screenshot
+        from .screenshot import ScreenshotError, render_screenshot
+    else:
+        from host.screenshot_delivery import delivery_target, send_screenshot
+        from screenshot import ScreenshotError, render_screenshot
+
+    try:
+        target = delivery_target(plugin, event)
+        if scope == "local":
+            rooms = plugin.rooms
+            if rooms is None:
+                return "本地对局服务暂不可用。"
+            if target.match_id:
+                # The shared local chat belongs to its trigger, not an ambient match.
+                room = await rooms.get_or_load(target.match_id)
+                if room is None:
+                    return "本轮没有可查询的对局。"
+            else:
+                room = rooms.find_by_actor(_event_sid(event))
+                if room is None:
+                    room, problem = _unique_local_room(rooms, screenshot=True)
+                    if room is None:
+                        return problem
+            observation = local_observation(room.match)
+        else:
+            link = getattr(plugin, "online_link", None)
+            if link is None:
+                return "在线大厅暂不可用。"
+            state = link.state(allow_write=False)
+            if not state.get("active"):
+                return _online_inactive(state)
+            room = state.get("agent_room")
+            if room is None:
+                return "当前没有可查询的 agent 游戏房间。"
+            if room.get("status") in ("waiting", "starting"):
+                return "尚未开局。"
+            if room.get("status") not in _OBSERVABLE_ONLINE:
+                return _PUBLIC_BOARD_UNAVAILABLE
+            observation = await link.agent_observation(include_actions=False)
+            if observation is None:
+                return _PUBLIC_BOARD_UNAVAILABLE
+        summary = observation_summary(observation)
+        image = await render_screenshot(observation)
+        await send_screenshot(plugin, event, target, image)
+    except ScreenshotError as exc:
+        return str(exc)
+    except (OnlineError, ValueError, KeyError, TypeError):
+        return _PUBLIC_BOARD_UNAVAILABLE
+    return "已发送观战截图。\n" + summary
 
 
 async def game_room_control(plugin, event, op, args):
@@ -955,6 +1053,7 @@ __all__ = [
     "BOUND_STATE_DESCRIPTION",
     "BaseTool",
     "GAME_STATE_DESCRIPTION",
+    "GAME_SCREENSHOT_DESCRIPTION",
     "GameStateTool",
     "MATCH_PAGE_PATH",
     "NOTICE_ACTOR",
@@ -964,6 +1063,7 @@ __all__ = [
     "game_list",
     "game_new",
     "game_resign",
+    "game_screenshot",
     "game_state",
     "room_tool_params",
 ]

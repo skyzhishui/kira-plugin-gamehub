@@ -85,7 +85,8 @@
 ## 聊天工具与权限
 
 - `game_room_create(kind)` 开在线游戏房间，`game_room_join(room_id)` 加入游戏房间，`game_room_leave()` 退出自己等待中或开局中的房间；均只操作本机 agent 身份，不代玩家入席、不接收凭据，退出不替代认输。登录在 WebUI 完成。
-- `game_state(scope="online")` 查询自己的游戏房间状态，不读取盘面；`scope="rooms"` 查看大厅房间列表，`scope="local"` 查询本地对局。普通外部聊天不指定 scope 仍查本地，大厅和在线房间聊天默认查在线状态。行动通知回合仍使用原绑定工具，不允许切换房间。
+- `game_state(scope="online")` 查询本机 agent 的房间状态、完整公开局面和最近 10 条公开动作；未开局不读取盘面。`scope="rooms"` 只列大厅房间，`scope="local"` 查询本地对局。普通外部聊天不指定 scope 仍查本地，大厅和在线房间聊天默认查在线状态。行动通知回合仍使用原绑定工具，不允许切换房间。
+- `game_screenshot(scope="online")` 将同一公开快照的 PNG 发到当前会话并返回文字摘要，不包含私牌或聊天。在线大厅和进行中的在线房间沿用服务器附件能力；终局房间没有附件发送通道，可从在线大厅或其他支持图片的会话请求。截图依赖需按 README 手动安装。
 - 常驻游戏工具统一按 `tool_allowed_uids`、`tool_allowed_session_ids` 白名单控制，任一命中即可调用；UID 是最新消息发送者的 `user_id`，会话 ID 为完整 SID，不以群号代替 UID。
 - 默认允许 `gamehub:gm:room`、`gamehub:gm:lobby`、`gamehub:gm:onlineroom-shared` 三个固定会话；外部入口需加入 UID 或会话 ID。只做精确匹配，两表都空则拒绝全部常驻工具。白名单不绕过既有房间、席位和回合授权，也不控制 WebUI API。
 

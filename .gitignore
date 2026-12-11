@@ -7,3 +7,4 @@ node_modules/
 web/tests/out/
 *.log
 .DS_Store
+.slim/deepwork/

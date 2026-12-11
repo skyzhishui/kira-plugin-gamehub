@@ -18,8 +18,10 @@ from core.chat.message_utils import KiraIMSentResult, MessageChain
 
 try:  # production: loaded as ``plugins.<plugin>.adapter.__kira_adapter__``
     from ..host.bridge import emit_outbound
+    from ..host.screenshot_delivery import ScreenshotChain
 except ImportError:  # standalone import of this file
     from host.bridge import emit_outbound
+    from host.screenshot_delivery import ScreenshotChain
 
 NAME = "gamehub"
 
@@ -30,8 +32,8 @@ class GamehubIMCapability(IMCapability):
     The outbound chain is rendered by ``host.runtime._chain_text``, which only
     concatenates ``Text`` elements, so declaring media elements would let the
     host register expensive output tags (img/record/video) that can never be
-    delivered here. Advertise text only; routing still goes through
-    ``emit_outbound`` and the sink semantics are unchanged.
+    delivered as generic room replies. Keep advertising text only; the
+    explicitly attributed screenshot tool chain has its own sink route.
     """
 
     _SUPPORTED_ELEMENTS = ["text"]
@@ -49,7 +51,8 @@ class GamehubIMCapability(IMCapability):
         self, group_id: AdapterTargetId, message: MessageChain,
     ) -> KiraIMSentResult:
         platform_id = await emit_outbound(f"{NAME}:gm:{group_id}", message)
-        return KiraIMSentResult(ok=True, message_id=platform_id)
+        return KiraIMSentResult(ok=not isinstance(message, ScreenshotChain) or bool(platform_id),
+                                message_id=platform_id)
 
 
 class GamehubAdapter(BaseAdapter):

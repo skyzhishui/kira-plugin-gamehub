@@ -5,7 +5,8 @@ KiraAI game center plugin: gomoku (五子棋), reversi (黑白棋), chess (国�
 - Chat-side: play against the host AI, ask for the board, resign.
 - Online room tools: `game_room_create`, `game_room_join`, and `game_room_leave`
   operate as this installation's agent. `game_state(scope="online" | "rooms")`
-  inspects the agent's room or lobby room list, without exposing a board.
+  inspects the agent's complete public board and up to 10 recent public actions,
+  or lists the lobby's rooms without requesting a board.
 - Saved online credentials do not connect on startup unless **启动时自动登录**
   is enabled (off by default). Manual connect and temporary offline preserve the
   preference; forgetting the login removes credentials but keeps the checkbox.
@@ -13,7 +14,7 @@ KiraAI game center plugin: gomoku (五子棋), reversi (黑白棋), chess (国�
   **Allow Public HTTP**, reload the plugin, and enter an explicit `http://` address
   with the fixed token. HTTP sends credentials in cleartext; prefer HTTPS.
 - WebUI: lobby and live match pages for all supported games.
-- Online lobby: Kira replies can include one public image or voice message (up to 2 MiB) when the GameHub server supports attachments. Images appear inline and voice plays on click. Player messages and both local and online match-room chat remain text-only. See [Online lobby](docs/ONLINE.md).
+- Online lobby: KiraAI replies can include one public image or voice message (up to 2 MiB) when the GameHub server supports attachments. Images appear inline and voice plays on click. Player messages remain text-only; match-room screenshot delivery is described below. See [Online lobby](docs/ONLINE.md).
 - Aeroplane chess: one human at a two-, three-, or four-seat table. The default table adds the host AI, `game_agent`, and the rule bot. In a duel against `game_agent`, the host AI can play on the human's behalf. Roll, then choose a plane to launch or move. Spectator invitations do not grant a player seat.
 - Chess: white moves first; play on the board or use UCI (`e2e4`, `e7e8n`) or SAN (`Nf3`, `O-O`) with the game tools. The host and sparring agent receive text board state and use the same three assistance levels.
 - Invite-only spectators can watch an active match and, if match chat is enabled,
@@ -32,6 +33,20 @@ systemctl --user restart kira.service
 ```
 
 The plugin then appears in the WebUI sidebar as **游戏中心 / Game Hub**.
+
+### Optional screenshot support
+
+Install Playwright and Chromium in the environment and under the OS account
+that runs KiraAI. They are not installed by the plugin's requirements:
+
+```bash
+python -m pip install playwright
+python -m playwright install chromium
+```
+
+On Linux, install Chromium's system dependencies if required by Playwright.
+Set `GAMEHUB_SCREENSHOT_BROWSER` to an existing Chromium executable if using a
+system browser. `game_state` and normal game features do not need Playwright.
 
 ## Layout
 
@@ -58,6 +73,14 @@ The plugin then appears in the WebUI sidebar as **游戏中心 / Game Hub**.
   chess uses `preset` to select the lineup (`four` when both preset and player
   count are omitted). `duel_agent` explicitly selects a model opponent; there
   is no rule-only lineup, so don't pass `bot`, `difficulty`, or `role=teammate`.
+- **View a board**: `game_state` still prefers the caller's local match and
+  preserves the seat view. With no match in this session, it can show the sole
+  active local match as a spectator. `game_screenshot(scope="local" | "online")`
+  sends only a PNG to the current chat and returns a short text summary from
+  the same public snapshot for the AI's reply. Neither contains private cards
+  or chat. It works in the local match chat, the live online room or lobby
+  (with server attachment support), and image-capable external chats. Terminal
+  online room chat does not relay attachments; use the lobby or another chat.
 - **Opponent seat**:
   - `driver=turn` — the host agent is driven by an action notice and answers with
     the request-scoped `play_<match>` tool (the notice arrives in the session the
@@ -89,7 +112,7 @@ All options live in the plugin config form (`schema.json`, Chinese + English).
 The most relevant ones:
 
 - `tool_allowed_uids` / `tool_allowed_session_ids` — one shared allowlist for
-  `game_list`, `game_new`, `game_state`, `game_resign`, and
+  `game_list`, `game_new`, `game_state`, `game_screenshot`, `game_resign`, and
   `game_room_create` / `game_room_join` / `game_room_leave`. A matching sender UID
   **or** full session ID permits a call. UID matching uses the latest message's
   sender, not the group ID. Defaults allow only `gamehub:gm:room`,
@@ -130,6 +153,9 @@ match pages are primarily Chinese. Known REST/WS error codes are localized
 through `localStorage["language"]`; the same setting localizes spectator join prompts.
 
 ## Tests
+
+Public observation and screenshot sync scope, baseline comparison and validation
+limits are recorded in [the sync verification notes](docs/PUBLIC_OBSERVATION_SYNC.md).
 
 ```bash
 python -m pytest tests -q     # engine + host integration tests

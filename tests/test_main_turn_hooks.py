@@ -178,7 +178,7 @@ def test_kira_registered_online_route_and_tool_sets():
         )},
     }
     assert set(components.tools) == {
-        "game_list", "game_new", "game_state", "game_resign", "game_room_create", "game_room_join", "game_room_leave",
+        "game_list", "game_new", "game_state", "game_screenshot", "game_resign", "game_room_create", "game_room_join", "game_room_leave",
     }
     for op, required in (("create", ["kind"]), ("join", ["room_id"]), ("leave", [])):
         params = components.tools[f"game_room_{op}"]["parameters"]
@@ -255,9 +255,9 @@ async def test_all_standing_tools_deny_before_dispatch(monkeypatch):
     link = types.SimpleNamespace(state=Mock(), control_agent=AsyncMock())
     plugin = types.SimpleNamespace(settings=MAIN.Settings(None), online_link=link)
     dispatch = AsyncMock(return_value="dispatched")
-    for name in ("game_list", "game_new", "game_state", "game_resign", "game_room_control"):
+    for name in ("game_list", "game_new", "game_state", "game_screenshot", "game_resign", "game_room_control"):
         monkeypatch.setattr(MAIN.game_tools, name, dispatch)
-    for name in ("list", "new", "state", "resign", "room_create", "room_join", "room_leave"):
+    for name in ("list", "new", "state", "screenshot", "resign", "room_create", "room_join", "room_leave"):
         tool = getattr(MAIN.GamehubPlugin, f"tool_game_{name}")
         assert "未获授权" in await tool(plugin, event)
     dispatch.assert_not_awaited()
@@ -273,7 +273,7 @@ async def test_all_standing_tools_deny_before_dispatch(monkeypatch):
 async def test_request_hides_only_unauthorized_standing_game_tools(monkeypatch):
     from core.agent.tool import ToolSet
 
-    names = {"game_list", "game_new", "game_state", "game_resign", "game_room_create", "game_room_join", "game_room_leave"}
+    names = {"game_list", "game_new", "game_state", "game_screenshot", "game_resign", "game_room_create", "game_room_join", "game_room_leave"}
     prompt = _load_prompt_module()
 
     def inject(_plugin, _event, request, _tags):
