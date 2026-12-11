@@ -306,6 +306,28 @@ def test_check_writable_reports_the_first_failure_without_a_leftover(
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    ("readback", "reason"),
+    [("error", "corrupt"), ("mismatch", "io"), ("match", "permissions")],
+)
+def test_check_writable_error_precedence_when_cleanup_fails(
+    tmp_path, fake_windows, monkeypatch, readback, reason
+):
+    read = Mock(return_value={"check": readback == "match"})
+    if readback == "error":
+        read.side_effect = store.StorageError("corrupt")
+    cleanup = Mock(side_effect=store.StorageError("permissions"))
+    monkeypatch.setattr(store, "read_secret_json", read)
+    monkeypatch.setattr(store, "remove_local_file", cleanup)
+
+    with pytest.raises(store.StorageError, match=f"^{reason}$"):
+        store.check_writable(tmp_path / "online-install.json")
+
+    (probe,) = tmp_path.iterdir()
+    read.assert_called_once_with(probe)
+    cleanup.assert_called_once_with(probe)
+
+
 @posix
 def test_read_local_file_is_windows_only(tmp_path):
     path = tmp_path / "digest"
