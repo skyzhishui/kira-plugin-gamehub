@@ -18,7 +18,7 @@ Gitea-only storage fixes are retained; no host files or shared engine files chan
 - Native GameHub sessions use existing media paths through the adapter sink;
   terminal online chat cannot send attachments and reports failure without rerouting.
   Ordinary platform sessions use the public host send API and its normal history archive.
-- Playwright is optional and loaded on demand. No new background queue, permissions,
+- Playwright is declared in requirements and loaded on demand. No new background queue, permissions,
   filesystem hardening, image size policy or host API is introduced.
 
 ## Verification
@@ -64,8 +64,8 @@ cleanup is intentionally excluded.
 ## Limits
 
 No production authority, external IM delivery or production latency was tested.
-Browser evidence uses the installed local Chrome. Optional dependency installation
-is documented, not performed for the running bot. This work is not deployed.
+Browser evidence uses the installed local Chrome. Dependency and separate browser
+installation are documented, not performed for the running bot. This work is not deployed.
 
 ## Multi-agent review follow-up
 

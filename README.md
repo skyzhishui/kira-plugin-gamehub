@@ -34,19 +34,21 @@ systemctl --user restart kira.service
 
 The plugin then appears in the WebUI sidebar as **游戏中心 / Game Hub**.
 
-### Optional screenshot support
+### Screenshot browser setup
 
-Install Playwright and Chromium in the environment and under the OS account
-that runs KiraAI. They are not installed by the plugin's requirements:
+Playwright is included in `requirements.txt`. Install the plugin dependencies
+in the Python environment that runs KiraAI, then install Chromium separately
+under the same OS account:
 
 ```bash
-python -m pip install playwright
+python -m pip install -r requirements.txt
 python -m playwright install chromium
 ```
 
 On Linux, install Chromium's system dependencies if required by Playwright.
 Set `GAMEHUB_SCREENSHOT_BROWSER` to an existing Chromium executable if using a
-system browser. `game_state` and normal game features do not need Playwright.
+system browser. Browser startup remains on demand; `game_state` and normal
+game features do not launch Chromium.
 
 ## Layout
 
