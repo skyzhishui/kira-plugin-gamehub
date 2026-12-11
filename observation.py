@@ -190,6 +190,9 @@ def observation_text(observation: dict) -> str:
             f"- {who}：{entry['move']}"
             + ("；公开牌：" + " ".join(cards) if cards else "")
         )
-    if not observation.get("log"):
+    # No log means no history was loaded; an empty log is a successful read.
+    if "log" not in observation:
+        lines.append("动作记录暂不可用。")
+    elif not observation.get("log"):
         lines.append("暂无动作记录。")
     return "\n".join(lines)

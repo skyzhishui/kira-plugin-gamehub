@@ -6,7 +6,7 @@
  * no connection, reads no storage and exposes no actions; a terminal snapshot
  * keeps its full result text.
  */
-import { createMatchRender, isCardGame } from "./shared/match-render.js?v=k24";
+import { createMatchRender, isCardGame } from "./shared/match-render.js?v=k25";
 
 const DRIVERS = new Set(["human", "turn", "agent", "bot"]);
 
@@ -23,10 +23,9 @@ function seatDriverOf(seat) {
 }
 
 /** Bridge the public per-seat `driver` field onto the local renderer's
- * schema-2 `mode_options.seat_drivers` list. The shared renderer is left
- * untouched. A public AI seat is never treated as the local host persona: when
- * no driver is declared it becomes an independent agent seat instead of falling
- * back to the "nori" legacy rule. `me` is always null for a spectator frame. */
+ * schema-2 `mode_options.seat_drivers` list. A public AI seat without a declared
+ * driver becomes an independent agent instead of falling back to the local host
+ * persona. `me` is always null for a spectator frame. */
 export function spectatorMatch(match) {
   if (!match || typeof match !== "object") return match;
   const seats = Array.isArray(match.seats) ? match.seats : [];
@@ -41,8 +40,7 @@ export function spectatorMatch(match) {
     return seat && seat.kind === "bot" ? "bot" : "agent";
   });
   const over = observationOver(match.status);
-  // Nobody is "on turn" once the result is known; the shared seats renderer
-  // only suppresses the active ring from its own status check.
+  // A frozen board can still contain its last turn even after the room ends.
   const status = over ? { ...match.status, waitingOn: [] } : match.status;
   return {
     ...match,
@@ -73,7 +71,6 @@ export function captionOf(match) {
   return `${match.id} · 观战视角 · 版本 ${match.version}${suffix}`;
 }
 
-let currentOver = false;
 let render = null;
 
 /** Built on demand so importing this module never requires a DOM (node tests). */
@@ -90,7 +87,10 @@ function freshRender() {
     delegateName: () => "",
     avatars: spectatorAvatar,
     kindLabelOf: spectatorKindLabel,
-    boardOpts: () => ({ canAct: false, busy: false, over: currentOver, delegated: false, hostName: "" }),
+    seatsOverOf: (match) => observationOver(match.status),
+    boardOpts: (match) => ({
+      canAct: false, busy: false, over: observationOver(match.status), delegated: false, hostName: "",
+    }),
   });
   return render;
 }
@@ -98,7 +98,6 @@ function freshRender() {
 window.renderObservation = async (match) => {
   if (!match || typeof match !== "object") throw new Error("public observation required");
   const view = spectatorMatch(match);
-  currentOver = observationOver(view.status);
   const activeRender = freshRender();
   document.getElementById("capture").classList.toggle("cards", isCardGame(view));
   document.getElementById("caption").textContent = captionOf(view);

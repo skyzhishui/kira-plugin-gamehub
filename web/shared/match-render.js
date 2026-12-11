@@ -445,6 +445,7 @@ function localAvatarOf({ identity, three, cardGame }) {
  *  - avatars(ctx)                                     座位头像来源
  *  - kindLabelOf(ctx)                                 座位身份片
  *  - extraChipsOf(ctx)                                 额外状态片
+ *  - seatsOverOf(match)                                Additional terminal signal for the seat strip only.
  *  - statusOf(match)                                  房间生命周期文案覆盖
  *  - bubbleOf(seatIndex)                              座位气泡（返回 null = 不挂）
  *  - onBoardReady(ctl) / boardOpts(match)             棋盘挂载后的接线与 update 参数
@@ -466,6 +467,7 @@ export function createMatchRender({
   avatars = localAvatarOf,
   kindLabelOf = null,
   extraChipsOf = null,
+  seatsOverOf = null,
   statusOf = null,
   bubbleOf = null,
   onBoardReady = null,
@@ -559,7 +561,7 @@ export function createMatchRender({
     const four = list.length === 4;
     box.classList.toggle("seats-3", three && !four);
     box.classList.toggle("seats-4", four);
-    const over = isOver(match);
+    const over = isOver(match) || !!seatsOverOf?.(match);
     const w = waitingOnSeat(match);
     // 陪练局（人设是队友）：对手座位是陪练/进阶对手，绝不挂人设头像冒充对手；
     // 但对手自己的名字照常展示，仅名字缺席时兜底「陪练」。

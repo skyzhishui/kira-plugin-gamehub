@@ -66,3 +66,31 @@ cleanup is intentionally excluded.
 No production authority, external IM delivery or production latency was tested.
 Browser evidence uses the installed local Chrome. Optional dependency installation
 is documented, not performed for the running bot. This work is not deployed.
+
+## Multi-agent review follow-up
+
+Three independent reviewers checked public observations/results, native host
+delivery, and screenshot rendering. Verified fixes:
+
+- A failed optional move-history request no longer discards the public board.
+  Text distinguishes unavailable history from a successful empty history;
+  cancellation still propagates and a room change still discards the old observation.
+- Result-text-only terminal screenshots suppress active/thinking seat markers
+  through an opt-in seat-rendering signal. Live-page defaults are unchanged;
+  no synthetic winner list or draw is introduced.
+
+The terminal DOM regression now has a repository-owned, explicitly opt-in
+Playwright test (see README). Default Python checks: 1315 passed / 18 skipped;
+the opt-in browser regression was separately executed and passed. Frontend:
+411 passed. The existing 13-image browser check also passed with no page errors.
+The 29 shared files remain unchanged. Targeted changed/new Python lint and
+formatting checks pass with Ruff 0.16.10.
+
+Review suggestions are not automatically requirements. Cross-scope image sharing
+remains allowed: scope selects the public image, while the original session/batch
+selects the destination; image and summary identify the actual source match.
+Malformed timestamp examples cannot pass the real snapshot loader. No evidence
+of a supported legacy card-ID format was found, so no extra log sanitizer was
+retained. A regression assertion separately locks hidden bottom cards before
+landlord selection. Existing text delivery, storage and transaction paths were
+not changed by these fixes; no new retry, background task or security policy was added.

@@ -157,6 +157,13 @@ through `localStorage["language"]`; the same setting localizes spectator join pr
 Public observation and screenshot sync scope, baseline comparison and validation
 limits are recorded in [the sync verification notes](docs/PUBLIC_OBSERVATION_SYNC.md).
 
+The real-browser terminal screenshot regression is opt-in. In an environment
+with Playwright and Chromium installed, run
+`GAMEHUB_TEST_SCREENSHOT_BROWSER=1 python -m pytest -q tests/test_screenshot_browser.py`.
+`GAMEHUB_SCREENSHOT_BROWSER` can select the same browser executable as the tool.
+The default suite skips this browser test explicitly; the `live` marker alone
+does not skip it.
+
 ```bash
 python -m pytest tests -q     # engine + host integration tests
 cd web && node --test         # front-end unit tests (POSIX & Windows)

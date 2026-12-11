@@ -133,6 +133,7 @@ def test_public_observation_reuses_board_formatter(kind, formatter, legend):
     assert legend in text
     assert formatter(view) in text
     assert json.dumps(view, ensure_ascii=False) in text
+    assert "暂无动作记录" in text
 
 
 @pytest.mark.parametrize(
@@ -164,6 +165,14 @@ def test_local_legacy_metadata_outside_observation_does_not_reject_board():
     ]
     assert "chat" not in observation
     assert "观战视角" in observation_text(observation)
+
+
+def test_local_observation_keeps_bottom_hidden_before_landlord_selection():
+    match = match_of("doudizhu")
+    assert match.state["bottom"]
+    observation = local_observation(match)
+    assert observation["view"]["bottom"] is None
+    assert observation["view"]["hand"] == []
 
 
 @pytest.mark.parametrize(

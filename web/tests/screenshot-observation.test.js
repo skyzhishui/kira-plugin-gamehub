@@ -10,6 +10,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { isDrawResult, isOver } from "../shared/match-render.js";
 
 // screenshot.js registers window.renderObservation and keeps renderer
 // construction inside the call, so importing it needs only an empty window.
@@ -90,6 +91,79 @@ test("terminal frame clears the turn marker and keeps the full result text", () 
   assert.ok(captionOf({ id: "m", version: 9, status: { outcome: { winners: [1], text: "将死" } } }).endsWith("将死"));
   assert.ok(captionOf({ id: "m", version: 9, status: { outcome: { winners: [] }, resultText: "" } }).endsWith("已结束"));
   assert.doesNotMatch(captionOf({ id: "m", version: 9, status: {} }), /已结束|观战中/);
+});
+
+test("reason-only online terminal renders seats without an active ring or thinking pill", async (t) => {
+  function element() {
+    const node = {
+      children: [], className: "", dataset: {}, style: {},
+      set textContent(value) { this.children = []; this.text = value; },
+      appendChild(child) { this.children.push(child); },
+      setAttribute() {},
+      addEventListener() {},
+      getContext: () => null,
+      remove() {},
+      classList: {
+        add(name) { this.toggle(name, true); },
+        toggle(name, enabled) {
+          const classes = new Set(node.className.split(/\s+/).filter(Boolean));
+          if (enabled) classes.add(name);
+          else classes.delete(name);
+          node.className = [...classes].join(" ");
+        },
+      },
+    };
+    return node;
+  }
+  const nodes = new Map(["capture", "caption", "seats", "board-shell", "board-meta"].map((id) => [id, element()]));
+  const globals = {
+    document: {
+      createElement: element,
+      createTextNode: element,
+      getElementById: (id) => nodes.get(id),
+      images: [],
+    },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: queueMicrotask,
+  };
+  Object.assign(globalThis, globals);
+  window.matchMedia = () => ({ matches: true });
+  t.after(() => {
+    for (const name of Object.keys(globals)) delete globalThis[name];
+    delete window.matchMedia;
+  });
+
+  const input = {
+    id: "room-terminal",
+    kind: "gomoku",
+    version: 7,
+    seats: [
+      { kind: "human", name: "玩家1", joined: true, driver: "human" },
+      { kind: "ai", name: "在线 AI", joined: true, driver: "agent" },
+    ],
+    view: { size: 15, toPlay: 2 },
+    status: { waitingOn: [], outcome: null, resultText: "对局结束 · 认输" },
+  };
+  const byClass = (node, name) => [
+    ...(node.className.split(/\s+/).includes(name) ? [node] : []),
+    ...node.children.flatMap((child) => byClass(child, name)),
+  ];
+  const host = nodes.get("seats");
+  await window.renderObservation({ ...input, status: { ...input.status, resultText: null } });
+  assert.deepEqual(byClass(host, "active").map((seat) => seat.dataset.seat), ["1"]);
+  assert.equal(byClass(host, "think").length, 1);
+  assert.equal(byClass(host, "wiggle").length, 1);
+
+  await window.renderObservation(input);
+  assert.equal(byClass(host, "seat").length, 2);
+  for (const marker of ["active", "think", "wiggle"]) {
+    assert.equal(byClass(host, marker).length, 0, marker);
+  }
+  assert.equal(nodes.get("caption").text, "room-terminal · 观战视角 · 版本 7 · 对局结束 · 认输");
+  const view = spectatorMatch(input);
+  assert.equal(view.status.outcome, null);
+  assert.equal(isDrawResult(view), false);
+  assert.equal(isOver(view), false, "the live terminal predicate is unchanged");
 });
 
 test("spectator seats use a first-character placeholder and no identity pill", () => {

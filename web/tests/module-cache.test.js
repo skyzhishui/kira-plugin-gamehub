@@ -25,8 +25,10 @@ test("entry pages load fresh online, chat, API and spectator module URLs", () =>
   };
   const minimumRevisions = new Map([
     ["index.html → ./hub.js", 79],
-    ["screenshot.html → ./screenshot.js", 1],
-    ["screenshot.js → ./shared/match-render.js", 24],
+    ["screenshot.html → ./screenshot.js", 2],
+    // Only the screenshot entry uses the new seat option. It can load a newer
+    // renderer URL without invalidating the compatible live-page graph.
+    ["screenshot.js → ./shared/match-render.js", 25],
     ["hub.js → ./online-hub.js", 79],
     ["online-hub.js → ./shared/online-core.js", 47],
     // The allow-http preference write and the two-step forget helper live in the

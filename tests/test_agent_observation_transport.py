@@ -7,6 +7,8 @@ a fake transport to record requests and verify the role, connection and
 current-room gates plus human compatibility.
 """
 
+import asyncio
+
 import pytest
 
 from engine import (
@@ -15,6 +17,7 @@ from engine import (
     create_match,
     view_match,
 )
+from observation import observation_text
 from online import OnlineError, OnlineLink, _Role
 
 ROOM = "abcdefghijklmnop"
@@ -277,3 +280,71 @@ async def test_agent_observation_reads_through_the_real_command_path(tmp_path):
     assert [row["move"] for row in observation["log"]] == [
         f"A{i}" for i in range(5, 15)
     ]
+
+
+@pytest.mark.asyncio
+async def test_agent_observation_keeps_public_board_on_history_protocol_error(tmp_path):
+    link, _, agent = make_link(tmp_path)
+    agent.room_id = ROOM
+    agent.room = _snapshot()
+    agent.room["view"]["private_canary"] = "SECRET_PRIVATE"
+    seen = capture(link, page={"moves": None})
+
+    observation = await link.agent_observation()
+
+    assert seen == [("agent", f"/v1/rooms/{ROOM}/moves", None, {"since": 3})]
+    assert observation["view"]["cells"] == agent.room["view"]["cells"]
+    assert "private_canary" not in observation["view"]
+    assert "log" not in observation
+    text = observation_text(observation)
+    assert "完整公开局面" in text
+    assert "动作记录暂不可用" in text
+    assert "暂无动作记录" not in text
+
+
+@pytest.mark.asyncio
+async def test_agent_observation_distinguishes_successful_empty_history(tmp_path):
+    link, _, agent = make_link(tmp_path)
+    agent.room_id = ROOM
+    agent.room = _snapshot()
+    capture(link, page={"moves": []})
+
+    observation = await link.agent_observation()
+
+    assert observation["log"] == []
+    assert "暂无动作记录" in observation_text(observation)
+    assert "动作记录暂不可用" not in observation_text(observation)
+
+
+@pytest.mark.asyncio
+async def test_agent_observation_propagates_history_cancellation(tmp_path):
+    link, _, agent = make_link(tmp_path)
+    agent.room_id = ROOM
+    agent.room = _snapshot()
+
+    async def request(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    link._request = request
+
+    with pytest.raises(asyncio.CancelledError):
+        await link.agent_observation()
+
+
+@pytest.mark.asyncio
+async def test_agent_observation_discards_old_board_if_room_changes_and_history_fails(
+    tmp_path,
+):
+    link, _, agent = make_link(tmp_path)
+    agent.room_id = ROOM
+    agent.room = _snapshot()
+
+    async def request(*args, **kwargs):
+        hold_room(agent, room=OTHER_ROOM)
+        raise OnlineError("remote_unavailable", 502)
+
+    link._request = request
+
+    with pytest.raises(OnlineError, match="not_in_room") as raised:
+        await link.agent_observation()
+    assert raised.value.status == 409

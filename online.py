@@ -1809,11 +1809,20 @@ class OnlineLink:
         result = online_observation(snapshot)
         if not include_actions:
             return result
-        page = await self.command("room.move.history", room=snapshot["room_id"], kind="agent",
-                                  payload={"since": max(0, snapshot["version"] - RECENT_ACTIONS - 1)})
+        try:
+            page = await self.command(
+                "room.move.history",
+                room=snapshot["room_id"],
+                kind="agent",
+                payload={"since": max(0, snapshot["version"] - RECENT_ACTIONS - 1)},
+            )
+        except OnlineError:
+            page = None
         current = self.role_view("agent")
         if current is None or current["room_id"] != snapshot["room_id"]:
             raise OnlineError("not_in_room", 409)
+        if page is None:
+            return result
         rows = {}
         for row in page["moves"]:
             if (not isinstance(row, dict) or type(row.get("seq")) is not int
