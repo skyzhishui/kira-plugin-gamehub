@@ -44,7 +44,7 @@ _DEFAULT_AGENT_NAME = "nori"
 _DEFAULT_AI_MODE = "agent"
 _GAME_TOOL_ACCESS_DENIED = "当前用户或会话未获授权使用游戏工具。"
 _STANDING_GAME_TOOLS = (
-    "game_list", "game_new", "game_state", "game_resign",
+    "game_list", "game_new", "game_state", "game_screenshot", "game_resign",
     "game_room_create", "game_room_join", "game_room_leave",
 )
 
@@ -110,7 +110,7 @@ GAME_STATE_PARAMS: dict[str, Any] = {
     "properties": {
         "match_id": {
             "type": "string",
-            "description": "本地对局 ID（可选；省略时查看当前会话的对局）",
+            "description": "本地对局 ID（可选；省略时优先查看当前会话的对局，否则观战唯一活跃对局）",
         },
         "scope": {"type": "string", "enum": ["local", "online", "rooms"],
                   "description": "本地对局 / 自己的游戏房间 / 在线大厅房间列表"},
@@ -126,6 +126,13 @@ GAME_RESIGN_PARAMS: dict[str, Any] = {
             "description": "对局 ID（可选；省略时认输当前会话中 AI 自己的座位）",
         },
     },
+    "additionalProperties": False,
+}
+
+GAME_SCREENSHOT_PARAMS: dict[str, Any] = {
+    "type": "object",
+    "properties": {"scope": {"type": "string", "enum": ["local", "online"]}},
+    "required": ["scope"],
     "additionalProperties": False,
 }
 
@@ -413,6 +420,16 @@ class GamehubPlugin(BasePlugin):
         return await game_tools.game_state(self, event, **kwargs)
 
     @register.tool(
+        name="game_screenshot",
+        description=game_tools.GAME_SCREENSHOT_DESCRIPTION,
+        params=GAME_SCREENSHOT_PARAMS,
+    )
+    async def tool_game_screenshot(self, event, **kwargs):
+        if not tool_access_allowed(self.settings, event):
+            return _GAME_TOOL_ACCESS_DENIED
+        return await game_tools.game_screenshot(self, event, **kwargs)
+
+    @register.tool(
         name="game_resign",
         description=(
             "让宿主 AI 认输并结束当前对局（只作用于她本人的座位，不会代用户或陪练认输；"
@@ -623,6 +640,10 @@ class GamehubPlugin(BasePlugin):
             return
         if result is not None and not bool(getattr(result, "ok", True)):
             return  # a failed delivery never reached the room, so no window line
+        from .host.screenshot_delivery import ScreenshotChain
+
+        if isinstance(action, ScreenshotChain):
+            return  # already delivered by the adapter, never mirror again
         if sid in (ONLINE_ROOM_SID, LOBBY_SID):
             chat = getattr(self, "_online_chat", None)
             if chat is None:

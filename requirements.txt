@@ -1,3 +1,4 @@
 # Runtime deps are provided by the KiraAI host (aiosqlite, httpx, sqlalchemy).
 # Add plugin-only dependencies below; the host auto-installs this file on import failure.
 aiohttp>=3.9,<4
+playwright>=1.40,<2

@@ -16,6 +16,7 @@ from ..room import RoomManager
 from ..talk import TableTalk
 from .bridge import set_outbound_sink, ws_hub
 from .media import archive_chain_media, normalize_media_entries
+from .screenshot_delivery import ScreenshotChain, deliver_to_gamehub
 from .session import GAME_SID, LOBBY_SID, ONLINE_ROOM_SID
 from .store import MatchStore
 
@@ -350,12 +351,14 @@ class GamehubRuntime:
     # ------------------------------------------------------------------
 
     async def _on_outbound(self, sid: str, chain: Any) -> str | None:
-        """Forward lobby stickers even when the host has no reply batch for the send.
+        """Forward scoped screenshots and lobby stickers outside stock replies.
 
         Returns the authority ``msg_id`` of that send so the adapter's result can
         stamp the outgoing history row; a missing id is what duplicated own AI
         stickers in the online panel (archived row + live echo, no shared key).
         """
+        if isinstance(chain, ScreenshotChain):
+            return await deliver_to_gamehub(self, sid, chain)
         logger.debug("gamehub: outbound reply on %s is attributed by its hook", sid)
         if sid != LOBBY_SID or (chat := getattr(self.plugin, "_online_chat", None)) is None:
             return None
@@ -367,8 +370,8 @@ class GamehubRuntime:
 
     async def record_agent_line(
         self, sid: str, text: str, *, match_id: str = "", speech_source: str = "",
-        media: Any = None,
-    ) -> None:
+        media: Any = None, send_timeout: float | None = None,
+    ) -> bool:
         """Write one agent line to a match's window read model + WS.
 
         ``match_id`` is required: a line with no origin match is never written,
@@ -389,10 +392,10 @@ class GamehubRuntime:
         entries = normalize_media_entries(media)
         target = str(match_id or "").strip()
         if (not text and not entries) or sid != GAME_SID:
-            return
+            return False
         if not target:
             logger.debug("gamehub: agent line has no origin match (sid=%s); not mirrored", sid)
-            return
+            return False
         scoped = None
         if self.store is not None:
             try:
@@ -402,14 +405,15 @@ class GamehubRuntime:
                 )
             except Exception:
                 logger.debug("gamehub: chat record failed", exc_info=True)
-        await ws_hub.broadcast(target, {
+        delivered = await ws_hub.broadcast(target, {
             "type": "agent_message",
             "sid": sid,
             "text": text,
             **({"media": entries} if entries else {}),
             **({"speech_source": speech_source} if speech_source else {}),
             **({"id": scoped["id"], "ts": scoped["ts"]} if scoped else {}),
-        })
+        }, **({"send_timeout": send_timeout} if send_timeout is not None else {}))
+        return bool(scoped) or bool(delivered)
 
     async def record_window_reply(self, chain: Any, *, match_id: str) -> None:
         """Mirror the text and media of an attributed delivery from the game session."""

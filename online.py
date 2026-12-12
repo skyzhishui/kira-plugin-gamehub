@@ -1796,6 +1796,52 @@ class OnlineLink:
     def role_view(self, kind: str) -> dict | None:
         return self._room_view(self._current_room(self._roles.get(kind)))
 
+    async def agent_observation(self, *, include_actions: bool = True) -> dict | None:
+        """Read the current room without subscribing, seating, or exposing private data."""
+        try:  # production: plugin package
+            from .observation import RECENT_ACTIONS, online_observation, with_public_log
+        except ImportError:  # standalone plugin tests import top-level modules
+            from observation import RECENT_ACTIONS, online_observation, with_public_log
+
+        snapshot = self.role_view("agent")
+        if snapshot is None or not isinstance(snapshot.get("view"), dict):
+            return None
+        result = online_observation(snapshot)
+        if not include_actions:
+            return result
+        try:
+            page = await self.command(
+                "room.move.history",
+                room=snapshot["room_id"],
+                kind="agent",
+                payload={"since": max(0, snapshot["version"] - RECENT_ACTIONS - 1)},
+            )
+        except OnlineError:
+            page = None
+        current = self.role_view("agent")
+        if current is None or current["room_id"] != snapshot["room_id"]:
+            raise OnlineError("not_in_room", 409)
+        if page is None:
+            return result
+        rows = {}
+        for row in page["moves"]:
+            if (not isinstance(row, dict) or type(row.get("seq")) is not int
+                    or not 0 < row["seq"] <= snapshot["version"]
+                    or type(row.get("seat")) is not int
+                    or not 0 <= row["seat"] < len(result["seats"])):
+                continue
+            action, move = row.get("action"), row.get("move")
+            if action == "resign":
+                move = "resign"
+            elif action != "move" or not isinstance(move, str) or not move.strip():
+                continue
+            entry = {"seat": row["seat"], "move": move, "t": 0}
+            if isinstance(row.get("cards"), list):
+                entry["cards"] = row["cards"]
+            rows[row["seq"]] = entry
+        log = [rows[key] for key in sorted(rows)][-RECENT_ACTIONS:]
+        return with_public_log(result, log)
+
     def _room_view(self, room: dict | None) -> dict | None:
         return (
             deepcopy({**room, "agent_driving": self.agent_driving(room)})
@@ -3516,6 +3562,11 @@ class OnlineLink:
                     role, f"/v1/rooms/{room}/moves", query={"since": since}
                 )
             )
+            if role.kind == "agent":
+                latest = self._current_room(role)
+                if (self._roles.get("agent") is not role or latest is None
+                        or latest["room_id"] != room):
+                    raise OnlineError("not_in_room", 409)
             return self._moves_page(page)
         if typ == "room.takeover":
             if payload:
@@ -3651,10 +3702,19 @@ class OnlineLink:
             if kind != "human":
                 raise OnlineError("forbidden", 403)
             return self._set_control(self._require_role(kind), room, payload)
+        if typ == "room.move.history" and kind == "agent":
+            # Optional reads must not consume a deadline-bound move's write gate.
+            return await self._human_extension(
+                self._require_role(kind), typ, room, payload, rid
+            )
         revision = self._control_revision
         async with self._gate:
             role = self._require_role(kind)
             if typ in _PUBLIC_COMMANDS:
+                if typ == "room.move.history":
+                    # Read-only replay of the room this role already holds: the
+                    # agent observation may read it, and human access is unchanged.
+                    return await self._human_extension(role, typ, room, payload, rid)
                 if kind != "human":
                     raise OnlineError("forbidden", 403)
                 return await self._human_extension(role, typ, room, payload, rid)

@@ -9,14 +9,16 @@ from uuid import uuid4
 
 try:
     from .engine import games
-    from .engine.match import Match, SeatInfo, state_from_public_view
+    from .engine.match import Match, SeatInfo, state_from_public_view, status_of
     from .host.session import ONLINE_ROOM_PREFIX as ONLINE_ROOM_PREFIX, ONLINE_ROOM_SID, ensure_online_room_session
     from .online import OnlineError
+    from .online_result import REASON_TEXT, terminal_status as online_terminal_status, winners_valid
 except ImportError:
     from engine import games
-    from engine.match import Match, SeatInfo, state_from_public_view
+    from engine.match import Match, SeatInfo, state_from_public_view, status_of
     from host.session import ONLINE_ROOM_PREFIX as ONLINE_ROOM_PREFIX, ONLINE_ROOM_SID, ensure_online_room_session
     from online import OnlineError
+    from online_result import REASON_TEXT, terminal_status as online_terminal_status, winners_valid
 
 
 def room_session_id(_room_id=None):
@@ -40,6 +42,7 @@ class OnlineRoom:
         self._write_lock = asyncio.Lock()
         self._applied = None
         self.last_talk_ts = 0.0
+        self.terminal_status = None
         self.update(snapshot)
 
     def update(self, snapshot):
@@ -106,6 +109,30 @@ class OnlineRoom:
             self._pending = None
         self.deadline = time.monotonic() + max(0.0, deadline - time.time()) if valid else 0.0
         self.seat = seat
+        # Every terminal frame uses the shared result protocol, including a
+        # reason-only outcome or a missing/invalid winner list. Rebuild the
+        # position only when the authority supplied a valid winner list and the
+        # reason is not already a known mapping; an unknown winner is never
+        # invented and the extra derivation is skipped when it cannot be used.
+        self.terminal_status = None
+        if snapshot.get("status") in ("settled", "archived", "abandoned"):
+            outcome = snapshot.get("outcome")
+            outcome = outcome if isinstance(outcome, dict) else {}
+            winners = outcome.get("winners")
+            reason = outcome.get("reason")
+            known_reason = isinstance(reason, str) and reason in REASON_TEXT
+            derived = (
+                status_of(self.match)
+                if winners_valid(winners, len(seats)) and not known_reason
+                else None
+            )
+            self.terminal_status = online_terminal_status(
+                [info.name for info in seats],
+                winners,
+                reason,
+                derived=derived,
+                status=snapshot.get("status"),
+            )
         return True
 
     def is_current(self):
@@ -314,9 +341,10 @@ class OnlineRooms:
             event = {"type": "start"}
         elif prior["status"] == "playing" and current["status"] in ("settled", "archived", "abandoned"):
             event = {"type": "over", "over": True}
-            outcome = current.get("outcome") or {}
-            if isinstance(outcome.get("text"), str):
-                event["result_text"] = outcome["text"]
+            # Talk still consumes the original result_text field; its text now
+            # comes from the shared terminal protocol instead of outcome.text.
+            if room.terminal_status is not None and room.terminal_status.result_text:
+                event["result_text"] = room.terminal_status.result_text
         elif (prior["status"] == current["status"] == "playing"
               and type(prior.get("version")) is int and current.get("version") == prior["version"] + 1):
             previous_turn = prior.get("turn") or {}

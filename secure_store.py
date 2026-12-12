@@ -799,11 +799,15 @@ def check_writable(path: Path) -> None:
     probe = path.with_name(f".{path.stem}-check-{uuid4().hex}")
     write_secret_json(probe, {"check": True})
     try:
-        readable = read_secret_json(probe) == {"check": True}
-    finally:
+        if read_secret_json(probe) != {"check": True}:
+            raise StorageError("io")
+    except BaseException:
+        # Cleanup is best-effort when readback has already failed.
+        with suppress(OSError):
+            remove_local_file(probe)
+        raise
+    else:
         remove_local_file(probe)
-    if not readable:
-        raise StorageError("io")
 
 
 def read_local_file(path: Path, limit: int) -> bytes:

@@ -363,7 +363,7 @@ async def test_doudizhu_outsider_gets_spectator_view_without_hands_or_tactics():
     text = await game_state(plugin, _event("qq:gm:elsewhere"), match_id="m1")
 
     assert "Your PRIVATE hand" not in text
-    assert "Seats:" in text  # public board summary
+    assert "完整公开局面" in text
     assert "先出小牌" not in text and "当前游戏指导" not in text
     for seat in range(3):
         assert _doudizhu_hand(rooms.match, seat) not in text
@@ -473,7 +473,7 @@ async def test_resign_by_id_refuses_a_teammate_match_before_resigning():
 #  Tool surface
 # ----------------------------------------------------------------------
 def test_module_exposes_local_chat_tool_functions():
-    """The global module exports the four local read/lifecycle functions.
+    """The global module exports the five chat-facing read/lifecycle functions.
 
     Moves ride the ``play_<match>`` tag and plans are data-only (deferred),
     so no ``game_move`` / ``play`` / ``game_plan`` tool may reappear.
@@ -481,7 +481,7 @@ def test_module_exposes_local_chat_tool_functions():
     """
     assert callable(tools_module.game_list)
     names = [name for name in tools_module.__all__ if name.startswith("game_")]
-    assert names == ["game_list", "game_new", "game_resign", "game_state"]
+    assert names == ["game_list", "game_new", "game_resign", "game_screenshot", "game_state"]
     for absent in ("game_move", "play", "game_plan"):
         assert not hasattr(tools_module, absent), absent
     # The tool class mirrors the function's contract.

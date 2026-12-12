@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-test("both entry pages load fresh online, chat, API and spectator module URLs", () => {
+test("entry pages load fresh online, chat, API and spectator module URLs", () => {
   const edges = {
     "index.html": ["./hub.js"],
     "match.html": ["./match.js"],
+    "screenshot.html": ["./screenshot.js"],
     "hub.js": ["./shared/api.js", "./shared/chat.js", "./online-hub.js", "./games/registry.js"],
     "match.js": ["./chat-panel.js", "./shared/api.js", "./shared/chat.js", "./shared/spectator.js", "./shared/match-render.js"],
+    "screenshot.js": ["./shared/match-render.js"],
     "chat-panel.js": ["./shared/api.js", "./shared/spectator.js"],
     "shared/api.js": ["./spectator.js"],
     "shared/chat.js": ["./api.js"],
@@ -23,6 +25,10 @@ test("both entry pages load fresh online, chat, API and spectator module URLs", 
   };
   const minimumRevisions = new Map([
     ["index.html → ./hub.js", 79],
+    ["screenshot.html → ./screenshot.js", 2],
+    // Only the screenshot entry uses the new seat option. It can load a newer
+    // renderer URL without invalidating the compatible live-page graph.
+    ["screenshot.js → ./shared/match-render.js", 25],
     ["hub.js → ./online-hub.js", 79],
     ["online-hub.js → ./shared/online-core.js", 47],
     // The allow-http preference write and the two-step forget helper live in the

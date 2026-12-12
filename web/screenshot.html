@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>公开对局截图</title>
+  <link rel="stylesheet" href="./app.css?v=k40">
+  <link rel="stylesheet" href="./games/doudizhu/table.css?v=k4">
+  <link rel="stylesheet" href="./games/uno/table.css?v=u5">
+  <style>
+    /* Frozen capture frame: no theme switch, no storage; the page is rendered
+       once with a fixed width so every screenshot is comparable. */
+    body { margin: 0; padding: 20px; background: var(--sky-bg); }
+    #capture { width: 1160px; padding: 20px; box-sizing: border-box; background: var(--bg-grad); border-radius: 18px; }
+    #caption { margin: 0 0 12px; font: 18px var(--font-body); color: var(--ink); overflow-wrap: anywhere; }
+    #seats { margin-bottom: 12px; }
+    #board-shell { width: 900px; height: 900px; margin: auto; }
+    #capture.cards #board-shell { width: 1120px; height: 720px; }
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  </style>
+  <script type="module" src="./screenshot.js?v=k2"></script>
+</head>
+<body>
+  <main id="capture">
+    <p id="caption"></p>
+    <section id="seats" class="seats"></section>
+    <div id="board-meta" class="board-meta hidden"></div>
+    <div id="board-shell" class="board-shell"></div>
+  </main>
+</body>
+</html>

@@ -168,6 +168,23 @@ trigger itself:
   even if the save fails. It refuses an empty match id and any session other
   than `GAME_SID`; there is no sole-room fallback or global sid→match map.
 
+### Screenshot tool delivery
+
+`game_screenshot` freezes one public observation before rendering. Playwright is
+loaded only on demand; a single-flight gate covers Chromium startup, capture,
+and cleanup. The page receives only local static assets and the observation.
+The tool awaits delivery via `ctx.send_message_chain(event.session, chain)`;
+its string result contains no media or data URI. A subagent's permission
+session is not a delivery route, so it cannot send screenshots to its parent.
+
+The internal adapter's tool-only chain retains the triggering batch. The local
+match sink archives and broadcasts one media-only line to that batch's match.
+The lobby and live online-room sinks reuse the scoped online attachment path
+and return its authority message ID as the delivery receipt. The stock reply
+hook does not mirror the tool's chain. Terminal online room sessions have no
+attachment relay; the tool reports that limitation rather than delivering to
+a different session.
+
 ## Notices
 
 ```python
